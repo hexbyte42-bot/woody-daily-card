@@ -234,12 +234,12 @@ def bee(d, cx, cy):
 
 
 def draw_seal(d, x, y, size, font):
-    """Buzz's signature seal: white-line avatar + 布茲 on red.
+    """Buzz's signature seal: white-line avatar + "Buzz" on red.
 
     Avatar = cream plush round little person (Buzz's current avatar):
     hooded one-piece round body, pale face plate, two bean eyes, small
     smile arc, blush dots. Strokes >=5px so it survives 4-colour
-    e-ink at seal size. `font` is a PIL font (~size*0.24) for 布茲.
+    e-ink at seal size. `font` is a PIL font (~size*0.26) for "Buzz".
     """
     s = size / 84.0
     cx = x + size / 2
@@ -275,10 +275,10 @@ def draw_seal(d, x, y, size, font):
            fill=white, width=w)
     d.line([(cx + 13 * s, y + 57 * s), (cx + 13 * s, y + 60 * s)],
            fill=white, width=w)
-    # 布茲 under the avatar
-    t = "布茲"
+    # "Buzz" under the avatar
+    t = "Buzz"
     tw = d.textlength(t, font=font)
-    d.text((x + (size - tw) / 2, y + 60 * s), t, font=font,
+    d.text((x + (size - tw) / 2, y + 58 * s), t, font=font,
            fill=white, stroke_width=1, stroke_fill=white)
 
 

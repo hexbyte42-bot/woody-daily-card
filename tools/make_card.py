@@ -4,7 +4,7 @@
 Usage: make_card.py [--motif NAME] YYYY-MM-DD "line1" ["line2" ...]
 A line-art motif (tools/motifs.py) is picked by keyword match on the
 text, else rotated by date; --motif overrides. Buzz avatar seal
-(white-line plush avatar + 布茲 on red) is stamped beside the signature.
+(white-line plush avatar + "Buzz" on red) is stamped beside the signature.
 Text should be Traditional Chinese (ChenYuluoyan handwriting font
 lacks many Simplified glyphs); missing glyphs are reported.
 Fonts are looked up in ~/workspace/fonts-src (dev machine) or
@@ -86,7 +86,7 @@ def main():
     d.text((238 - d.textlength(sig, font=sf28) / 2, 690), sig,
            font=sf28, fill=(90, 90, 90))  # left of centre, seal sits right
     # Buzz avatar seal beside the signature (motifs.draw_seal)
-    motifs.draw_seal(d, 392, 656, 84, ImageFont.truetype(wenkai, 20))
+    motifs.draw_seal(d, 392, 656, 84, ImageFont.truetype(wenkai, 22))
 
     cards = os.path.join(ROOT, "cards")
     os.makedirs(cards, exist_ok=True)

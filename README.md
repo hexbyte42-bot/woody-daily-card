@@ -17,4 +17,4 @@
   （如燈/光/夜→lantern、雨→umbrella），无匹配则按日期轮换；
   `make_card.py --motif NAME 日期 "行"...` 可指定。motif 名写入卡片 JSON。
 - 印章：署名右侧 Buzz 头像印——红印内白线简笔画 Buzz 现在的头像（奶油色毛绒圆润小人：连帽圆身+脸盘+豆眼+微笑+腮红点），
-  配「布茲」二字，程序化绘制（motifs.draw_seal），每张都有。
+  配英文名「Buzz」，程序化绘制（motifs.draw_seal），每张都有。
