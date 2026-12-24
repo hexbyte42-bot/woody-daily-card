@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Generate a Woody daily card (552x768) + JSON.
 
-Usage: make_card.py [--motif NAME] YYYY-MM-DD "line1" ["line2" ...]
-A line-art motif (tools/motifs.py) is picked by keyword match on the
-text, else rotated by date; --motif overrides. Woody avatar seal
+Usage: make_card.py [--motif NAME] [--weather W] YYYY-MM-DD "line1" [...]
+Motif priority: festival (fixed + lunar table) > --weather
+(sunny/cloudy/partly/rain/snow/wind/fog/thunder) > keyword match on
+the text > date rotation; --motif overrides everything. Woody avatar seal
 (white-line plush avatar in a cowboy hat + "Woody" on red) is stamped beside the signature.
 Text should be Traditional Chinese (ChenYuluoyan handwriting font
 lacks many Simplified glyphs); missing glyphs are reported.
@@ -47,13 +48,21 @@ def main():
         raise SystemExit(__doc__)
     args = sys.argv[1:]
     motif_name = None
-    if args[:1] == ["--motif"]:
-        motif_name, args = args[1], args[2:]
+    weather = None
+    while args[:1] in (["--motif"], ["--weather"]):
+        if args[0] == "--motif":
+            motif_name, args = args[1], args[2:]
+        else:
+            weather, args = args[1], args[2:]
     date, lines = args[0], args[1:]
     sys.path.insert(0, os.path.join(ROOT, "tools"))
     import motifs
+    if weather is not None and weather not in motifs.WEATHER_MOTIFS:
+        raise SystemExit(f"unknown weather {weather}; choose from "
+                         f"{', '.join(motifs.WEATHER_MOTIFS)}")
+    festival = None
     if motif_name is None:
-        motif_name = motifs.pick_motif(date, lines)
+        motif_name, festival = motifs.pick_motif2(date, lines, weather)
     if motif_name not in motifs.MOTIFS:
         raise SystemExit(f"unknown motif {motif_name}; "
                          f"choose from {', '.join(motifs.MOTIFS)}")
@@ -92,6 +101,7 @@ def main():
     os.makedirs(cards, exist_ok=True)
     img.save(os.path.join(cards, f"{date}.png"))
     meta = {"date": date, "text": lines, "motif": motif_name,
+            "weather": weather, "festival": festival,
             "image": f"cards/{date}.png"}
     with open(os.path.join(cards, f"{date}.json"), "w") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
@@ -105,7 +115,8 @@ def main():
                 index.append(json.load(f))
     with open(os.path.join(ROOT, "index.json"), "w") as f:
         json.dump(index, f, ensure_ascii=False, indent=2)
-    print(f"wrote cards/{date}.png (motif={motif_name}) + json, "
+    print(f"wrote cards/{date}.png (motif={motif_name} "
+          f"weather={weather} festival={festival}) + json, "
           f"latest.json, index.json ({len(index)} cards)")
 
 

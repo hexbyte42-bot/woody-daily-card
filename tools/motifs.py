@@ -329,3 +329,312 @@ def pick_motif(date_str, text):
     y, m, dd = (int(p) for p in date_str.split("-"))
     import datetime
     return names[datetime.date(y, m, dd).toordinal() % len(names)]
+
+
+# ---------- weather motifs ----------
+
+def _cloud(d, cx, cy, s=1.0):
+    """Puffy cloud outline centred at (cx, cy), scale s."""
+    d.arc([cx - 70 * s, cy - 26 * s, cx - 6 * s, cy + 38 * s],
+          90, 270, fill=INK, width=W)
+    d.arc([cx - 44 * s, cy - 52 * s, cx + 30 * s, cy + 22 * s],
+          180, 360, fill=INK, width=W)
+    d.arc([cx + 4 * s, cy - 34 * s, cx + 74 * s, cy + 36 * s],
+          270, 90, fill=INK, width=W)
+    _line(d, [(cx - 38 * s, cy + 38 * s), (cx + 40 * s, cy + 38 * s)])
+
+
+def sunny(d, cx, cy):
+    for i in range(8):
+        ang = i * math.pi / 4
+        _line(d, [(cx + 54 * math.cos(ang), cy + 54 * math.sin(ang)),
+                  (cx + 80 * math.cos(ang), cy + 80 * math.sin(ang))],
+              fill=YEL if i % 2 else RED, w=7)
+    d.ellipse([cx - 48, cy - 48, cx + 48, cy + 48], fill=YEL)
+    d.ellipse([cx - 48, cy - 48, cx + 48, cy + 48], outline=INK, width=5)
+    _dot(d, cx - 16, cy - 10, 5, INK)
+    _dot(d, cx + 16, cy - 10, 5, INK)
+    d.arc([cx - 16, cy - 4, cx + 16, cy + 28], 15, 165, fill=INK, width=5)
+    _dot(d, cx - 30, cy + 10, 7, RED)
+    _dot(d, cx + 30, cy + 10, 7, RED)
+
+
+def cloudy(d, cx, cy):
+    _cloud(d, cx, cy - 6, 1.15)
+    _dot(d, cx - 24, cy + 58, 4, INK)
+    _dot(d, cx + 30, cy + 64, 4, INK)
+
+
+def partly_cloudy(d, cx, cy):
+    for i in range(6):
+        ang = math.pi + i * math.pi / 5.5
+        _line(d, [(cx - 38 + 34 * math.cos(ang), cy - 34 + 34 * math.sin(ang)),
+                  (cx - 38 + 52 * math.cos(ang), cy - 34 + 52 * math.sin(ang))],
+              fill=YEL, w=6)
+    d.ellipse([cx - 70, cy - 66, cx - 6, cy - 2], fill=YEL)
+    d.ellipse([cx - 70, cy - 66, cx - 6, cy - 2], outline=INK, width=5)
+    _dot(d, cx - 48, cy - 40, 4, INK)
+    _dot(d, cx - 28, cy - 40, 4, INK)
+    d.arc([cx - 48, cy - 38, cx - 28, cy - 18], 15, 165, fill=INK, width=4)
+    _cloud(d, cx + 16, cy + 26, 0.95)
+
+
+def rain(d, cx, cy):
+    _cloud(d, cx, cy - 34, 1.05)
+    for x, y in [(-52, 22), (-18, 34), (18, 22), (52, 34), (-34, 52), (34, 56)]:
+        _line(d, [(cx + x, cy + y), (cx + x - 10, cy + y + 24)],
+              fill=RED if x == 18 else INK, w=6)
+
+
+def snow(d, cx, cy):
+    _cloud(d, cx, cy - 38, 1.0)
+    for x, y in [(-52, 26), (-16, 40), (20, 26), (54, 42), (-34, 62), (38, 66)]:
+        for ang in (0, math.pi / 3, 2 * math.pi / 3):
+            _line(d, [(cx + x - 11 * math.cos(ang), cy + y - 11 * math.sin(ang)),
+                      (cx + x + 11 * math.cos(ang), cy + y + 11 * math.sin(ang))],
+                  fill=INK, w=4)
+        _dot(d, cx + x, cy + y, 3, RED)
+
+
+def wind(d, cx, cy):
+    for y, x0, x1, col in [(-44, -84, 30, INK), (-8, -70, 52, RED),
+                           (28, -84, 18, INK), (60, -50, 44, YEL)]:
+        _line(d, [(cx + x0, cy + y), (cx + x1, cy + y)], fill=col, w=6)
+        d.arc([cx + x1 - 8, cy + y - 26, cx + x1 + 44, cy + y + 26],
+              270, 130, fill=col, width=6)
+    for x, y in [(-70, -70), (66, -58), (78, 44)]:
+        _dot(d, cx + x, cy + y, 5, YEL if x > 0 else RED)
+
+
+def fog(d, cx, cy):
+    _cloud(d, cx, cy - 40, 0.9)
+    for i, (y, x0, x1) in enumerate([(18, -72, 56), (40, -48, 76),
+                                      (62, -76, 34)]):
+        _line(d, [(cx + x0, cy + y), (cx + x1, cy + y)],
+              fill=RED if i == 1 else INK, w=6)
+
+
+def thunder(d, cx, cy):
+    _cloud(d, cx, cy - 40, 1.05)
+    d.polygon([(cx + 12, cy + 2), (cx - 22, cy + 52), (cx + 2, cy + 52),
+               (cx - 14, cy + 88), (cx + 34, cy + 34), (cx + 8, cy + 34)],
+              fill=YEL, outline=INK, width=5)
+    for x, y in [(-58, 18), (56, 14), (-42, 52)]:
+        _line(d, [(cx + x, cy + y), (cx + x - 9, cy + y + 22)], w=6)
+
+
+# ---------- festival motifs ----------
+
+def christmas_tree(d, cx, cy):
+    _star(d, cx, cy - 82, 15, YEL)
+    for i, (hw, top, bot) in enumerate([(34, -66, -22), (52, -38, 12),
+                                        (70, -6, 46)]):
+        d.polygon([(cx, cy + top), (cx - hw, cy + bot), (cx + hw, cy + bot)],
+                  outline=INK, width=W)
+    _line(d, [(cx - 12, cy + 46), (cx - 12, cy + 68)])
+    _line(d, [(cx + 12, cy + 46), (cx + 12, cy + 68)])
+    _line(d, [(cx - 34, cy + 68), (cx + 34, cy + 68)], fill=RED)
+    for x, y, col in [(-16, -34, RED), (14, -22, YEL), (-28, 2, YEL),
+                      (26, 14, RED), (0, 28, RED), (-44, 32, RED),
+                      (46, 36, YEL)]:
+        _dot(d, cx + x, cy + y, 7, col)
+    for x, y in [(-84, -52), (84, -64), (-78, 30), (80, 8)]:
+        _dot(d, cx + x, cy + y, 4, INK)
+
+
+def fireworks(d, cx, cy):
+    for bx, by, r, col in [(-38, -34, 44, RED), (44, -48, 36, YEL),
+                           (6, 22, 30, INK)]:
+        for i in range(10):
+            ang = i * math.pi / 5
+            _line(d, [(cx + bx + r * 0.45 * math.cos(ang),
+                       cy + by + r * 0.45 * math.sin(ang)),
+                      (cx + bx + r * math.cos(ang),
+                       cy + by + r * math.sin(ang))], fill=col, w=5)
+        _dot(d, cx + bx, cy + by, 6, col)
+    _line(d, [(cx - 62, cy + 78), (cx + 62, cy + 78)], fill=YEL, w=5)
+
+
+def firecracker(d, cx, cy):
+    _line(d, [(cx, cy - 84), (cx, cy + 62)])
+    for i in range(6):
+        y = cy - 70 + i * 22
+        for s in (-1, 1):
+            d.rounded_rectangle([cx + s * 34 - 15, y, cx + s * 34 + 15, y + 17],
+                                6, fill=RED, outline=INK, width=4)
+            _line(d, [(cx, y + 8), (cx + s * 20, y + 8)], w=4)
+    _star(d, cx - 78, cy - 58, 11, YEL)
+    _star(d, cx + 78, cy + 30, 10, YEL)
+    _dot(d, cx + 72, cy - 70, 5, RED)
+    _dot(d, cx - 74, cy + 52, 5, RED)
+
+
+def tangyuan(d, cx, cy):
+    d.arc([cx - 76, cy - 6, cx + 76, cy + 92], 0, 180, fill=INK, width=W)
+    _line(d, [(cx - 76, cy + 43), (cx + 76, cy + 43)])
+    _line(d, [(cx - 34, cy + 84), (cx + 34, cy + 84)], fill=RED)
+    for x, y in [(-40, 22), (0, 12), (40, 22)]:
+        d.ellipse([cx + x - 24, cy + y - 24, cx + x + 24, cy + y + 24],
+                  outline=INK, width=W)
+        _dot(d, cx + x, cy + y - 4, 5, RED)
+    for x in (-30, 0, 30):  # steam
+        d.arc([cx + x - 12, cy - 58, cx + x + 12, cy - 18],
+              270, 90, fill=YEL, width=5)
+    _star(d, cx - 84, cy - 44, 10)
+    _star(d, cx + 84, cy - 44, 10, RED)
+
+
+def mooncake(d, cx, cy):
+    d.ellipse([cx - 62, cy - 62, cx + 62, cy + 62], outline=INK, width=W)
+    for i in range(12):  # scalloped rim
+        ang = i * math.pi / 6
+        _dot(d, cx + 62 * math.cos(ang), cy + 62 * math.sin(ang), 7, YEL)
+    d.ellipse([cx - 38, cy - 38, cx + 38, cy + 38], outline=RED, width=5)
+    _star(d, cx, cy, 22, RED)
+    _dot(d, cx, cy, 6, YEL)
+    _star(d, cx - 84, cy - 62, 11)
+    _star(d, cx + 86, cy + 40, 10, RED)
+
+
+def zongzi(d, cx, cy):
+    d.polygon([(cx, cy - 72), (cx - 62, cy + 44), (cx + 62, cy + 44)],
+              outline=INK, width=W)
+    _line(d, [(cx - 40, cy + 4), (cx + 40, cy + 4)], fill=RED)
+    _line(d, [(cx - 24, cy - 30), (cx + 24, cy - 30)], fill=RED, w=5)
+    _dot(d, cx, cy + 22, 8, YEL)
+    d.arc([cx - 16, cy - 92, cx + 22, cy - 58], 200, 340,
+          fill=INK, width=5)  # leaf tip curl
+    for x in (cx - 78, cx - 26, cx + 26):
+        d.arc([x, cy + 56, x + 48, cy + 80], 180, 360, fill=INK, width=5)
+
+
+def qixi(d, cx, cy):
+    # two hearts over a magpie bridge arc
+    for hx, col in [(-40, RED), (40, YEL)]:
+        d.pieslice([cx + hx - 30, cy - 58, cx + hx, cy - 28], 180, 360,
+                   fill=col)
+        d.pieslice([cx + hx, cy - 58, cx + hx + 30, cy - 28], 180, 360,
+                   fill=col)
+        d.polygon([(cx + hx - 29, cy - 40), (cx + hx + 29, cy - 40),
+                   (cx + hx, cy + 6)], fill=col)
+    d.arc([cx - 88, cy - 6, cx + 88, cy + 96], 180, 360, fill=INK, width=W)
+    for x in (-60, -30, 0, 30, 60):  # bridge planks / magpies
+        y = cy + 45 - int(38 * math.cos(x / 88 * math.pi / 2))
+        _dot(d, cx + x, y, 6, INK)
+    _star(d, cx, cy - 76, 12)
+    _star(d, cx - 84, cy - 66, 9, RED)
+    _star(d, cx + 84, cy - 66, 9)
+
+
+def cake(d, cx, cy):
+    d.rectangle([cx - 66, cy + 6, cx + 66, cy + 58], outline=INK, width=W)
+    d.rectangle([cx - 46, cy - 34, cx + 46, cy + 6], outline=INK, width=W)
+    for x in (-66, -44, -22, 0, 22, 44):  # icing drips
+        d.arc([cx + x, cy + 2, cx + x + 22, cy + 26], 0, 180,
+              fill=RED, width=5)
+    for x in (-28, 0, 28):  # candles
+        _line(d, [(cx + x, cy - 34), (cx + x, cy - 58)], fill=YEL, w=7)
+        _dot(d, cx + x, cy - 68, 8, RED)
+    _line(d, [(cx - 82, cy + 58), (cx + 82, cy + 58)], fill=RED)
+    _star(d, cx - 84, cy - 52, 10)
+    _star(d, cx + 84, cy - 52, 10)
+
+
+def pumpkin(d, cx, cy):
+    d.ellipse([cx - 64, cy - 44, cx + 64, cy + 62], fill=YEL)
+    d.ellipse([cx - 64, cy - 44, cx + 64, cy + 62], outline=INK, width=5)
+    for rx in (26, 48):
+        d.arc([cx - rx, cy - 44, cx + rx, cy + 62], 90, 270,
+              fill=INK, width=4)
+        d.arc([cx - rx, cy - 44, cx + rx, cy + 62], 270, 90,
+              fill=INK, width=4)
+    _line(d, [(cx, cy - 44), (cx + 8, cy - 70)], w=9)
+    d.polygon([(cx - 34, cy - 8), (cx - 12, cy - 8), (cx - 23, cy + 10)],
+              fill=INK)
+    d.polygon([(cx + 12, cy - 8), (cx + 34, cy - 8), (cx + 23, cy + 10)],
+              fill=INK)
+    d.arc([cx - 34, cy + 8, cx + 34, cy + 50], 15, 165, fill=RED, width=7)
+
+
+WEATHER_MOTIFS = {
+    "sunny": "sunny", "cloudy": "cloudy", "partly": "partly",
+    "rain": "rain", "snow": "snow", "wind": "wind",
+    "fog": "fog", "thunder": "thunder",
+}
+
+MOTIFS.update({
+    "sunny": sunny, "cloudy": cloudy, "partly": partly_cloudy,
+    "rain": rain, "snow": snow, "wind": wind, "fog": fog,
+    "thunder": thunder,
+    "christmas_tree": christmas_tree, "fireworks": fireworks,
+    "firecracker": firecracker, "tangyuan": tangyuan,
+    "mooncake": mooncake, "zongzi": zongzi, "qixi": qixi,
+    "cake": cake, "pumpkin": pumpkin,
+})
+
+KEYWORDS += [
+    ("christmas_tree", "聖誕平安夜"),
+    ("cake", "生日蛋糕"),
+    ("snow", "雪"),
+    ("rain", "雨"),  # after umbrella: umbrella wins for 雨傘 text
+]
+
+# Fixed Gregorian festivals: (month, day) -> (festival name, motif)
+FIXED_FESTIVALS = {
+    (1, 1): ("元旦", "fireworks"),
+    (2, 14): ("情人節", "qixi"),
+    (6, 1): ("兒童節", "balloon"),
+    (10, 1): ("國慶", "fireworks"),
+    (10, 31): ("萬聖節", "pumpkin"),
+    (12, 24): ("平安夜", "christmas_tree"),
+    (12, 25): ("聖誕節", "christmas_tree"),
+    (12, 31): ("跨年", "fireworks"),
+}
+
+# Lunar festivals, Gregorian dates for 2026-2027 (checked 2026-12-24
+# against multiple published festival tables; extend yearly).
+LUNAR_FESTIVALS = {
+    "2026-02-16": ("除夕", "firecracker"),
+    "2026-02-17": ("春節", "firecracker"),
+    "2026-03-03": ("元宵", "tangyuan"),
+    "2026-06-19": ("端午", "zongzi"),
+    "2026-08-19": ("七夕", "qixi"),
+    "2026-09-25": ("中秋", "mooncake"),
+    "2027-02-05": ("除夕", "firecracker"),
+    "2027-02-06": ("春節", "firecracker"),
+    "2027-02-20": ("元宵", "tangyuan"),
+    "2027-06-09": ("端午", "zongzi"),
+    "2027-08-08": ("七夕", "qixi"),
+    "2027-09-15": ("中秋", "mooncake"),
+}
+
+# date-rotation pool: the original everyday motifs only
+ROTATION = ["cat", "moon", "plane", "lighthouse", "whale", "balloon",
+            "tree", "umbrella", "sailboat", "firefly", "telescope",
+            "sun", "lantern", "bee"]
+
+
+def festival_for(date_str):
+    """(festival name, motif) for a date, or None."""
+    if date_str in LUNAR_FESTIVALS:
+        return LUNAR_FESTIVALS[date_str]
+    y, m, dd = (int(p) for p in date_str.split("-"))
+    return FIXED_FESTIVALS.get((m, dd))
+
+
+def pick_motif2(date_str, text, weather=None):
+    """Priority: festival > weather > text keyword > date rotation.
+
+    Returns (motif, festival_name_or_None)."""
+    fest = festival_for(date_str)
+    if fest:
+        return fest[1], fest[0]
+    if weather:
+        return WEATHER_MOTIFS[weather], None
+    joined = "".join(text)
+    for name, keys in KEYWORDS:
+        if any(k in joined for k in keys):
+            return name, None
+    import datetime
+    y, m, dd = (int(p) for p in date_str.split("-"))
+    return ROTATION[datetime.date(y, m, dd).toordinal() % len(ROTATION)], None
