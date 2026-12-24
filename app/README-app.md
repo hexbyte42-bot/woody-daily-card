@@ -1,11 +1,29 @@
-# NovaCase v0.12.0 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.12.2 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.3` as a subprocess with `--events`
+bundled `nova-write v0.6.5` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.12.0: daily card is written with
+isolated from GUI risk. v0.12.2 (review round-3 boundary fixes):
+LOW POWER (68CA) / FAILED terminal screen marks the D4 phase pill
+amber/red instead of all-mint; Stopping RF... no longer shows the
+do-not-move hint; topbar NFC status short-circuits while RF is on
+(no per-frame cap-node opens; 2 s cache otherwise); long-Esc abort
+triggers only once (no duplicate SIGTERM after SIGKILL). Bundled
+nova-write v0.6.5: a transceive cut short by an abort request
+returns the abort sentinel (field off, exit 130) instead of a
+misleading no-answer. v0.12.1 (Rust-review fixes): WRITE DONE is
+green only when the WRITE_DONE line carries D4 SW=9000 — 68CA shows
+amber LOW POWER (68CA), D4 no-answer/other SW red FAILED; abort
+SIGKILL grace 700 ms -> 2.8 s with a Stopping RF... screen;
+Preview Esc returns to its origin (Home/Images); holding Esc
+>200 ms in the full log flips to the phase view (abort bar);
+bold/regular text measurement split (D3 line spacing); cap
+precheck + topbar (!CAP) cover /dev/spidev0.2, /dev/gpiochip0 and
+ext_5v_out brightness, naming the missing node; preview/wget temp
+files are PID-scoped and deleted; scan bottom bar labels warning
+images Write (WARN). v0.12.0: daily card is written with
 `nova-write --nearest` (CIELAB nearest, no dither — flat artwork
 stays flat; Preview/zoom/stats use the same nearest conversion,
 ordinary images keep Atkinson) and Daily fetch falls back to a
@@ -24,7 +42,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.12.0_arm64.deb
+sudo dpkg -i nova-case-app-v0.12.2_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```
@@ -115,7 +133,7 @@ badge when expert params deviate from the settled recipe.
   (e.g. HOLD STILL 14/20s) + last 3 log lines. **Hold Esc 1.5 s to
   abort** (red fill bar; D4/HOLD warns "Aborting leaves ghosting"):
   SIGTERM lets nova-write turn the RF field OFF, then SIGKILL after
-  700 ms if needed. L toggles full log; result banner at the end.
+  2.8 s if needed. L toggles full log; result banner at the end.
 - **Params**: regular = Precharge (15–60 s, default 30), Passes
   (1–5), Save log. Hold mode / D4 byte4 / TX driver live under
   **Advanced [Locked]** (Enter twice to unlock; feed/sparse marked
@@ -127,7 +145,30 @@ badge when expert params deviate from the settled recipe.
   (version/extension preserved), non-ASCII names shown as
   `[UTF#xxxx]`, detail line with size/date.
 
-## nova-write v0.6.3 changes (only these)
+## nova-write v0.6.5 changes (only these)
+
+`IsoDep::apdu` / `continue_chain`: when a transceive returns no
+data because the interrupt wait was cut short by an abort request,
+return the abort sentinel (field OFF, exit 130) instead of a plain
+no-answer error — aborting during D1/D8/D3 no longer reports FATAL
+no-answer, and aborting during D4 no longer logs a misleading
+"pass 1 D4 no answer; holding field anyway". Version bumped
+0.6.4 -> 0.6.5; the app looks for `nova-write-v0.6.5` after plain
+`nova-write`. Protocol core / APDU whitelist / PIN unchanged.
+
+## nova-write v0.6.4 changes
+
+`main` split into `run() -> Result<(), i32>`: every error/abort
+branch returns a code instead of `process::exit`, so Chip/Power
+Drop (RF field off, ext_5v_out 5V off, GPIO release) always runs
+before exit. Abort checks inside the ISO-DEP WTX chain (plus a
+chip-level abort hook cutting long interrupt waits) and 200 ms
+stepped Sparse/Feed hold sleeps. Exact 552x768 `--image` skips
+crop/resize (pixel-for-pixel palette mapping). Version bumped
+0.6.3 -> 0.6.4; the app looks for `nova-write-v0.6.4` after plain
+`nova-write`. Protocol core / APDU whitelist / PIN unchanged.
+
+## nova-write v0.6.3 changes
 
 New `--nearest` flag: no-dither CIELAB nearest-colour mapping for
 `--image` (applies to `--preview` too, so preview = written frame;
@@ -147,15 +188,17 @@ device), nearest-mode write on the real case, plus earlier items:
 APPLaunch fb0/evdev grab behaviour, udev group access + overlay
 oneshot + tmpfiles LED permission on real hardware, SIGTERM
 field-off timing mid-write, scan Write-Now handoff, GUI end-to-end
-write. Host-verified: unit tests — app 35 (incl. latest.json parse,
+write. Host-verified: unit tests — app 40 (incl. terminal D4 phase-pill colour, WRITE_DONE outcome, preview-origin, text-weight, cap-node and temp-path cases; plus latest.json parse,
 image URL join, daily_url/daily_mirror config, mirror fallback
 order/cancel/both-fail, daily nearest write+preview args, cache
-filename, curl error classes), nova-write 18 (incl. nearest
+filename, curl error classes), nova-write 20 (incl. abort-vs-no-answer sentinel, exact-size no-resample, nearest
 solid-block zero-speckle + intermediate-colour mapping), probe 7;
 both default daily sources answered HTTP 200 from the host
 (latest.json + mirror PNG, same 48,786-byte card); demo renders of
-the v0.12.0 screens (screens-v0.12.0.png: dithered vs nearest
-Preview, daily fetching / trying-mirror, both-sources-failed);
+the v0.12.2 screens (screens-v0.12.2.png: WRITE DONE green /
+LOW POWER (68CA) amber with amber D4 pill / FAILED red /
+Stopping RF without do-not-move / scan Write (WARN) / Preview
+D3 line);
 D3 comparison on cards/2026-12-24.png via `nova-write --preview`
 stats (Atkinson 90 packets vs nearest 88); aarch64 build,
 deb contents/hash.

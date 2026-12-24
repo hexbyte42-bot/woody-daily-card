@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.12.1 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.12.2 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.4 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.5 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.12.2: review round-3 boundary fixes — LOW POWER/FAILED
+//! terminal phase bar marks D4 amber/red (not all-green), Stopping
+//! RF drops the do-not-move hint, nfc_status short-circuits while
+//! RF is on (no per-frame node opens; 2 s cache otherwise), abort
+//! triggers only once. Bundled nova-write v0.6.5: a transceive cut
+//! short by abort returns the abort sentinel (exit 130), not a
+//! misleading no-answer.
 //! v0.12.1: Rust-review fixes — WRITE_DONE only green on D4 SW=9000
 //! (68CA = amber LOW POWER, no-answer = red FAILED), abort grace
 //! 2.8 s with Stopping RF screen, Preview Esc returns to its origin,
@@ -56,7 +63,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.12.1";
+const VERSION: &str = "0.12.2";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -1588,7 +1595,7 @@ fn nova_write_bin() -> String {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for name in ["nova-write", "nova-write-v0.6.4", "nova-write-v0.6.3"] {
+            for name in ["nova-write", "nova-write-v0.6.5", "nova-write-v0.6.4"] {
                 let cand = dir.join(name);
                 if cand.exists() {
                     return cand.to_string_lossy().to_string();
@@ -1974,11 +1981,30 @@ fn nfc_status(rf_on: bool) -> NfcStatus {
     if std::env::var_os("NOVA_FB").is_some() {
         return if rf_on { NfcStatus::RfOn } else { NfcStatus::Ready };
     }
-    // Same node list as cap_precheck: spidev + gpiochip0 + ext_5v_out.
-    match cap_precheck() {
-        CapCheck::Ok => if rf_on { NfcStatus::RfOn } else { NfcStatus::Ready },
-        _ => NfcStatus::NoSpi,
+    // RF on means cap_gate already passed and nova-write is running:
+    // short-circuit instead of open()ing the three cap nodes on
+    // every redraw (~20/s during write/scan polling).
+    if rf_on {
+        return NfcStatus::RfOn;
     }
+    // Non-RF: cache the precheck for 2 s (topbar redraws often).
+    static CACHE: Mutex<Option<(Instant, NfcStatus)>> = Mutex::new(None);
+    if let Ok(g) = CACHE.lock() {
+        if let Some((t, s)) = *g {
+            if t.elapsed() < Duration::from_secs(2) {
+                return s;
+            }
+        }
+    }
+    // Same node list as cap_precheck: spidev + gpiochip0 + ext_5v_out.
+    let s = match cap_precheck() {
+        CapCheck::Ok => NfcStatus::Ready,
+        _ => NfcStatus::NoSpi,
+    };
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((Instant::now(), s));
+    }
+    s
 }
 
 /// Breadcrumb topbar (not fake tabs): HOME / IMAGE > PREVIEW / ...
@@ -2949,6 +2975,27 @@ struct WriteView<'a> {
     packets: usize,
     elapsed_secs: u64,
 }
+/// Phase-pill colours (bg, fg, frame). Terminal LOW POWER/FAILED
+/// arrives with phase=done (pi=5, nova-write still held the field),
+/// which would light all five pills mint; mark the D4 pill (index
+/// 3) amber/red instead so the bar agrees with the banner.
+fn phase_cell(i: usize, pi: usize, done: bool, outcome: WriteOutcome) -> (u16, u16, Option<u16>) {
+    if done && pi == 5 && outcome != WriteOutcome::Done && i == 3 {
+        let c = if outcome == WriteOutcome::Failed { RED } else { AMBER };
+        (CARD_BG, c, Some(c))
+    } else if done && outcome == WriteOutcome::Done {
+        (PHASE_DONE_BG, ACCENT, Some(ACCENT))
+    } else if i < pi {
+        (PHASE_DONE_BG, ACCENT, Some(ACCENT))
+    } else if i == pi && !done {
+        (ACCENT, ACCENT_DARK, Some(ACCENT))
+    } else if i == pi && done {
+        let c = if outcome == WriteOutcome::Failed { RED } else { AMBER };
+        (CARD_BG, c, Some(c))
+    } else {
+        (CARD_BG, TEXT_DIM, None)
+    }
+}
 fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
     topbar_rf(fb, "WRITE", app.params.is_lab(), !v.done);
     card(fb, 5, CARD_Y, 310, 72, false);
@@ -2957,17 +3004,7 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
     let pi = phase_index(v.phase);
     for (i, name) in PHASES.iter().enumerate() {
         let x = 12 + i as i32 * 60;
-        let (bg, fg, frame) = if v.done && v.outcome == WriteOutcome::Done {
-            (PHASE_DONE_BG, ACCENT, Some(ACCENT))
-        } else if i < pi || (v.done && i < pi) {
-            (PHASE_DONE_BG, ACCENT, Some(ACCENT))
-        } else if i == pi && !v.done {
-            (ACCENT, ACCENT_DARK, Some(ACCENT))
-        } else if i == pi && v.done {
-            (CARD_BG, if v.outcome == WriteOutcome::Failed { RED } else { AMBER }, Some(if v.outcome == WriteOutcome::Failed { RED } else { AMBER }))
-        } else {
-            (CARD_BG, TEXT_DIM, None)
-        };
+        let (bg, fg, frame) = phase_cell(i, pi, v.done, v.outcome);
         fb.round_rect(x, 33, 54, 16, 4, bg);
         if let Some(fc) = frame {
             fb.round_frame(x, 33, 54, 16, 4, fc);
@@ -3023,7 +3060,7 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
             fb.round_rect(14, 84, filled - 4, 6, 3, ACCENT);
         }
     }
-    if !v.done {
+    if !v.done && !v.stopping {
         fb.text(262, 58, "do not", AMBER);
         fb.text(262, 70, "move!", AMBER);
     }
@@ -3265,8 +3302,11 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
             },
             Err(_) => {}
         }
-        // long-press abort trigger
-        if !done && aborting_since.is_none() {
+        // Long-press abort trigger: fire once only. (After SIGKILL
+        // aborting_since resets to None; gating on that alone would
+        // re-send SIGTERM + duplicate the log line while Esc is
+        // still held and the child not yet reaped.)
+        if !done && !aborted {
             if let Some(t) = esc_since {
                 if t.elapsed() >= Duration::from_millis(1500) {
                     aborted = true;
@@ -3969,6 +4009,18 @@ mod tests {
         .iter()
         .any(|l| l.contains("ext_5v_out")));
         assert!(cap_check_lines(&CapCheck::Ok).is_empty());
+    }
+
+    #[test]
+    fn terminal_phase_bar_marks_d4() {
+        // LOW POWER/FAILED arrive phase=done (pi=5): D4 pill must be
+        // amber/red, not mint like the rest.
+        assert_eq!(phase_cell(3, 5, true, WriteOutcome::LowPower).1, AMBER);
+        assert_eq!(phase_cell(3, 5, true, WriteOutcome::Failed).1, RED);
+        assert_eq!(phase_cell(4, 5, true, WriteOutcome::LowPower).1, ACCENT);
+        assert_eq!(phase_cell(3, 5, true, WriteOutcome::Done).1, ACCENT);
+        // In-progress D4 stays the current (mint fill) pill.
+        assert_eq!(phase_cell(3, 3, false, WriteOutcome::Failed).0, ACCENT);
     }
 
     #[test]

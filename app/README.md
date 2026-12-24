@@ -6,8 +6,8 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.12.0**, nova-write **v0.6.3**.
-Detailed per-version notes: see `README-app.md` (v0.12.0).
+Current versions: nova-case-app **v0.12.2**, nova-write **v0.6.5**.
+Detailed per-version notes: see `README-app.md` (v0.12.2).
 
 ## Layout
 

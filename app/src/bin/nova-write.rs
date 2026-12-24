@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.4 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.5 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //!
@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.4";
+const VERSION: &str = "0.6.5";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -180,6 +180,30 @@ fn sw_of(resp: &[u8]) -> Option<u16> {
 }
 
 impl IsoDep {
+    /// Error for a transceive that returned no data. If the wait was
+    /// cut short by an abort request (Chip::wait_interrupt returns
+    /// early, data=None), this is an abort, not a comms timeout:
+    /// field OFF + ABORT_SENTINEL so callers exit 130. Otherwise the
+    /// plain no-answer message.
+    fn no_answer<B: chip::Bus>(
+        chip: &mut Chip<B>,
+        log: &mut Log,
+        label: &str,
+        what: &str,
+        irq: u32,
+    ) -> String {
+        if abort_requested() {
+            log.event(&format!("phase=aborted at={label}"));
+            log.line(&format!(
+                "RESULT: ABORTED during {label} (SIGINT/SIGTERM) — turning RF field OFF"
+            ));
+            chip.field_off();
+            ABORT_SENTINEL.to_string()
+        } else {
+            format!("{label}: no answer{what} (irq {})", irq_str(irq))
+        }
+    }
+
     fn apdu<B: chip::Bus>(
         &mut self,
         chip: &mut Chip<B>,
@@ -221,9 +245,10 @@ impl IsoDep {
                 log.line(&format!("  TX {label} I-block PCB=0x{pcb:02X}: {}", hex(&frame)));
             }
             let ex = chip.transceive(&frame, timeout);
+            let irq = ex.irq;
             let data = ex
                 .data
-                .ok_or_else(|| format!("{label}: no answer (irq {})", irq_str(ex.irq)))?;
+                .ok_or_else(|| Self::no_answer(chip, log, label, "", irq))?;
             if apdu.len() <= 32 {
                 log.line(&format!("  RX {label} (irq {}): {}", irq_str(ex.irq), hex(&data)));
             }
@@ -238,8 +263,9 @@ impl IsoDep {
                     if rpcb & 0x10 != 0 {
                         let rack = 0xA2 | (rpcb & 0x01);
                         let ex2 = chip.transceive(&[rack], timeout);
+                        let irq2 = ex2.irq;
                         let d2 = ex2.data.ok_or_else(|| {
-                            format!("{label}: no answer after R(ACK) (irq {})", irq_str(ex2.irq))
+                            Self::no_answer(chip, log, label, " after R(ACK)", irq2)
                         })?;
                         return self.continue_chain(chip, log, d2, response, timeout, label);
                     }
@@ -261,8 +287,9 @@ impl IsoDep {
                     timeout = (self.fwt_ms.max(200) * wtxm as u64) + 100;
                     log.line(&format!("  {label}: S(WTX) WTXM={wtxm}, timeout now {timeout} ms; echoing"));
                     let ex2 = chip.transceive(&[0xF2, wtxm], timeout);
+                    let irq2 = ex2.irq;
                     let d2 = ex2.data.ok_or_else(|| {
-                        format!("{label}: no answer after WTX echo (irq {})", irq_str(ex2.irq))
+                        Self::no_answer(chip, log, label, " after WTX echo", irq2)
                     })?;
                     return self.continue_chain(chip, log, d2, response, timeout, label);
                 }
@@ -298,9 +325,10 @@ impl IsoDep {
             if rpcb & 0xE2 == 0xE2 {
                 let wtxm = frame.get(1).copied().unwrap_or(1).max(1);
                 let ex = chip.transceive(&[0xF2, wtxm], timeout * wtxm as u64);
+                let irq = ex.irq;
                 frame = ex
                     .data
-                    .ok_or_else(|| format!("{label}: no answer after WTX echo (irq {})", irq_str(ex.irq)))?;
+                    .ok_or_else(|| Self::no_answer(chip, log, label, " after WTX echo", irq))?;
                 continue;
             }
             if rpcb & 0xE2 != 0x02 {
@@ -313,9 +341,10 @@ impl IsoDep {
             }
             let rack = 0xA2 | (rpcb & 0x01);
             let ex = chip.transceive(&[rack], timeout);
+            let irq = ex.irq;
             frame = ex
                 .data
-                .ok_or_else(|| format!("{label}: no answer after R(ACK) (irq {})", irq_str(ex.irq)))?;
+                .ok_or_else(|| Self::no_answer(chip, log, label, " after R(ACK)", irq))?;
         }
     }
 }
@@ -1569,6 +1598,22 @@ mod tests {
         assert_eq!(p.fsc, 256);
         assert_eq!(p.fwi, 10);
         assert_eq!(fwt_ms(p.fwi), 310);
+    }
+
+    #[test]
+    fn no_answer_after_abort_is_sentinel_not_timeout() {
+        use chip::mock::MockBus;
+        let mut bus = MockBus::default();
+        bus.regs[0x3F] = 0x2A; // REG_IC_IDENTITY type bits
+        let mut chip = Chip::open(bus, None).unwrap();
+        let mut log = Log { start: Instant::now(), file: None, events: false };
+        ABORT.store(false, Ordering::SeqCst);
+        let e = IsoDep::no_answer(&mut chip, &mut log, "D4", "", 0);
+        assert!(e.contains("no answer"), "{e}");
+        ABORT.store(true, Ordering::SeqCst);
+        let e = IsoDep::no_answer(&mut chip, &mut log, "D4", " after WTX echo", 0);
+        ABORT.store(false, Ordering::SeqCst);
+        assert_eq!(e, ABORT_SENTINEL);
     }
 
     #[test]
