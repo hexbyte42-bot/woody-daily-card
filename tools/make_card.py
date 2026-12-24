@@ -117,10 +117,9 @@ def main():
                (200, 30, 30) if i >= 2 else (20, 20, 20), sw=1)
         y += 78
     # date only, no text signature (the seal already carries "Woody");
-    # left-aligned with the yellow rule, seal stamped bottom-right
+    # centered, seal stamped bottom-right (clear of the date)
     sig = date.replace('-', '.')
-    sf28 = ImageFont.truetype(wenkai, 28)
-    d.text((126, 690), sig, font=sf28, fill=(90, 90, 90))
+    center(sig, 690, wenkai, 28, (90, 90, 90))
     # Woody avatar seal, hand-stamped: date-seeded position jitter and
     # slight rotation, so each day lands a little differently but
     # regenerating the same date reproduces the same stamp.
