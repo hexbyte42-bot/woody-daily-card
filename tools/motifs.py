@@ -7,9 +7,11 @@ with red/yellow accents, on white. Low non-white ratio by design.
 """
 import math
 
-INK = (20, 20, 20)
-RED = (200, 30, 30)
-YEL = (240, 190, 20)
+# exact nova-write 4-colour e-ink palette: black / white / yellow / red
+INK = (0, 0, 0)
+RED = (200, 40, 35)
+YEL = (240, 190, 0)
+WHITE = (255, 255, 255)
 W = 6  # stroke width
 
 
@@ -52,7 +54,7 @@ def cat(d, cx, cy):
 
 def moon_stars(d, cx, cy):
     d.pieslice([cx - 62, cy - 62, cx + 62, cy + 62], 55, 305, fill=YEL)
-    d.ellipse([cx - 18, cy - 66, cx + 78, cy + 58], fill=(255, 255, 255))
+    d.ellipse([cx - 18, cy - 66, cx + 78, cy + 58], fill=WHITE)
     _star(d, cx + 52, cy - 48, 16)
     _star(d, cx + 76, cy + 6, 12, RED)
     _star(d, cx + 30, cy + 48, 11)
@@ -118,9 +120,12 @@ def tree(d, cx, cy):
     _line(d, [(cx, cy + 30), (cx - 34, cy - 2)])
     _line(d, [(cx, cy + 16), (cx + 36, cy - 16)])
     for x, y, r in [(-38, -34, 30), (38, -40, 32), (0, -62, 36)]:
+        # white fill first so trunk/branch lines and earlier canopy
+        # outlines don't show through the blob
         d.ellipse([cx + x - r, cy + y - r, cx + x + r, cy + y + r],
-                  outline=INK, width=W)
-    for x, y in [(-40, -30), (30, -58), (44, -24), (-6, -76), (8, -38)]:
+                  fill=WHITE, outline=INK, width=W)
+    # fruit placed clear of every canopy outline (no dot straddles a line)
+    for x, y in [(-48, -28), (50, -50), (-12, -82), (16, -80), (38, -28)]:
         _dot(d, cx + x, cy + y, 6, RED)  # fruit
     _line(d, [(cx - 56, cy + 70), (cx + 56, cy + 70)], fill=YEL, w=5)
     _dot(d, cx - 70, cy + 58, 4, INK)
@@ -131,7 +136,7 @@ def umbrella(d, cx, cy):
     d.pieslice([cx - 84, cy - 66, cx + 84, cy + 62], 180, 360, fill=RED)
     for x in (-56, -28, 0, 28, 56):  # scalloped edge
         d.ellipse([cx + x - 14, cy - 14, cx + x + 14, cy + 10],
-                  fill=(255, 255, 255))
+                  fill=WHITE)
     _line(d, [(cx, cy - 66), (cx, cy - 80)])
     _line(d, [(cx, cy - 2), (cx, cy + 54)])
     d.arc([cx, cy + 36, cx + 36, cy + 72], 0, 180, fill=INK, width=W)  # hook
@@ -200,9 +205,9 @@ def lantern(d, cx, cy):
     d.ellipse([cx - 56, cy - 44, cx + 56, cy + 44], fill=RED)
     for rx in (20, 40):  # ribs
         d.arc([cx - rx, cy - 44, cx + rx, cy + 44], 90, 270,
-              fill=(255, 255, 255), width=4)
+              fill=WHITE, width=4)
         d.arc([cx - rx, cy - 44, cx + rx, cy + 44], 270, 90,
-              fill=(255, 255, 255), width=4)
+              fill=WHITE, width=4)
     _dot(d, cx, cy, 10, YEL)  # glowing core
     d.rectangle([cx - 22, cy + 44, cx + 22, cy + 56], fill=INK)
     _line(d, [(cx, cy + 56), (cx, cy + 72)], fill=RED)
@@ -215,20 +220,24 @@ def lantern(d, cx, cy):
 
 def bee(d, cx, cy):
     """A bee — busy, sweet (kept from the old name)."""
-    d.ellipse([cx - 58, cy - 6, cx + 30, cy + 58], outline=INK, width=W)  # body
+    _line(d, [(cx - 58, cy + 26), (cx - 82, cy + 34)])                      # sting
+    d.ellipse([cx - 44, cy - 56, cx + 8, cy - 8],
+              fill=WHITE, outline=INK, width=5)                            # wings
+    d.ellipse([cx - 6, cy - 62, cx + 40, cy - 16],
+              fill=WHITE, outline=INK, width=5)
+    d.ellipse([cx - 58, cy - 6, cx + 30, cy + 58],
+              fill=WHITE, outline=INK, width=W)                            # body
     for x in (-34, -12, 10):  # stripes
         d.arc([cx + x - 16, cy - 6, cx + x + 16, cy + 58], 270, 90,
               fill=YEL, width=9)
-    d.ellipse([cx + 22, cy - 16, cx + 72, cy + 34], outline=INK, width=W)  # head
+    d.ellipse([cx + 22, cy - 16, cx + 72, cy + 34],
+              fill=WHITE, outline=INK, width=W)                            # head
     _dot(d, cx + 54, cy + 2, 5, INK)
     d.arc([cx + 40, cy + 6, cx + 64, cy + 26], 15, 140, fill=INK, width=4)
     _line(d, [(cx + 44, cy - 14), (cx + 36, cy - 38)])                     # antennae
     _line(d, [(cx + 58, cy - 14), (cx + 62, cy - 38)])
     _dot(d, cx + 36, cy - 40, 6, RED)
     _dot(d, cx + 62, cy - 40, 6, RED)
-    d.ellipse([cx - 44, cy - 56, cx + 8, cy - 8], outline=INK, width=5)    # wings
-    d.ellipse([cx - 6, cy - 62, cx + 40, cy - 16], outline=INK, width=5)
-    _line(d, [(cx - 58, cy + 26), (cx - 82, cy + 34)])                      # sting
     for x, y in [(-84, -34), (-62, -58)]:
         _dot(d, cx + x, cy + y, 4, INK)
 
@@ -239,57 +248,65 @@ def draw_seal(d, x, y, size, font):
     Avatar = cream plush round little person (Woody's current avatar):
     hooded one-piece round body, pale face plate, two bean eyes, small
     smile arc, blush dots — plus a cowboy hat for Woody （胡迪）.
-    Strokes >=5px so it survives 4-colour e-ink at seal size.
-    `font` is a PIL font (~size*0.24) for "Woody".
+    Stroke hierarchy at the 84px baseline (scaled by s): outer contour
+    and hat brim 4px, face plate / features 3px, smile 2.5px — bold
+    enough to survive 4-colour e-ink, fine enough that the face keeps
+    clear air around the eyes. `font` is a PIL font (~size*0.24).
     """
     s = size / 84.0
     cx = x + size / 2
     d.rounded_rectangle([x, y, x + size, y + size], 10 * s, fill=RED)
-    w = max(4, round(5 * s))
-    white = (255, 255, 255)
+    w_outer = max(1, int(4 * s + 0.5))    # body contour, hat crown + brim
+    w_face = max(1, int(3 * s + 0.5))     # face plate, arms, feet
+    w_smile = max(1, int(2.5 * s + 0.5))  # smile arc
     # hooded round body: tall blob, wider belly (shifted down for the hat)
-    d.rounded_rectangle([cx - 22 * s, y + 14 * s, cx + 22 * s, y + 56 * s],
-                        20 * s, outline=white, width=w)
+    d.rounded_rectangle([cx - 24 * s, y + 14 * s, cx + 24 * s, y + 56 * s],
+                        21 * s, outline=WHITE, width=w_outer)
     # little arms at the sides
-    d.arc([cx - 29 * s, y + 34 * s, cx - 14 * s, y + 54 * s],
-          100, 260, fill=white, width=w)
-    d.arc([cx + 14 * s, y + 34 * s, cx + 29 * s, y + 54 * s],
-          -80, 80, fill=white, width=w)
-    # cowboy hat: rounded crown + wide flat brim (ellipse, front arc)
+    d.arc([cx - 31 * s, y + 34 * s, cx - 15 * s, y + 54 * s],
+          100, 260, fill=WHITE, width=w_face)
+    d.arc([cx + 15 * s, y + 34 * s, cx + 31 * s, y + 54 * s],
+          -80, 80, fill=WHITE, width=w_face)
+    # cowboy hat. First paint the brim's disc back to red so the head's
+    # top arc doesn't show through / collide with the brim, then crown
+    # and brim outline on top of the cleaned ground.
+    d.ellipse([cx - 29 * s, y + 8 * s, cx + 29 * s, y + 20 * s], fill=RED)
     d.arc([cx - 13 * s, y + 1 * s, cx + 13 * s, y + 17 * s],
-          180, 360, fill=white, width=w)                      # crown top
+          180, 360, fill=WHITE, width=w_outer)                # crown top
     d.line([(cx - 13 * s, y + 9 * s), (cx - 13 * s, y + 13 * s)],
-           fill=white, width=w)                               # crown sides
+           fill=WHITE, width=w_outer)                         # crown sides
     d.line([(cx + 13 * s, y + 9 * s), (cx + 13 * s, y + 13 * s)],
-           fill=white, width=w)
+           fill=WHITE, width=w_outer)
     d.ellipse([cx - 29 * s, y + 8 * s, cx + 29 * s, y + 20 * s],
-              outline=white, width=w)                         # brim
-    # face plate
-    d.rounded_rectangle([cx - 15 * s, y + 20 * s, cx + 15 * s, y + 42 * s],
-                        9 * s, outline=white, width=w)
+              outline=WHITE, width=w_outer)                  # brim
+    # face plate: widened so eyes/blush keep clear air from the edge
+    d.rounded_rectangle([cx - 16.5 * s, y + 24 * s, cx + 16.5 * s, y + 46 * s],
+                        10 * s, outline=WHITE, width=w_face)
     # bean eyes
     for dx in (-7.5, 7.5):
         r = 2.8 * s
-        d.ellipse([cx + dx * s - r, y + 29 * s - r,
-                   cx + dx * s + r, y + 29 * s + r], fill=white)
+        d.ellipse([cx + dx * s - r, y + 32 * s - r,
+                   cx + dx * s + r, y + 32 * s + r], fill=WHITE)
     # smile arc
-    d.arc([cx - 6 * s, y + 28 * s, cx + 6 * s, y + 40 * s],
-          35, 145, fill=white, width=max(3, round(3.5 * s)))
-    # blush: two short dash clusters under the eyes
-    for dx in (-11, 11):
+    d.arc([cx - 6 * s, y + 31 * s, cx + 6 * s, y + 42 * s],
+          35, 145, fill=WHITE, width=w_smile)
+    # blush: two dots under the eyes, clear of the face-plate edge
+    for dx in (-11.5, 11.5):
         r = 1.9 * s
-        d.ellipse([cx + dx * s - r, y + 35 * s - r,
-                   cx + dx * s + r, y + 35 * s + r], fill=white)
+        d.ellipse([cx + dx * s - r, y + 38 * s - r,
+                   cx + dx * s + r, y + 38 * s + r], fill=WHITE)
     # stubby feet
     d.line([(cx - 12 * s, y + 56 * s), (cx - 12 * s, y + 59 * s)],
-           fill=white, width=w)
+           fill=WHITE, width=w_face)
     d.line([(cx + 12 * s, y + 56 * s), (cx + 12 * s, y + 59 * s)],
-           fill=white, width=w)
-    # "Woody" under the avatar
+           fill=WHITE, width=w_face)
+    # "Woody" under the avatar, lifted 2.5px so the y descender clears
+    # the seal's bottom edge
     t = "Woody"
     tw = d.textlength(t, font=font)
-    d.text((x + (size - tw) / 2, y + 60 * s), t, font=font,
-           fill=white, stroke_width=1, stroke_fill=white)
+    d.text((x + (size - tw) / 2, y + 57.5 * s), t, font=font,
+           fill=WHITE, stroke_width=max(1, int(0.7 * s + 0.5)),
+           stroke_fill=WHITE)
 
 
 MOTIFS = {
@@ -300,31 +317,51 @@ MOTIFS = {
     "lantern": lantern, "bee": bee,
 }
 
-# keyword -> motif, checked in order against the day's text
+# keyword phrases -> motif, checked in order against the day's text.
+# Phrases, not single characters: a lone 大/小/平/安 must not trigger a
+# motif. Specific festival words come first so e.g. 平安夜 beats 燈火.
 KEYWORDS = [
-    ("lantern", "燈光亮平安夜回家溫暖"),
-    ("moon", "月夢睡晚安星"),
-    ("umbrella", "雨傘濕"),
-    ("sailboat", "船海航遠方"),
-    ("whale", "鯨深海大"),
-    ("cat", "貓懶窩"),
-    ("tree", "樹春花葉生長"),
-    ("plane", "飛信想念寄"),
-    ("balloon", "氣球天空飄自由"),
-    ("lighthouse", "路方向迷指引"),
-    ("firefly", "螢夏小蟲"),
-    ("telescope", "星空宇宙望"),
-    ("sun", "太陽早晨晴醒"),
-    ("bee", "忙蜜甜工作"),
+    ("christmas_tree", ("聖誕", "平安夜")),
+    ("cake", ("生日", "蛋糕")),
+    ("qixi", ("七夕", "鵲橋", "情人節")),
+    ("tangyuan", ("湯圓", "元宵")),
+    ("mooncake", ("月餅", "中秋")),
+    ("zongzi", ("粽子", "端午")),
+    ("firecracker", ("鞭炮", "除夕", "春節", "過年")),
+    ("fireworks", ("煙火", "煙花", "跨年", "元旦")),
+    ("pumpkin", ("萬聖", "南瓜")),
+    ("lantern", ("燈火", "燈籠", "溫暖")),
+    ("whale", ("鯨", "深海")),
+    ("moon", ("月亮", "月光", "晚安", "好夢", "夢境")),
+    ("umbrella", ("雨傘", "撐傘", "傘下")),
+    ("sailboat", ("帆船", "航海", "出航", "船帆")),
+    ("cat", ("貓咪", "貓兒", "擼貓")),
+    ("tree", ("大樹", "小樹", "樹葉", "春天", "花開", "生長")),
+    ("plane", ("紙飛機", "飛機", "想念", "寄信", "遠行")),
+    ("balloon", ("氣球", "熱氣球", "天空", "自由", "飄浮")),
+    ("lighthouse", ("燈塔", "迷路", "方向", "指引")),
+    ("firefly", ("螢火蟲", "螢火", "夏夜", "蟲鳴")),
+    ("telescope", ("星空", "宇宙", "望遠鏡", "銀河")),
+    ("sun", ("太陽", "早晨", "晴天", "醒來", "陽光")),
+    ("bee", ("蜜蜂", "蜂蜜", "忙碌", "工作", "甜蜜")),
+    ("snow", ("下雪", "雪花", "雪人", "積雪")),
+    ("rain", ("下雨", "雨天", "雨聲", "淋濕")),
 ]
+
+
+def _keyword_motif(text):
+    joined = "".join(text)
+    for name, phrases in KEYWORDS:
+        if any(ph in joined for ph in phrases):
+            return name
+    return None
 
 
 def pick_motif(date_str, text):
     """Keyword match on the day's text, else rotate by date ordinal."""
-    joined = "".join(text)
-    for name, keys in KEYWORDS:
-        if any(k in joined for k in keys):
-            return name
+    hit = _keyword_motif(text)
+    if hit:
+        return hit
     names = list(MOTIFS)
     y, m, dd = (int(p) for p in date_str.split("-"))
     import datetime
@@ -334,7 +371,12 @@ def pick_motif(date_str, text):
 # ---------- weather motifs ----------
 
 def _cloud(d, cx, cy, s=1.0):
-    """Puffy cloud outline centred at (cx, cy), scale s."""
+    """Puffy cloud centred at (cx, cy), scale s. White-filled first so
+    whatever is behind it (the partly-cloudy sun) is occluded."""
+    d.ellipse([cx - 70 * s, cy - 26 * s, cx - 6 * s, cy + 38 * s], fill=WHITE)
+    d.ellipse([cx - 44 * s, cy - 52 * s, cx + 30 * s, cy + 22 * s], fill=WHITE)
+    d.ellipse([cx + 4 * s, cy - 34 * s, cx + 74 * s, cy + 36 * s], fill=WHITE)
+    d.rectangle([cx - 38 * s, cy, cx + 40 * s, cy + 38 * s], fill=WHITE)
     d.arc([cx - 70 * s, cy - 26 * s, cx - 6 * s, cy + 38 * s],
           90, 270, fill=INK, width=W)
     d.arc([cx - 44 * s, cy - 52 * s, cx + 30 * s, cy + 22 * s],
@@ -474,8 +516,10 @@ def tangyuan(d, cx, cy):
     _line(d, [(cx - 76, cy + 43), (cx + 76, cy + 43)])
     _line(d, [(cx - 34, cy + 84), (cx + 34, cy + 84)], fill=RED)
     for x, y in [(-40, 22), (0, 12), (40, 22)]:
+        # white fill masks the bowl rim behind each ball, so the rim
+        # line never slices through a tangyuan
         d.ellipse([cx + x - 24, cy + y - 24, cx + x + 24, cy + y + 24],
-                  outline=INK, width=W)
+                  fill=WHITE, outline=INK, width=W)
         _dot(d, cx + x, cy + y - 4, 5, RED)
     for x in (-30, 0, 30):  # steam
         d.arc([cx + x - 12, cy - 58, cx + x + 12, cy - 18],
@@ -515,7 +559,10 @@ def qixi(d, cx, cy):
                    fill=col)
         d.pieslice([cx + hx, cy - 58, cx + hx + 30, cy - 28], 180, 360,
                    fill=col)
-        d.polygon([(cx + hx - 29, cy - 40), (cx + hx + 29, cy - 40),
+        # top vertices exactly on the lobes' diameter line (cy-43) and
+        # at the lobes' outer edges, so no white seam opens between
+        # the pieslices and the triangle
+        d.polygon([(cx + hx - 30, cy - 43), (cx + hx + 30, cy - 43),
                    (cx + hx, cy + 6)], fill=col)
     d.arc([cx - 88, cy - 6, cx + 88, cy + 96], 180, 360, fill=INK, width=W)
     for x in (-60, -30, 0, 30, 60):  # bridge planks / magpies
@@ -572,13 +619,6 @@ MOTIFS.update({
     "cake": cake, "pumpkin": pumpkin,
 })
 
-KEYWORDS += [
-    ("christmas_tree", "聖誕平安夜"),
-    ("cake", "生日蛋糕"),
-    ("snow", "雪"),
-    ("rain", "雨"),  # after umbrella: umbrella wins for 雨傘 text
-]
-
 # Fixed Gregorian festivals: (month, day) -> (festival name, motif)
 FIXED_FESTIVALS = {
     (1, 1): ("元旦", "fireworks"),
@@ -631,10 +671,9 @@ def pick_motif2(date_str, text, weather=None):
         return fest[1], fest[0]
     if weather:
         return WEATHER_MOTIFS[weather], None
-    joined = "".join(text)
-    for name, keys in KEYWORDS:
-        if any(k in joined for k in keys):
-            return name, None
+    hit = _keyword_motif(text)
+    if hit:
+        return hit, None
     import datetime
     y, m, dd = (int(p) for p in date_str.split("-"))
     return ROTATION[datetime.date(y, m, dd).toordinal() % len(ROTATION)], None

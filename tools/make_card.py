@@ -10,16 +10,32 @@ Text should be Traditional Chinese (ChenYuluoyan handwriting font
 lacks many Simplified glyphs); missing glyphs are reported.
 Fonts are looked up in ~/workspace/fonts-src (dev machine) or
 $BUZZ_FONT_DIR. Lines after the first two are rendered red.
+All colours are the exact nova-write 4-colour palette (black/white/
+yellow/red); ink coverage stats are printed and stored in the JSON.
 """
+import argparse
+import datetime
 import hashlib
 import json
+import math
 import os
 import random
 import sys
+from collections import Counter
 
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import motifs  # noqa: E402
+
+PALETTE = {"white": motifs.WHITE, "black": motifs.INK,
+           "red": motifs.RED, "yellow": motifs.YEL}
+# full-width punctuation that hangs: when centring, half its width is
+# discounted so the visible body of the line sits centred and the
+# punctuation spills into the right margin instead of dragging the
+# whole line left
+HANGING_PUNCT = "，。！？、"
 
 
 def font_path(name, *fallbacks):
@@ -45,53 +61,88 @@ def missing_glyphs(font_file, text):
     return sorted({c for c in text if ord(c) not in cmap and not c.isspace()})
 
 
-def stamp_seal(motifs, wenkai, rng, angle, size=84):
-    """Render the seal on a transparent layer, rotate it a touch and
-    roughen the ink slightly, like a real hand stamp. Supersampled 3x
-    so rotation/downscale stays crisp on e-ink."""
+def stamp_seal(wenkai, rng, angle, size=84):
+    """Render the seal, roughen it like a real hand stamp, rotate a touch.
+
+    Ageing is hard-edged only: a few pure-white specks and hairline
+    cracks drawn straight onto the red block (seeded, so the same date
+    reproduces the same stamp). No translucent blotches. The layer is
+    supersampled 3x for a clean rotation, then every pixel is snapped
+    to the palette (transparent / red / white) so the stamp carries no
+    pink or grey intermediate colours onto the card.
+    """
     ss = 3
     layer = Image.new("RGBA", (size * ss, size * ss), (0, 0, 0, 0))
-    motifs.draw_seal(ImageDraw.Draw(layer), 0, 0, size * ss,
+    d = ImageDraw.Draw(layer)
+    motifs.draw_seal(d, 0, 0, size * ss,
                      ImageFont.truetype(wenkai, 20 * ss))
-    # uneven ink: multiply alpha by a few soft random blotches
-    alpha = layer.getchannel("A")
-    blotch = Image.new("L", layer.size, 255)
-    bd = ImageDraw.Draw(blotch)
-    for _ in range(14):
-        r = rng.uniform(18, 55) * ss
-        x, y = rng.uniform(0, size * ss), rng.uniform(0, size * ss)
-        bd.ellipse([x - r, y - r, x + r, y + r],
-                   fill=rng.randint(228, 252))
-    from PIL import ImageChops
-    layer.putalpha(ImageChops.multiply(alpha, blotch))
+    for _ in range(16):  # white specks where the ink missed
+        x = rng.uniform(5, size - 5) * ss
+        y = rng.uniform(5, size - 5) * ss
+        r = rng.uniform(0.6, 1.5) * ss
+        d.ellipse([x - r, y - r, x + r, y + r], fill=motifs.WHITE + (255,))
+    for _ in range(4):  # hairline cracks
+        x = rng.uniform(8, size - 8) * ss
+        y = rng.uniform(8, size - 8) * ss
+        ang = rng.uniform(0, math.pi)
+        ln = rng.uniform(4, 9) * ss
+        d.line([(x, y), (x + ln * math.cos(ang), y + ln * math.sin(ang))],
+               fill=motifs.WHITE + (255,), width=ss)
     layer = layer.rotate(angle, resample=Image.BICUBIC, expand=True)
-    return layer.resize((layer.width // ss, layer.height // ss),
-                        Image.LANCZOS)
+    layer = layer.resize((layer.width // ss, layer.height // ss),
+                         Image.LANCZOS)
+    # snap to palette: binary alpha, nearest of red/white
+    red, white = motifs.RED, motifs.WHITE
+    px = layer.load()
+    for j in range(layer.height):
+        for i in range(layer.width):
+            r, g, b, a = px[i, j]
+            if a < 128:
+                px[i, j] = (0, 0, 0, 0)
+            else:
+                dr = (r - red[0]) ** 2 + (g - red[1]) ** 2 + (b - red[2]) ** 2
+                dw = (r - 255) ** 2 + (g - 255) ** 2 + (b - 255) ** 2
+                px[i, j] = (red if dr <= dw else white) + (255,)
+    return layer
 
 
-def main():
-    if len(sys.argv) < 3:
-        raise SystemExit(__doc__)
-    args = sys.argv[1:]
-    motif_name = None
-    weather = None
-    while args[:1] in (["--motif"], ["--weather"]):
-        if args[0] == "--motif":
-            motif_name, args = args[1], args[2:]
-        else:
-            weather, args = args[1], args[2:]
-    date, lines = args[0], args[1:]
-    sys.path.insert(0, os.path.join(ROOT, "tools"))
-    import motifs
-    if weather is not None and weather not in motifs.WEATHER_MOTIFS:
-        raise SystemExit(f"unknown weather {weather}; choose from "
-                         f"{', '.join(motifs.WEATHER_MOTIFS)}")
-    festival = None
+def ink_stats(img):
+    """Exact-palette pixel coverage, as percentages of the whole card."""
+    counts = Counter(img.getdata())
+    total = img.width * img.height
+    stats = {f"{name}_pct": round(100 * counts.get(col, 0) / total, 3)
+             for name, col in PALETTE.items()}
+    stats["non_white_pct"] = round(100 - stats["white_pct"], 3)
+    stats["non_palette_pct"] = round(
+        100 - sum(stats[f"{n}_pct"] for n in PALETTE), 3)
+    return stats
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Generate a Woody daily card (552x768) + JSON.")
+    ap.add_argument("--motif", choices=list(motifs.MOTIFS),
+                    help="force this motif (overrides festival/weather/"
+                         "keyword/rotation)")
+    ap.add_argument("--weather", choices=list(motifs.WEATHER_MOTIFS),
+                    help="today's weather motif (festival still wins)")
+    ap.add_argument("date", help="card date, YYYY-MM-DD")
+    ap.add_argument("lines", nargs="+", help="card text, one arg per line "
+                    "(Traditional Chinese; lines after the first two are red)")
+    args = ap.parse_args(argv)
+    try:
+        datetime.date.fromisoformat(args.date)
+    except ValueError:
+        ap.error(f"date must be YYYY-MM-DD, got {args.date!r}")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    date, lines = args.date, args.lines
+    motif_name, festival = args.motif, None
     if motif_name is None:
-        motif_name, festival = motifs.pick_motif2(date, lines, weather)
-    if motif_name not in motifs.MOTIFS:
-        raise SystemExit(f"unknown motif {motif_name}; "
-                         f"choose from {', '.join(motifs.MOTIFS)}")
+        motif_name, festival = motifs.pick_motif2(date, lines, args.weather)
     chen = font_path("ChenYuluoyan-dehinted.ttf")
     wenkai = font_path("wenkai-tc/fonts/TTF/LXGWWenKaiTC-Medium.ttf")
     miss = missing_glyphs(chen, "".join(lines) + "今天的話")
@@ -99,46 +150,64 @@ def main():
         print(f"WARNING missing glyphs in handwriting font: {''.join(miss)}",
               file=sys.stderr)
 
-    img = Image.new("RGB", (552, 768), (255, 255, 255))
+    img = Image.new("RGB", (552, 768), motifs.WHITE)
     d = ImageDraw.Draw(img)
-    motifs.MOTIFS[motif_name](d, 276, 102)                    # line-art motif
-    d.rectangle([126, 196, 426, 204], fill=(240, 190, 20))   # yellow rule
+    motifs.MOTIFS[motif_name](d, 276, 116)                   # line-art motif
+    d.rectangle([126, 210, 426, 218], fill=motifs.YEL)       # yellow rule
 
-    def center(t, y, path, size, color=(20, 20, 20), sw=0):
+    def center(t, y, path, size, color=motifs.INK, sw=0):
         f = ImageFont.truetype(path, size)
         w = d.textlength(t, font=f)
+        if t and t[-1] in HANGING_PUNCT:  # hanging punctuation
+            w -= d.textlength(t[-1], font=f) / 2
         d.text(((552 - w) / 2, y), t, font=f, fill=color,
                stroke_width=sw, stroke_fill=color)
+        return f
 
-    center("今天的話", 225, chen, 60, sw=1)
-    y = 340
+    center("今天的話", 238, chen, 60, sw=1)
+    # body lines: vertically centred in the safe zone y in [315, 640],
+    # leading tightens as the line count grows
+    n = len(lines)
+    base_size = 50
+    leading = {1: 0, 2: 84, 3: 80, 4: 74, 5: 68}.get(n, 62)
+    if n > 1 and (n - 1) * leading + base_size > 640 - 315:
+        leading = (640 - 315 - base_size) / (n - 1)
+    block = (n - 1) * leading + base_size
+    y = 315 + (640 - 315 - block) / 2
     for i, line in enumerate(lines):
-        center(line, y, chen, 50,
-               (200, 30, 30) if i >= 2 else (20, 20, 20), sw=1)
-        y += 78
+        size = base_size
+        while size > 28 and d.textlength(
+                line, font=ImageFont.truetype(chen, size)) > 480:
+            size -= 2
+        if size != base_size:
+            print(f"WARNING line {i + 1} wider than 480px at {base_size}px; "
+                  f"shrunk to {size}px: {line}", file=sys.stderr)
+        center(line, y, chen, size,
+               motifs.RED if i >= 2 else motifs.INK, sw=1)
+        y += leading
     # date only, no text signature (the seal already carries "Woody");
-    # centered, seal stamped bottom-right (clear of the date)
-    sig = date.replace('-', '.')
-    center(sig, 690, wenkai, 28, (90, 90, 90))
+    # centred, seal stamped bottom-right (clear of the date)
+    center(date.replace('-', '.'), 690, wenkai, 25, motifs.INK)
     # Woody avatar seal, hand-stamped: date-seeded position jitter and
     # slight rotation, so each day lands a little differently but
     # regenerating the same date reproduces the same stamp.
     rng = random.Random(int(hashlib.sha256(date.encode()).hexdigest(), 16))
     dx, dy = rng.uniform(-10, 10), rng.uniform(-8, 8)
     angle = rng.uniform(-3, 3)
-    seal = stamp_seal(motifs, wenkai, rng, angle)
+    seal = stamp_seal(wenkai, rng, angle)
     cx, cy = 466 + dx, 698 + dy
     img.paste(seal, (round(cx - seal.width / 2), round(cy - seal.height / 2)),
               seal)
     seal_meta = {"dx": round(dx, 1), "dy": round(dy, 1),
                  "angle": round(angle, 2)}
 
+    stats = ink_stats(img)
     cards = os.path.join(ROOT, "cards")
     os.makedirs(cards, exist_ok=True)
     img.save(os.path.join(cards, f"{date}.png"))
     meta = {"date": date, "text": lines, "motif": motif_name,
-            "weather": weather, "festival": festival, "seal": seal_meta,
-            "image": f"cards/{date}.png"}
+            "weather": args.weather, "festival": festival, "seal": seal_meta,
+            **stats, "image": f"cards/{date}.png"}
     with open(os.path.join(cards, f"{date}.json"), "w") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
     with open(os.path.join(ROOT, "latest.json"), "w") as f:
@@ -152,8 +221,12 @@ def main():
     with open(os.path.join(ROOT, "index.json"), "w") as f:
         json.dump(index, f, ensure_ascii=False, indent=2)
     print(f"wrote cards/{date}.png (motif={motif_name} "
-          f"weather={weather} festival={festival}) + json, "
+          f"weather={args.weather} festival={festival}) + json, "
           f"latest.json, index.json ({len(index)} cards)")
+    print(f"ink: non-white {stats['non_white_pct']}% "
+          f"(black {stats['black_pct']}%, red {stats['red_pct']}%, "
+          f"yellow {stats['yellow_pct']}%, "
+          f"non-palette {stats['non_palette_pct']}%)")
 
 
 if __name__ == "__main__":
