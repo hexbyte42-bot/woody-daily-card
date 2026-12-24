@@ -1,0 +1,14 @@
+# NovaCase device access (pure declarative — no RUN/PROGRAM/IMPORT,
+# same policy as zero-cellular's 99-zero-cellular.rules).
+# UI + nova-write run unprivileged as pi; group membership grants access.
+# Narrowly scoped to exact kernel node names so system defaults and
+# uaccess tags for video/input are not overridden:
+# - spidev0.2: Cap ST25R3916; no system rule grants spi group by default.
+# - gpiochip0: Cap power rail GPIO; kept exact-name for the same reason.
+# - fb0: exact name only; group video matches the system convention.
+# Input event* intentionally NOT matched here: the base image already
+# grants group input on evdev nodes, and a wildcard would risk
+# clobbering uaccess/system rules.
+SUBSYSTEM=="spidev", KERNEL=="spidev0.2", MODE="0660", GROUP="spi"
+SUBSYSTEM=="gpio", KERNEL=="gpiochip0", MODE="0660", GROUP="gpio"
+SUBSYSTEM=="graphics", KERNEL=="fb0", MODE="0660", GROUP="video"

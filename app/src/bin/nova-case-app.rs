@@ -1,0 +1,4397 @@
+// SPDX-License-Identifier: MIT
+//! nova-case-app v0.12.0 — CardputerZero GUI for writing images to the
+//! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
+//! in-memory buffer flushed whole-frame, grabs the physical keyboard
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.3 as a subprocess
+//! (--events structured progress) so the protocol core (APDU
+//! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.12.0: daily card writes with nova-write --nearest (CIELAB
+//! nearest, no dither — flat artwork stays flat, Preview/zoom show
+//! the same nearest result; ordinary images keep Atkinson); Daily
+//! fetch tries two sources (raw.githubusercontent.com, then the
+//! github.io mirror; config daily_url/daily_mirror override) and
+//! only errors when both fail. Bundled nova-write v0.6.3 adds
+//! --nearest; protocol core/APDU/PIN unchanged.
+//! v0.11.2: daily_url default -> woody-daily-card repo (renamed).
+//! v0.11.1: Daily force re-download (R on Home / Preview of a
+//! daily image) bypasses cache; old cache kept until new PNG lands.
+//! v0.11.0: zoom viewer from Preview (V) — fullscreen dithered
+//! four-color image, I/O zoom, R rotate 90deg steps, FXZC pan.
+//! v0.10.0: Daily card — fetch Buzz daily latest.json + PNG over the
+//! network (curl/wget subprocess, --max-time 15), cache under
+//! ~/nova-images/daily-YYYY-MM-DD.png, then Preview/write as usual;
+//! offline falls back to today's cache. v0.9.1: FXZC diamond cluster = arrow keys (F up, X down, Z left,
+//! C right) in all non-input states. v0.9.0: system font (DejaVu Sans + Noto CJK fallback via
+//! FreeType, ported from zerocell) replaces 6x12 dot matrix;
+//! preview letterboxed at true 552:768 aspect. v0.8.4: log-saved path home-collapse, S-save idempotence
+//! verified, preview-grey banner confirmed by design. v0.8.3 applies Gemini round-3 finish polish: D3 grade always
+//! shown+colored, confirm banner severity colors, done elapsed
+//! aligned to nova-write log clock, real dir in image detail,
+//! S-save receipt, abort-slot border. v0.8.2: Gemini round-2: no-wrap mini log with
+//! compact timestamps, ellipsis truncation, short source tags,
+//! done-screen remove-case summary, three-state phase pills, swatch
+//! outlines, D3+total ETA, dynamic params footer, live NFC badge,
+//! post-hoc log save, scan Write-anyway. v0.8.1: Gemini review,
+//! breadcrumb topbar + !LAB badge, expert-mode params, dual-dimension
+//! preview warnings, phase write screen with long-Esc abort, scan
+//! "Write Now", fb snapshot/restore, localtime clock, async image
+//! scan with config file, middle-truncated filenames.
+//! Demo/host mode: NOVA_FB=/tmp/fb.raw NOVA_KEYS=stdin ./nova-case-app
+
+#[path = "../font.rs"]
+mod font;
+
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::io::AsRawFd;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const VERSION: &str = "0.12.0";
+const W: usize = 320;
+const H: usize = 170;
+
+// Palette mirrors zerocell (zero-cellular ui.rs): midnight-teal + mint-cyan.
+const BLACK: u16 = 0x0000;
+const WHITE: u16 = 0xFFFF;
+const BG: u16 = 0x0883;
+const TOPBAR_BG: u16 = 0x08C4;
+const CARD_BG: u16 = 0x1106;
+const CARD_SEL: u16 = 0x1989;
+const CARD_BORDER: u16 = 0x21CA;
+const DIVIDER: u16 = 0x1988;
+const BAR_BG: u16 = 0x08C4;
+const ACCENT: u16 = 0x3F56;
+const ACCENT_DARK: u16 = 0x08A3;
+const GREEN: u16 = 0x2EAE;
+const AMBER: u16 = 0xFD85;
+const RED: u16 = 0xFAED;
+const CYAN_SOFT: u16 = 0x76BF;
+const TEXT_PRI: u16 = 0xFFFF;
+const TEXT_SEC: u16 = 0xBE7C;
+const TEXT_DIM: u16 = 0x84F7;
+const YELLOW: u16 = 0xFE60;
+const SWATCH_BORDER: u16 = 0x4ACD; // #4a5a6a
+const PHASE_DONE_BG: u16 = 0x1208; // pale mint fill for done phases
+const DARK_RED: u16 = 0x78A2; // abort slot border, visible at 0-20% fill
+
+fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+    (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3)
+}
+
+// ---------- system font (zerocell engine: DejaVu + Noto CJK) ----------
+const BODY_PX: u16 = 12;
+static FONT: Mutex<Option<font::FontEngine>> = Mutex::new(None);
+fn with_font<R>(f: impl FnOnce(&mut font::FontEngine) -> R) -> R {
+    let mut g = FONT.lock().unwrap();
+    f(g.get_or_insert_with(font::FontEngine::load))
+}
+fn draw_text(buf: &mut [u16], x: i32, y: i32, s: &str, size: u16, bold: bool, c: u16) {
+    with_font(|e| {
+        e.draw(buf, W, x, y, s, size, bold, c);
+    });
+}
+fn measure(s: &str, bold: bool) -> i32 {
+    with_font(|e| e.measure(s, BODY_PX, bold))
+}
+fn has_cjk() -> bool {
+    with_font(|e| e.has_cjk())
+}
+/// Pixel-budget middle truncation (proportional font: char counts
+/// no longer predict width).
+fn fit_middle(s: &str, max_px: i32) -> String {
+    if measure(s, true) <= max_px {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut n = chars.len();
+    while n > 8 {
+        n -= 1;
+        let t = middle_truncate(s, n);
+        if measure(&t, true) <= max_px {
+            return t;
+        }
+    }
+    trunc_end(s, 8)
+}
+fn fit_end(s: &str, max_px: i32) -> String {
+    if measure(s, false) <= max_px {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        if measure(&format!("{out}{ch}\u{2026}"), false) > max_px {
+            break;
+        }
+        out.push(ch);
+    }
+    format!("{out}\u{2026}")
+}
+
+// ---------- framebuffer (memory buffer, whole-frame flush) ----------
+static FB_SNAPSHOT: Mutex<Option<(String, Vec<u8>)>> = Mutex::new(None);
+
+fn restore_fb_snapshot() {
+    if std::env::var_os("NOVA_FB_NO_RESTORE").is_some() {
+        return;
+    }
+    if let Ok(guard) = FB_SNAPSHOT.lock() {
+        if let Some((path, bytes)) = guard.as_ref() {
+            if bytes.len() >= W * H * 2 {
+                if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                    let _ = f.seek(SeekFrom::Start(0));
+                    let _ = f.write_all(&bytes[..W * H * 2]);
+                    let _ = f.flush();
+                }
+            }
+        }
+    }
+}
+
+struct Fb {
+    buf: Vec<u16>,
+    file: std::fs::File,
+}
+impl Fb {
+    fn open() -> std::io::Result<Fb> {
+        let path = std::env::var("NOVA_FB").unwrap_or_else(|_| "/dev/fb0".into());
+        // Snapshot the launcher's frame so exit/panic can restore it.
+        if let Ok(mut f) = std::fs::File::open(&path) {
+            let mut snap = vec![0u8; W * H * 2];
+            if f.read_exact(&mut snap).is_ok() {
+                if let Ok(mut g) = FB_SNAPSHOT.lock() {
+                    *g = Some((path.clone(), snap));
+                }
+            }
+        }
+        let file = std::fs::OpenOptions::new().write(true).create(true).open(path)?;
+        Ok(Fb { buf: vec![BLACK; W * H], file })
+    }
+    fn clear(&mut self, c: u16) {
+        self.buf.iter_mut().for_each(|p| *p = c);
+    }
+    fn px(&mut self, x: i32, y: i32, c: u16) {
+        if x >= 0 && y >= 0 && (x as usize) < W && (y as usize) < H {
+            self.buf[y as usize * W + x as usize] = c;
+        }
+    }
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: u16) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                self.px(xx, yy, c);
+            }
+        }
+    }
+    fn text(&mut self, x: i32, y: i32, s: &str, c: u16) {
+        draw_text(&mut self.buf, x, y, s, BODY_PX, false, c);
+    }
+    fn text_scaled(&mut self, x: i32, y: i32, s: &str, c: u16, scale: i32) {
+        let size = match scale { 1 => BODY_PX, 2 => 22, _ => 34 };
+        draw_text(&mut self.buf, x, y, s, size, true, c);
+    }
+    fn round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u16) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                let cx = if xx < x + r { x + r } else if xx >= x + w - r { x + w - r - 1 } else { xx };
+                let cy = if yy < y + r { y + r } else if yy >= y + h - r { y + h - r - 1 } else { yy };
+                if (xx - cx) * (xx - cx) + (yy - cy) * (yy - cy) <= r * r + r {
+                    self.px(xx, yy, c);
+                }
+            }
+        }
+    }
+    fn round_frame(&mut self, x: i32, y: i32, w: i32, h: i32, r: i32, c: u16) {
+        for yy in y..y + h {
+            for xx in x..x + w {
+                let inside = |xx: i32, yy: i32, x: i32, y: i32, w: i32, h: i32| {
+                    if xx < x || yy < y || xx >= x + w || yy >= y + h {
+                        return false;
+                    }
+                    let cx = if xx < x + r { x + r } else if xx >= x + w - r { x + w - r - 1 } else { xx };
+                    let cy = if yy < y + r { y + r } else if yy >= y + h - r { y + h - r - 1 } else { yy };
+                    (xx - cx) * (xx - cx) + (yy - cy) * (yy - cy) <= r * r + r
+                };
+                if inside(xx, yy, x, y, w, h) && !inside(xx, yy, x + 1, y + 1, w - 2, h - 2) {
+                    self.px(xx, yy, c);
+                }
+            }
+        }
+    }
+    fn text_bold(&mut self, x: i32, y: i32, s: &str, c: u16) {
+        draw_text(&mut self.buf, x, y, s, BODY_PX, true, c);
+    }
+    /// Whole-frame atomic-ish flush of the composed memory buffer.
+    fn flush(&mut self) {
+        let mut bytes = Vec::with_capacity(W * H * 2);
+        for p in &self.buf {
+            bytes.extend_from_slice(&p.to_le_bytes());
+        }
+        let _ = self.file.seek(SeekFrom::Start(0));
+        let _ = self.file.write_all(&bytes);
+        let _ = self.file.flush();
+    }
+}
+impl Drop for Fb {
+    fn drop(&mut self) {
+        restore_fb_snapshot();
+    }
+}
+
+// ---------- keys (press + release, for long-press Esc) ----------
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Key {
+    Up,
+    Down,
+    Left,
+    Right,
+    Enter,
+    Esc,
+    Char(char),
+    Other,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct KeyEvent {
+    key: Key,
+    pressed: bool,
+    repeat: bool,
+}
+impl KeyEvent {
+    fn press(key: Key) -> Self {
+        KeyEvent { key, pressed: true, repeat: false }
+    }
+}
+
+/// FXZC diamond cluster mirrors the arrow keys (F up, X down, Z left,
+/// C right) — the app has no text-input state, and F/X/Z/C carried no
+/// other binding (shortcuts are W/S/I/P/L/Q/R/Y/J/K/H), so mapping at
+/// this layer makes every screen (menu, image list, params, log
+/// scroll) inherit it, including write-time key locking: during a
+/// write Up/Down only scroll the full log, Left/Right do nothing,
+/// and long-press Esc abort is untouched.
+fn evdev_key(code: u16) -> Key {
+    match code {
+        1 => Key::Esc,
+        28 | 96 => Key::Enter,
+        103 | 33 => Key::Up,    // Up / F
+        108 | 45 => Key::Down,  // Down / X
+        105 | 44 => Key::Left,  // Left / Z
+        106 | 46 => Key::Right, // Right / C
+        16 => Key::Char('q'),
+        17 => Key::Char('w'),
+        18 => Key::Char('e'),
+        19 => Key::Char('r'),
+        20 => Key::Char('t'),
+        21 => Key::Char('y'),
+        22 => Key::Char('u'),
+        23 => Key::Char('i'),
+        24 => Key::Char('o'),
+        25 => Key::Char('p'),
+        30 => Key::Char('a'),
+        31 => Key::Char('s'),
+        32 => Key::Char('d'),
+        34 => Key::Char('g'),
+        35 => Key::Char('h'),
+        36 => Key::Char('j'),
+        37 => Key::Char('k'),
+        38 => Key::Char('l'),
+        47 => Key::Char('v'),
+        48 => Key::Char('b'),
+        49 => Key::Char('n'),
+        50 => Key::Char('m'),
+        57 => Key::Char(' '),
+        13 => Key::Char('+'), // =/+ key
+        12 => Key::Char('-'),
+        15 => Key::Down,
+        _ => Key::Other,
+    }
+}
+
+/// stdin fallback byte -> key, same FXZC = arrows mapping as evdev.
+fn stdin_key(c: u8) -> Key {
+    match c.to_ascii_lowercase() {
+        b'\n' | b'\r' => Key::Enter,
+        b'f' => Key::Up,
+        b'x' => Key::Down,
+        b'z' => Key::Left,
+        b'c' => Key::Right,
+        _ => Key::Char((c as char).to_ascii_lowercase()),
+    }
+}
+
+const EVIOCGRAB: libc::c_ulong = 0x4004_4590; // _IOW('E', 0x90, int)
+
+/// Spawn key reader thread: evdev by-path keyboard with EVIOCGRAB
+/// (so keys don't leak through to APPLaunch), else stdin bytes.
+/// The grab is released when the fd closes (thread end / process exit).
+fn spawn_keys() -> Receiver<KeyEvent> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let stdin_mode = std::env::var("NOVA_KEYS").map(|v| v == "stdin").unwrap_or(false);
+        let evdev = "/dev/input/by-path/platform-3f804000.i2c-event";
+        if !stdin_mode {
+            if let Ok(mut f) = std::fs::File::open(evdev) {
+                unsafe {
+                    libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 1);
+                }
+                let mut buf = [0u8; 24];
+                loop {
+                    if f.read_exact(&mut buf).is_err() {
+                        break;
+                    }
+                    let typ = u16::from_le_bytes([buf[16], buf[17]]);
+                    let code = u16::from_le_bytes([buf[18], buf[19]]);
+                    let value = i32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+                    if typ == 1 {
+                        let ev = KeyEvent {
+                            key: evdev_key(code),
+                            pressed: value != 0,
+                            repeat: value == 2,
+                        };
+                        if tx.send(ev).is_err() {
+                            break;
+                        }
+                    }
+                }
+                unsafe {
+                    libc::ioctl(f.as_raw_fd(), EVIOCGRAB, 0);
+                }
+                return;
+            }
+        }
+        let mut stdin = std::io::stdin();
+        let mut b = [0u8; 1];
+        let mut esc_buf: Vec<u8> = Vec::new();
+        loop {
+            match stdin.read(&mut b) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    let c = b[0];
+                    if !esc_buf.is_empty() {
+                        esc_buf.push(c);
+                        if esc_buf.len() == 3 {
+                            let k = match esc_buf[2] {
+                                b'A' => Key::Up,
+                                b'B' => Key::Down,
+                                b'C' => Key::Right,
+                                b'D' => Key::Left,
+                                _ => Key::Other,
+                            };
+                            esc_buf.clear();
+                            if tx.send(KeyEvent::press(k)).is_err() {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    if c == 0x1B {
+                        esc_buf.push(c);
+                        continue;
+                    }
+                    let k = stdin_key(c);
+                    if tx.send(KeyEvent::press(k)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    rx
+}
+
+// ---------- local time via libc (no hardcoded UTC+8) ----------
+fn local_tm(secs: i64) -> libc::tm {
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        let t = secs as libc::time_t;
+        libc::localtime_r(&t, &mut tm);
+        tm
+    }
+}
+fn clock_hhmm() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let tm = local_tm(secs);
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+fn date_ymd(secs: i64) -> String {
+    let tm = local_tm(secs);
+    format!("{:04}-{:02}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+}
+
+// ---------- config (~/.config/nova-case/config.toml) ----------
+fn home_dir() -> String {
+    std::env::var("HOME").unwrap_or_else(|_| "/home/pi".into())
+}
+fn expand_home(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("~/") {
+        format!("{}/{rest}", home_dir())
+    } else if p == "~" {
+        home_dir()
+    } else {
+        p.to_string()
+    }
+}
+/// Minimal config parse: `image_dirs = ["~/nova-images", "/media"]`.
+fn parse_config_dirs(text: &str) -> Option<Vec<String>> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("image_dirs") {
+            let rest = rest.trim_start_matches([' ', '=']);
+            let mut dirs = Vec::new();
+            let mut cur = String::new();
+            let mut in_str = false;
+            for c in rest.chars() {
+                match c {
+                    '"' => {
+                        if in_str {
+                            dirs.push(expand_home(&cur));
+                            cur.clear();
+                        }
+                        in_str = !in_str;
+                    }
+                    _ if in_str => cur.push(c),
+                    ']' => break,
+                    _ => {}
+                }
+            }
+            if !dirs.is_empty() {
+                return Some(dirs);
+            }
+        }
+    }
+    None
+}
+fn config_image_dirs() -> Vec<String> {
+    let path = format!("{}/.config/nova-case/config.toml", home_dir());
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(dirs) = parse_config_dirs(&text) {
+            return dirs;
+        }
+    }
+    vec![
+        expand_home("~/nova-images"),
+        expand_home("~/Pictures"),
+        "/media".into(),
+    ]
+}
+
+// ---------- daily card (Buzz daily: latest.json + PNG over network) ----------
+const DEFAULT_DAILY_URL: &str =
+    "https://raw.githubusercontent.com/hexbyte42-bot/woody-daily-card/main/latest.json";
+/// Mirror of the same repo on GitHub Pages (v0.12.0): tried
+/// automatically when the primary source fails for any reason
+/// other than user cancel; the error screen only shows when both
+/// sources fail.
+const DEFAULT_DAILY_MIRROR: &str =
+    "https://hexbyte42-bot.github.io/woody-daily-card/latest.json";
+
+/// Minimal config parse: `key = "https://..."` (same style as
+/// image_dirs). Commented lines and lookalike keys (daily_url_x)
+/// are ignored. Returns Some("") for an explicitly empty value so
+/// callers can tell "unset" from "set to empty" (daily_mirror = ""
+/// disables the mirror).
+fn parse_config_string(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(key) {
+            if !rest.starts_with([' ', '\t', '=']) {
+                continue;
+            }
+            let rest = rest.trim_start_matches([' ', '\t', '=']).trim();
+            let mut chars = rest.chars();
+            if chars.next() != Some('"') {
+                continue;
+            }
+            let mut url = String::new();
+            let mut esc = false;
+            for c in chars {
+                if esc {
+                    url.push(c);
+                    esc = false;
+                } else if c == '\\' {
+                    esc = true;
+                } else if c == '"' {
+                    break;
+                } else {
+                    url.push(c);
+                }
+            }
+            return Some(url);
+        }
+    }
+    None
+}
+fn parse_config_daily_url(text: &str) -> Option<String> {
+    parse_config_string(text, "daily_url").filter(|u| !u.is_empty())
+}
+
+/// Daily sources in try-order from config text (pure, unit-tested):
+/// primary = daily_url or the raw.githubusercontent.com default;
+/// mirror = daily_mirror, the github.io default when unset, and
+/// none when explicitly `daily_mirror = ""`. A mirror identical to
+/// the primary is dropped (no pointless second attempt).
+fn daily_sources_from_config(text: &str) -> Vec<String> {
+    let primary = parse_config_daily_url(text)
+        .unwrap_or_else(|| DEFAULT_DAILY_URL.to_string());
+    let mirror = match parse_config_string(text, "daily_mirror") {
+        Some(m) if m.is_empty() => None,
+        Some(m) => Some(m),
+        None => Some(DEFAULT_DAILY_MIRROR.to_string()),
+    };
+    let mut sources = vec![primary];
+    if let Some(m) = mirror {
+        if m != sources[0] {
+            sources.push(m);
+        }
+    }
+    sources
+}
+fn config_daily_sources() -> Vec<String> {
+    let path = format!("{}/.config/nova-case/config.toml", home_dir());
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    daily_sources_from_config(&text)
+}
+/// Short label for the fetching screen: primary host (+mirror).
+fn daily_sources_label(sources: &[String]) -> String {
+    let first = sources.first().map(|s| s.as_str()).unwrap_or("");
+    let host = first
+        .split("://")
+        .nth(1)
+        .unwrap_or(first)
+        .split('/')
+        .next()
+        .unwrap_or(first);
+    if sources.len() > 1 {
+        format!("{host} (+mirror)")
+    } else {
+        host.to_string()
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+struct DailyLatest {
+    date: String,
+    image: String,
+}
+
+/// Extract one `"key": "value"` string field (minimal JSON, basic
+/// escapes). Returns None if absent or not a string.
+fn json_string_field(text: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let mut search = text;
+    loop {
+        let i = search.find(&pat)?;
+        let rest = search[i + pat.len()..].trim_start();
+        if let Some(rest) = rest.strip_prefix(':') {
+            let rest = rest.trim_start();
+            if let Some(rest) = rest.strip_prefix('"') {
+                let mut out = String::new();
+                let mut chars = rest.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => return Some(out),
+                        '\\' => match chars.next()? {
+                            '"' => out.push('"'),
+                            '\\' => out.push('\\'),
+                            '/' => out.push('/'),
+                            'n' => out.push('\n'),
+                            't' => out.push('\t'),
+                            'r' => out.push('\r'),
+                            'u' => {
+                                let hex: String = chars.by_ref().take(4).collect();
+                                let cp = u32::from_str_radix(&hex, 16).ok()?;
+                                out.push(char::from_u32(cp)?);
+                            }
+                            _ => return None,
+                        },
+                        c => out.push(c),
+                    }
+                }
+                return None; // unterminated string
+            }
+            return None; // key present but value is not a string
+        }
+        search = &search[i + pat.len()..];
+    }
+}
+
+fn valid_ymd(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+/// Parse latest.json: {"date":"2026-12-24","text":[...],
+/// "image":"cards/2026-12-24.png"}. Only date+image are used.
+fn parse_latest_json(text: &str) -> Result<DailyLatest, String> {
+    let date = json_string_field(text, "date")
+        .ok_or_else(|| "missing \"date\" string".to_string())?;
+    if !valid_ymd(&date) {
+        return Err(format!("bad date \"{date}\" (want YYYY-MM-DD)"));
+    }
+    let image = json_string_field(text, "image")
+        .ok_or_else(|| "missing \"image\" string".to_string())?;
+    if image.is_empty() || image.split('/').any(|p| p == "..") {
+        return Err(format!("bad image path \"{image}\""));
+    }
+    Ok(DailyLatest { date, image })
+}
+
+/// Image URL = latest.json's directory + relative image path
+/// (absolute http(s) and root-relative image values pass through).
+fn daily_image_url(latest_url: &str, image: &str) -> String {
+    if image.starts_with("http://") || image.starts_with("https://") {
+        return image.to_string();
+    }
+    let base = latest_url.split(['?', '#']).next().unwrap_or(latest_url);
+    if let Some(rest) = image.strip_prefix("//") {
+        let scheme = base.split("://").next().unwrap_or("https");
+        return format!("{scheme}://{rest}");
+    }
+    if image.starts_with('/') {
+        if let Some(i) = base.find("://") {
+            let after = &base[i + 3..];
+            let host = after.split('/').next().unwrap_or(after);
+            return format!("{}://{}{}", &base[..i], host, image);
+        }
+        return image.to_string();
+    }
+    let rel = image.strip_prefix("./").unwrap_or(image);
+    match base.rfind('/') {
+        Some(i) => format!("{}/{}", &base[..i], rel),
+        None => rel.to_string(),
+    }
+}
+
+fn daily_cache_name(date: &str) -> String {
+    format!("daily-{date}.png")
+}
+fn daily_cache_path(date: &str) -> String {
+    format!("{}/nova-images/{}", home_dir(), daily_cache_name(date))
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum DailyError {
+    Offline(String), // no network / DNS / connect failure
+    Http(u16),       // server answered with an error status
+    Timeout,         // --max-time 15 exceeded
+    Parse(String),   // latest.json (or PNG) did not parse
+    Io(String),      // local file / spawn trouble
+    Cancelled,
+    /// Both configured sources failed (v0.12.0); only then does the
+    /// error screen show. Carries each source's own error.
+    AllSourcesFailed(Box<DailyError>, Box<DailyError>),
+}
+impl DailyError {
+    /// (title, detail lines) for the error screen, plain English.
+    fn lines(&self) -> (String, Vec<String>) {
+        match self {
+            DailyError::Offline(d) => (
+                "NO NETWORK".into(),
+                vec![
+                    "Could not reach the daily server".into(),
+                    "(DNS / connection failed).".into(),
+                    "Check Wi-Fi, then retry.".into(),
+                    d.clone(),
+                ],
+            ),
+            DailyError::Http(code) => (
+                format!("HTTP {code}"),
+                vec![
+                    if *code == 404 {
+                        "Daily card not found on server.".into()
+                    } else {
+                        "Server returned an error.".into()
+                    },
+                    "Today's card may not be posted yet.".into(),
+                ],
+            ),
+            DailyError::Timeout => (
+                "TIMED OUT".into(),
+                vec![
+                    "No answer within 15 seconds.".into(),
+                    "Check Wi-Fi signal, then retry.".into(),
+                ],
+            ),
+            DailyError::Parse(d) => (
+                "BAD DAILY DATA".into(),
+                vec!["latest.json could not be parsed:".into(), d.clone()],
+            ),
+            DailyError::Io(d) => ("DAILY FAILED".into(), vec![d.clone()]),
+            DailyError::Cancelled => ("CANCELLED".into(), vec![]),
+            DailyError::AllSourcesFailed(first, second) => (
+                "BOTH SOURCES FAILED".into(),
+                vec![
+                    "Primary and mirror both failed:".into(),
+                    format!("1: {}", first.summary()),
+                    format!("2: {}", second.summary()),
+                    "Check Wi-Fi, then retry.".into(),
+                ],
+            ),
+        }
+    }
+    /// One-line class name (for the both-sources error screen).
+    fn summary(&self) -> String {
+        match self {
+            DailyError::Offline(_) => "NO NETWORK".into(),
+            DailyError::Http(code) => format!("HTTP {code}"),
+            DailyError::Timeout => "TIMED OUT".into(),
+            DailyError::Parse(d) => format!("BAD DAILY DATA ({})", trunc_end(d, 32)),
+            DailyError::Io(d) => trunc_end(d, 40),
+            DailyError::Cancelled => "CANCELLED".into(),
+            DailyError::AllSourcesFailed(..) => "BOTH SOURCES FAILED".into(),
+        }
+    }
+}
+
+/// curl exit-code / HTTP-status classification (pure, unit-tested).
+/// curl: 6 DNS, 7 connect, 5 proxy resolve, 28 timeout, 47 redirect
+/// loop; HTTP >= 400 wins whenever the server actually answered.
+fn classify_curl(exit: Option<i32>, http: u16, stderr: &str) -> Option<DailyError> {
+    if http >= 400 {
+        return Some(DailyError::Http(http));
+    }
+    match exit {
+        Some(0) => None,
+        Some(28) => Some(DailyError::Timeout),
+        Some(5) | Some(6) | Some(7) => {
+            Some(DailyError::Offline(first_line(stderr)))
+        }
+        Some(code) => Some(DailyError::Io(format!(
+            "curl exit {code}: {}",
+            first_line(stderr)
+        ))),
+        None => Some(DailyError::Io("curl killed by signal".into())),
+    }
+}
+fn first_line(s: &str) -> String {
+    trunc_end(s.lines().next().unwrap_or("").trim(), 60)
+}
+
+/// Run a fetcher subprocess to completion, polling so Esc-cancel can
+/// kill it. stdout/stderr go to temp files (no pipe deadlock).
+fn run_fetcher(
+    prog: &str,
+    args: &[String],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::io::Result<(Option<i32>, String, String)> {
+    use std::sync::atomic::Ordering;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let out_path = std::env::temp_dir().join(format!("nova-daily-out-{}-{stamp}", std::process::id()));
+    let err_path = std::env::temp_dir().join(format!("nova-daily-err-{}-{stamp}", std::process::id()));
+    let out_f = std::fs::File::create(&out_path)?;
+    let err_f = std::fs::File::create(&err_path)?;
+    let mut child = Command::new(prog)
+        .args(args)
+        .stdout(Stdio::from(out_f))
+        .stderr(Stdio::from(err_f))
+        .spawn()?;
+    let status = loop {
+        match child.try_wait()? {
+            Some(s) => break s,
+            None => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&out_path);
+                    let _ = std::fs::remove_file(&err_path);
+                    return Ok((None, String::new(), "cancelled".into()));
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    };
+    let stdout = std::fs::read_to_string(&out_path).unwrap_or_default();
+    let stderr = std::fs::read_to_string(&err_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    Ok((status.code(), stdout, stderr))
+}
+
+/// GET url into `dest` file (or memory when dest is None) via curl,
+/// falling back to wget when curl is not installed. --max-time 15.
+fn http_get(
+    url: &str,
+    dest: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<u8>, DailyError> {
+    use std::sync::atomic::Ordering;
+    // curl path
+    let mut args: Vec<String> = vec![
+        "-sS".into(),
+        "-L".into(),
+        "--max-time".into(),
+        "15".into(),
+        "-A".into(),
+        format!("nova-case-app/{VERSION}"),
+        "-w".into(),
+        "\n__HTTP__%{http_code}".into(),
+    ];
+    if let Some(d) = dest {
+        args.push("-o".into());
+        args.push(d.into());
+    }
+    args.push(url.into());
+    match run_fetcher("curl", &args, cancel) {
+        Ok((exit, stdout, stderr)) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DailyError::Cancelled);
+            }
+            let (body, http) = match stdout.rsplit_once("\n__HTTP__") {
+                Some((b, code)) => (b.to_string(), code.trim().parse::<u16>().unwrap_or(0)),
+                None => (stdout, 0),
+            };
+            if let Some(e) = classify_curl(exit, http, &stderr) {
+                return Err(e);
+            }
+            return Ok(body.into_bytes());
+        }
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(DailyError::Io(format!("cannot run curl: {e}")));
+        }
+        Err(_) => {} // no curl: fall through to wget
+    }
+    // wget fallback (body always via file; stdout temp for memory)
+    let tmp;
+    let target: &str = match dest {
+        Some(d) => d,
+        None => {
+            tmp = std::env::temp_dir()
+                .join(format!("nova-daily-body-{}", std::process::id()))
+                .to_string_lossy()
+                .to_string();
+            &tmp
+        }
+    };
+    let args: Vec<String> = vec![
+        "-q".into(),
+        "--timeout=15".into(),
+        "--tries=1".into(),
+        "-O".into(),
+        target.into(),
+        url.into(),
+    ];
+    match run_fetcher("wget", &args, cancel) {
+        Ok((exit, _, stderr)) => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(DailyError::Cancelled);
+            }
+            match exit {
+                Some(0) => {
+                    if dest.is_some() {
+                        Ok(Vec::new())
+                    } else {
+                        std::fs::read(target)
+                            .map_err(|e| DailyError::Io(format!("read download: {e}")))
+                    }
+                }
+                // wget: 4 network failure, 8 server error response
+                Some(4) => Err(if stderr.to_lowercase().contains("timed out") {
+                    DailyError::Timeout
+                } else {
+                    DailyError::Offline(first_line(&stderr))
+                }),
+                Some(8) => Err(DailyError::Http(
+                    stderr
+                        .split_whitespace()
+                        .find_map(|w| w.parse::<u16>().ok().filter(|c| *c >= 400))
+                        .unwrap_or(0),
+                )),
+                Some(code) => Err(DailyError::Io(format!(
+                    "wget exit {code}: {}",
+                    first_line(&stderr)
+                ))),
+                None => Err(DailyError::Io("wget killed by signal".into())),
+            }
+        }
+        Err(e) => Err(DailyError::Io(format!("no curl/wget available: {e}"))),
+    }
+}
+
+struct DailyOutcome {
+    path: String,
+    label: String,
+    date: String,
+}
+
+fn daily_outcome(path: String, date: &str, cached: bool) -> DailyOutcome {
+    let name = daily_cache_name(date);
+    DailyOutcome {
+        path,
+        label: if cached { format!("{name} (cached)") } else { name },
+        date: date.to_string(),
+    }
+}
+/// True when a path is a daily-card cache file (daily-YYYY-MM-DD.png),
+/// used to offer R = force re-download in Preview.
+fn is_daily_path(path: Option<&str>) -> bool {
+    path.map(|p| {
+        p.rsplit('/').next().map(|n| n.starts_with("daily-") && n.ends_with(".png")).unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
+/// Daily cards are flat-colour artwork: write (and preview) them
+/// with nova-write --nearest (CIELAB nearest, no dither) so solid
+/// areas stay solid. Ordinary images keep Atkinson dithering.
+/// Preview and write share this decision, so what Preview/zoom
+/// show is exactly what gets written (v0.12.0).
+fn use_nearest(image: &ImageChoice) -> bool {
+    is_daily_path(image.path.as_deref())
+}
+
+fn cache_usable(path: &str) -> bool {
+    std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false)
+}
+
+/// Fetch today's daily card from ONE source: latest.json -> cache
+/// hit for that date, else download PNG to
+/// ~/nova-images/daily-<date>.png. force=true (R key) skips the
+/// cache shortcut and always re-downloads; the old cache file is
+/// only replaced after the new PNG is fully downloaded and
+/// validated (tmp + rename), so a failed refresh never loses the
+/// cached card. The offline-cache fallback lives in the caller,
+/// after every source has had its turn.
+fn fetch_daily_from(
+    url: &str,
+    force: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    stage: &dyn Fn(&str),
+) -> Result<DailyOutcome, DailyError> {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(DailyError::Parse(format!(
+            "daily source must start with http(s):// : {}",
+            trunc_end(url, 40)
+        )));
+    }
+    stage("Fetching latest.json");
+    let body = http_get(url, None, cancel)?;
+    let text = String::from_utf8_lossy(&body);
+    let latest = parse_latest_json(&text).map_err(DailyError::Parse)?;
+    let cache = daily_cache_path(&latest.date);
+    if !force && cache_usable(&cache) {
+        stage(&format!("Daily {} already cached", latest.date));
+        return Ok(daily_outcome(cache, &latest.date, true));
+    }
+    let img_url = daily_image_url(url, &latest.image);
+    stage(&format!("{} daily {}", if force { "Re-downloading" } else { "Downloading" }, latest.date));
+    let dir = format!("{}/nova-images", home_dir());
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| DailyError::Io(format!("cannot create ~/nova-images: {e}")))?;
+    // hidden tmp name: image scan skips dotfiles if we die mid-way
+    let tmp = format!("{dir}/.daily-{}.tmp-{}", latest.date, std::process::id());
+    let dl = http_get(&img_url, Some(&tmp), cancel);
+    if let Err(e) = dl {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let head = std::fs::read(&tmp).unwrap_or_default();
+    if head.len() < 8 || head[..8] != [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(DailyError::Parse("downloaded file is not a PNG".into()));
+    }
+    std::fs::rename(&tmp, &cache)
+        .map_err(|e| DailyError::Io(format!("cannot save {}: {e}", daily_cache_name(&latest.date))))?;
+    Ok(daily_outcome(cache, &latest.date, false))
+}
+
+/// Try each daily source in order (v0.12.0): the mirror is tried
+/// whenever the primary fails — network, HTTP, bad data, even a
+/// failed PNG download — except user cancel, which stops at once.
+/// Only when every source failed is an error returned (both errors
+/// carried for the error screen). Offline/timeout on ALL sources
+/// with today's cache present (and not force) uses the cache, as
+/// before. `fetch_one` is injected so the fallback order is
+/// unit-testable without a network.
+fn fetch_daily_sources_with<F>(
+    sources: &[String],
+    force: bool,
+    stage: &dyn Fn(&str),
+    mut fetch_one: F,
+) -> Result<DailyOutcome, DailyError>
+where
+    F: FnMut(&str) -> Result<DailyOutcome, DailyError>,
+{
+    let mut errors: Vec<DailyError> = Vec::new();
+    for (i, url) in sources.iter().enumerate() {
+        if i > 0 {
+            stage(&format!(
+                "Source {} failed - trying mirror ({}/{})",
+                i,
+                i + 1,
+                sources.len()
+            ));
+        }
+        match fetch_one(url) {
+            Ok(out) => return Ok(out),
+            Err(DailyError::Cancelled) => return Err(DailyError::Cancelled),
+            Err(e) => errors.push(e),
+        }
+    }
+    let all_unreachable = !errors.is_empty()
+        && errors
+            .iter()
+            .all(|e| matches!(e, DailyError::Offline(_) | DailyError::Timeout));
+    if all_unreachable && !force {
+        let today = date_ymd(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+        );
+        let cache = daily_cache_path(&today);
+        if cache_usable(&cache) {
+            stage("Offline - using cached card");
+            return Ok(daily_outcome(cache, &today, true));
+        }
+    }
+    match errors.len() {
+        0 => Err(DailyError::Io("no daily source configured".into())),
+        1 => Err(errors.into_iter().next().unwrap()),
+        _ => {
+            let mut it = errors.into_iter();
+            let first = it.next().unwrap();
+            let second = it.next().unwrap();
+            Err(DailyError::AllSourcesFailed(
+                Box::new(first),
+                Box::new(second),
+            ))
+        }
+    }
+}
+
+fn fetch_daily(
+    sources: &[String],
+    force: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    stage: &dyn Fn(&str),
+) -> Result<DailyOutcome, DailyError> {
+    fetch_daily_sources_with(sources, force, stage, |url| {
+        fetch_daily_from(url, force, cancel, stage)
+    })
+}
+
+// ---------- params (regular + locked expert layer) ----------
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hold {
+    Sleep,
+    Feed,
+    Sparse,
+}
+impl Hold {
+    fn name(&self) -> &'static str {
+        match self {
+            Hold::Sleep => "sleep",
+            Hold::Feed => "feed !HARMFUL",
+            Hold::Sparse => "sparse !HARMFUL",
+        }
+    }
+    fn arg(&self) -> &'static str {
+        match self {
+            Hold::Sleep => "sleep",
+            Hold::Feed => "feed",
+            Hold::Sparse => "sparse",
+        }
+    }
+    fn cycle(&self, dir: i32) -> Hold {
+        let all = [Hold::Sleep, Hold::Feed, Hold::Sparse];
+        let i = all.iter().position(|h| h == self).unwrap() as i32;
+        all[(i + dir).rem_euclid(3) as usize]
+    }
+}
+
+#[derive(Clone)]
+struct Params {
+    precharge: u64, // 15..=60, default 30 (settled recipe)
+    passes: u32,    // default 1
+    save_log: bool, // default false: log on screen only
+    // expert layer (session-only, reset on every app start):
+    hold: Hold,
+    d4_byte: u8,
+    tx_driver: Option<u8>,
+}
+impl Default for Params {
+    fn default() -> Self {
+        Params {
+            precharge: 30,
+            passes: 1,
+            save_log: false,
+            hold: Hold::Sleep,
+            d4_byte: 0x80,
+            tx_driver: None,
+        }
+    }
+}
+impl Params {
+    fn is_lab(&self) -> bool {
+        self.hold != Hold::Sleep || self.d4_byte != 0x80 || self.tx_driver.is_some()
+    }
+    fn reset_expert(&mut self) {
+        self.hold = Hold::Sleep;
+        self.d4_byte = 0x80;
+        self.tx_driver = None;
+    }
+    /// Visible param rows: 0 precharge, 1 passes, 2 save log,
+    /// 3 Advanced header, then (unlocked) 4 hold, 5 d4, 6 tx.
+    fn row_count(unlocked: bool) -> usize {
+        if unlocked { 7 } else { 4 }
+    }
+    fn adjust(&mut self, idx: usize, dir: i32, unlocked: bool) {
+        match idx {
+            0 => self.precharge = (self.precharge as i32 + dir * 5).clamp(15, 60) as u64,
+            1 => self.passes = (self.passes as i32 + dir).clamp(1, 5) as u32,
+            2 => self.save_log = !self.save_log,
+            4 if unlocked => self.hold = self.hold.cycle(dir),
+            5 if unlocked => self.d4_byte = if self.d4_byte == 0x80 { 0x00 } else { 0x80 },
+            6 if unlocked => {
+                let opts: [Option<u8>; 4] = [None, Some(0xD0), Some(0xD8), Some(0xE0)];
+                let i = opts.iter().position(|o| *o == self.tx_driver).unwrap() as i32;
+                self.tx_driver = opts[(i + dir).rem_euclid(4) as usize];
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------- filename display helpers ----------
+/// Compress non-ASCII runs to [UTF#xxxx] so Chinese filenames stay
+/// distinguishable in the ASCII dot-matrix UI.
+fn sanitize_name(s: &str) -> String {
+    let mut out = String::new();
+    let mut run: Vec<char> = Vec::new();
+    let flush = |run: &mut Vec<char>, out: &mut String| {
+        if !run.is_empty() {
+            let mut h: u32 = 0x811c_9dc5;
+            for c in run.iter() {
+                h ^= *c as u32;
+                h = h.wrapping_mul(0x0100_0193);
+            }
+            out.push_str(&format!("[UTF#{:04x}]", h & 0xFFFF));
+            run.clear();
+        }
+    };
+    for c in s.chars() {
+        if (' '..='~').contains(&c) {
+            flush(&mut run, &mut out);
+            out.push(c);
+        } else {
+            run.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// Middle truncation preserving head, version tail and extension:
+/// "mla-yige-yanshen-v0.6.2.png" -> "mla-yige\u{2026}v0.6.2.png".
+fn middle_truncate(s: &str, n: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= n {
+        return s.to_string();
+    }
+    if n < 8 {
+        return chars[..n].iter().collect();
+    }
+    let tail = (n / 2).max(4);
+    let head = n - tail - 1;
+    let h: String = chars[..head].iter().collect();
+    let t: String = chars[chars.len() - tail..].iter().collect();
+    format!("{h}\u{2026}{t}")
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    middle_truncate(s, n)
+}
+/// End truncation for log lines (keep timestamp + start readable).
+fn trunc_end(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        format!("{}\u{2026}", s.chars().take(n - 1).collect::<String>())
+    }
+}
+
+// ---------- images ----------
+#[derive(Clone)]
+struct ImageChoice {
+    label: String, // sanitized display name
+    path: Option<String>,
+    source: String, // short origin tag, e.g. "~/Pictures" / "SD"
+    size: u64,
+    date: String,
+}
+impl ImageChoice {
+    fn builtin() -> Self {
+        ImageChoice {
+            label: "[built-in] Buzz card".into(),
+            path: None,
+            source: "built-in".into(),
+            size: 0,
+            date: String::new(),
+        }
+    }
+    fn key(&self) -> String {
+        self.path.clone().unwrap_or_else(|| "builtin".into())
+    }
+}
+
+/// Short origin tag for the image list: [nova-img] / [Pictures] /
+/// [USB] — no '~' (reserved-looking, collided with truncation).
+fn source_tag(dir: &std::path::Path) -> String {
+    let s = dir.to_string_lossy();
+    if s.starts_with("/media") || s.starts_with("/mnt") {
+        return "USB".into();
+    }
+    let base = dir.file_name().and_then(|n| n.to_str()).unwrap_or("/");
+    match base {
+        "nova-images" => "nova-img".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Real directory for the detail line (row already shows the short
+/// source tag, so repeating it there wastes the line): parent dir
+/// with /home/<user> collapsed to ~, e.g. "~/nova-images".
+/// Collapse /home/<user> to ~ for display only (actual paths on
+/// disk unchanged): saves 7 chars on the narrow log screen so
+/// "log saved: ~/nova-case-logs/..." does not wrap mid-word.
+fn collapse_home(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("/home/") {
+        if let Some(i) = rest.find('/') {
+            return format!("~/{}", &rest[i + 1..]);
+        }
+        return "~".to_string();
+    }
+    path.to_string()
+}
+
+/// "log saved: <path>" display line: home folded to ~ and middle-
+/// truncated to fit the 48-char log wrap width without breaking
+/// mid-word (real filename carries a 10-digit unix stamp).
+fn log_saved_line(path: &str) -> String {
+    format!("log saved: {}", middle_truncate(&collapse_home(path), 35))
+}
+
+fn display_dir(path: &str) -> String {
+    let dir = match path.rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => path[..i].to_string(),
+        None => ".".to_string(),
+    };
+    collapse_home(&dir)
+}
+
+/// Elapsed seconds on nova-write's own log clock: last "[NN.NNNs]"
+/// timestamp in the lines. The done summary uses this (not the GUI
+/// wall clock, which keeps counting while the done screen sits) so
+/// summary and final log line always agree.
+fn log_elapsed_secs(lines: &[String]) -> Option<u64> {
+    lines.iter().rev().find_map(|l| {
+        let rest = l.strip_prefix('[')?;
+        let end = rest.find(']')?;
+        rest[..end].trim().trim_end_matches('s').parse::<f64>().ok().map(|v| v as u64)
+    })
+}
+
+fn scan_images() -> Vec<ImageChoice> {
+    let mut out = vec![ImageChoice::builtin()];
+    let mut seen = std::collections::HashSet::new();
+    for dir in config_image_dirs() {
+        collect_images(std::path::Path::new(&dir), 1, &mut out, &mut seen);
+    }
+    out
+}
+
+fn collect_images(
+    dir: &std::path::Path,
+    depth: u32,
+    out: &mut Vec<ImageChoice>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') {
+            continue; // skip hidden files/dirs
+        }
+        if p.is_dir() {
+            if depth > 0 {
+                collect_images(&p, depth - 1, out, seen);
+            }
+            continue;
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") {
+            continue;
+        }
+        let full = p.to_string_lossy().to_string();
+        if !seen.insert(full.clone()) {
+            continue;
+        }
+        let meta = std::fs::metadata(&p).ok();
+        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let date = meta
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| date_ymd(d.as_secs() as i64))
+            .unwrap_or_default();
+        out.push(ImageChoice {
+            label: if has_cjk() { name.to_string() } else { sanitize_name(name) },
+            path: Some(full),
+            source: source_tag(dir),
+            size,
+            date,
+        });
+        if out.len() >= 200 {
+            return;
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ImageStats {
+    ratio: f64,
+    counts: [usize; 4], // black, white, yellow, red
+    packets: usize,
+}
+
+fn parse_stats(text: &str) -> Option<ImageStats> {
+    let ratio = text
+        .split("non-white ratio ")
+        .nth(1)?
+        .split('%')
+        .next()?
+        .trim()
+        .parse::<f64>()
+        .ok()?
+        / 100.0;
+    let grab = |key: &str| -> usize {
+        text.split(key)
+            .nth(1)
+            .and_then(|s| s.trim_start().split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
+    let packets = text
+        .split(" bytes in ")
+        .nth(1)
+        .and_then(|s| s.split(' ').next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Some(ImageStats {
+        ratio,
+        counts: [grab("black "), grab("/ white "), grab("/ yellow "), grab("/ red ")],
+        packets,
+    })
+}
+
+/// Dual-dimension warning (Gemini review): refresh power (non-white
+/// ratio) + compression entropy (D3 packet count). The 17%-ratio /
+/// 360-packet grey-background failure proved ratio alone is not enough.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Warn {
+    level: u8,      // 0 ok, 1 orange, 2 red
+    high_noise: bool,
+}
+fn warning_level(ratio: f64, packets: usize) -> Warn {
+    let ratio_lvl = if ratio > 0.41 { 2 } else if ratio > 0.34 { 1 } else { 0 };
+    let pkt_lvl = if packets > 300 { 2 } else if packets > 220 { 1 } else { 0 };
+    Warn {
+        level: ratio_lvl.max(pkt_lvl),
+        high_noise: ratio <= 0.34 && packets > 220,
+    }
+}
+fn packet_grade(packets: usize) -> (&'static str, u16) {
+    if packets > 300 {
+        ("HIGH", RED)
+    } else if packets > 220 {
+        ("WARN", AMBER)
+    } else {
+        ("OK", GREEN)
+    }
+}
+/// Confirm-banner colors by severity. Grey-noise (low ratio, packet
+/// blow-up) is amber even when packet grade is HIGH/red: amber =
+/// "noise/grey background", red banner reserved for strong ratio
+/// overload (level 2 without high_noise). Deliberate, not a missed
+/// HIGH check — packet count/grade stay red on the D3 line.
+fn banner_colors(warn: Warn) -> (u16, u16) {
+    if warn.level >= 2 && !warn.high_noise {
+        (RED, WHITE)
+    } else {
+        (AMBER, BLACK)
+    }
+}
+/// S post-hoc save is idempotent: once saved (or save-log was ON
+/// from the start, so nova-write already wrote the file) further
+/// S presses must not write another copy.
+fn s_save_allowed(log_saved: bool) -> bool {
+    !log_saved
+}
+/// D3 transfer estimate: ~28 ms/packet measured on hardware.
+fn packet_eta_secs(packets: usize) -> u64 {
+    ((packets as f64 * 0.028).ceil() as u64).max(1)
+}
+/// Whole-write estimate: precharge + D3 + D4 (~2.2 s) + 20 s hold/pass.
+fn total_eta_secs(params: &Params, packets: usize) -> u64 {
+    let t = params.precharge as f64
+        + packet_eta_secs(packets) as f64
+        + 2.2
+        + 20.0 * params.passes as f64;
+    t.round() as u64
+}
+/// Mini-log line: compress "[ 30.726s] msg" to "[30s] msg" and
+/// tail-truncate — never wrap, so 3 rows are always 3 whole events
+/// (no orphan continuation words like a lone "D3").
+fn compact_log_line(line: &str, width_px: i32) -> String {
+    let mut s = line.to_string();
+    if let Some(rest) = line.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let inner = rest[..end].trim().trim_end_matches('s');
+            if let Ok(secs) = inner.parse::<f64>() {
+                s = format!("[{}s]{}", secs as u64, &rest[end + 1..]);
+            }
+        }
+    }
+    fit_end(&s, width_px)
+}
+
+fn wrap_line(s: &str, width: usize) -> Vec<String> {
+    if s.len() <= width {
+        return vec![s.to_string()];
+    }
+    let mut out = Vec::new();
+    let mut rest = s;
+    while rest.len() > width {
+        let mut cut = width;
+        while cut > 0 && !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        // prefer breaking at the last space (no orphan fragments)
+        if let Some(sp) = rest[..cut].rfind(' ') {
+            if sp > width / 2 {
+                cut = sp;
+            }
+        }
+        out.push(rest[..cut].to_string());
+        rest = rest[cut..].trim_start_matches(' ');
+    }
+    if !rest.is_empty() {
+        out.push(rest.to_string());
+    }
+    out
+}
+
+// ---------- @EVT structured events from nova-write --events ----------
+#[derive(Clone, PartialEq, Debug)]
+enum Evt {
+    Phase { phase: String, cur: u64, tot: u64 },
+    Scan { score: i32, rate: u32, peak: u32 },
+    Aborted { phase: String },
+}
+fn parse_event(line: &str) -> Option<Evt> {
+    let rest = line.strip_prefix("@EVT ")?;
+    let get = |key: &str| -> Option<&str> {
+        rest.split_whitespace().find_map(|kv| kv.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+    };
+    if rest.starts_with("scan ") {
+        return Some(Evt::Scan {
+            score: get("score")?.parse().ok()?,
+            rate: get("rate")?.parse().ok()?,
+            peak: get("peak")?.parse().ok()?,
+        });
+    }
+    let phase = get("phase")?.to_string();
+    if phase == "aborted" {
+        return Some(Evt::Aborted { phase: get("at").unwrap_or("").to_string() });
+    }
+    Some(Evt::Phase {
+        phase,
+        cur: get("cur").and_then(|v| v.parse().ok()).unwrap_or(0),
+        tot: get("tot").and_then(|v| v.parse().ok()).unwrap_or(0),
+    })
+}
+
+/// Parse (rate%, score, peak-str) from a legacy scan status line
+/// (fallback if the bundled nova-write predates --events).
+fn parse_scan_line(line: &str) -> Option<(u32, Option<u8>, String)> {
+    let t = line.trim();
+    if !t.contains('%') || !t.contains("/26") {
+        return None;
+    }
+    let rate: u32 = t.split('%').next()?.trim().parse().ok()?;
+    let score = t
+        .split("/26")
+        .next()
+        .and_then(|s| s.split_whitespace().last())
+        .and_then(|s| s.parse::<u8>().ok());
+    let peak = t
+        .split("peak")
+        .nth(1)
+        .map(|s| format!("peak{}", s.split("aux=").next().unwrap_or(s).trim_end()))
+        .unwrap_or_default();
+    Some((rate, score, peak))
+}
+
+// ---------- nova-write subprocess ----------
+fn nova_write_bin() -> String {
+    if let Ok(p) = std::env::var("NOVA_WRITE_BIN") {
+        return p;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in ["nova-write", "nova-write-v0.6.3", "nova-write-v0.6.2"] {
+                let cand = dir.join(name);
+                if cand.exists() {
+                    return cand.to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+    "nova-write".into()
+}
+
+/// Log file path when save-log is on; the GUI chowns it back to the
+/// home owner afterwards if it had to run as root (wrapper fallback).
+fn make_log_path(params: &Params, tag: &str) -> Option<String> {
+    if !params.save_log {
+        return None;
+    }
+    let dir = format!("{}/nova-case-logs", home_dir());
+    let _ = std::fs::create_dir_all(&dir);
+    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    Some(format!("{dir}/nova-case-{tag}-{unix}.log"))
+}
+fn log_args(path: &Option<String>) -> Vec<String> {
+    vec![
+        "--log".into(),
+        path.clone().unwrap_or_else(|| "/dev/null".into()),
+    ]
+}
+fn chown_to_home_owner(path: &str) {
+    unsafe {
+        if libc::geteuid() != 0 {
+            return;
+        }
+    }
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(m) = std::fs::metadata(home_dir()) {
+        if let Ok(c) = std::ffi::CString::new(path) {
+            unsafe {
+                libc::chown(c.as_ptr(), m.uid(), m.gid());
+            }
+        }
+        let dir = format!("{}/nova-case-logs", home_dir());
+        if let Ok(c) = std::ffi::CString::new(dir) {
+            unsafe {
+                libc::chown(c.as_ptr(), m.uid(), m.gid());
+            }
+        }
+    }
+}
+
+/// Spawn nova-write, streaming output lines (split on \n and \r).
+fn spawn_nova(args: &[String]) -> std::io::Result<(Child, Receiver<String>)> {
+    let mut child = Command::new(nova_write_bin())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (tx, rx) = channel();
+    if let Some(mut out) = child.stdout.take() {
+        let tx2 = tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let mut cur: Vec<u8> = Vec::new();
+            loop {
+                match out.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for &b in &buf[..n] {
+                            if b == b'\n' || b == b'\r' {
+                                if !cur.is_empty() {
+                                    let _ = tx2.send(String::from_utf8_lossy(&cur).to_string());
+                                    cur.clear();
+                                }
+                            } else {
+                                cur.push(b);
+                            }
+                        }
+                    }
+                }
+            }
+            if !cur.is_empty() {
+                let _ = tx2.send(String::from_utf8_lossy(&cur).to_string());
+            }
+        });
+    }
+    if let Some(mut err) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let mut cur: Vec<u8> = Vec::new();
+            loop {
+                match err.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for &b in &buf[..n] {
+                            if b == b'\n' || b == b'\r' {
+                                if !cur.is_empty() {
+                                    let _ = tx.send(format!("[err] {}", String::from_utf8_lossy(&cur)));
+                                    cur.clear();
+                                }
+                            } else {
+                                cur.push(b);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+    Ok((child, rx))
+}
+
+fn write_args(params: &Params, image: &ImageChoice, log_path: &Option<String>) -> Vec<String> {
+    let mut a = vec![
+        "--write-test".to_string(),
+        "--events".into(),
+        "--precharge-seconds".into(),
+        params.precharge.to_string(),
+        "--hold".into(),
+        params.hold.arg().into(),
+        "--passes".into(),
+        params.passes.to_string(),
+        "--d4-byte".into(),
+        format!("{:02X}", params.d4_byte),
+    ];
+    if let Some(v) = params.tx_driver {
+        a.push("--tx-driver".into());
+        a.push(format!("{v:02X}"));
+    }
+    if let Some(p) = &image.path {
+        a.push("--image".into());
+        a.push(p.clone());
+    }
+    if use_nearest(image) {
+        a.push("--nearest".into());
+    }
+    a.extend(log_args(log_path));
+    a
+}
+
+/// Convert + preview via nova-write (no hardware), parse stats.
+/// Largest (w,h) with src aspect fitting box — preview must never
+/// stretch 552x768 (0.719) into a squarer rect.
+fn letterbox_fit(sw: usize, sh: usize, bw: usize, bh: usize) -> (usize, usize) {
+    let scale = (bw as f64 / sw as f64).min(bh as f64 / sh as f64);
+    (
+        ((sw as f64 * scale).round() as usize).clamp(1, bw),
+        ((sh as f64 * scale).round() as usize).clamp(1, bh),
+    )
+}
+const PREVIEW_BOX: (usize, usize) = (110, 106);
+/// Full-res dithered pixels kept for the zoom viewer (552x768 u16,
+/// ~0.85MB) so zooming shows exactly what will be written.
+struct PreviewData {
+    stats: ImageStats,
+    thumb: Vec<u16>,
+    full: Vec<u16>,
+    fw: usize,
+    fh: usize,
+}
+/// Preview conversion args: same --nearest decision as write_args,
+/// so the preview PNG (and its D3 stats) is the exact frame that
+/// will be written, not an Atkinson approximation of it.
+fn preview_args(image: &ImageChoice, preview_path: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec![];
+    if let Some(p) = &image.path {
+        args.push("--image".into());
+        args.push(p.clone());
+    }
+    if use_nearest(image) {
+        args.push("--nearest".into());
+    }
+    args.push("--preview".into());
+    args.push(preview_path.to_string());
+    args.push("--log".into());
+    args.push("/dev/null".into());
+    args
+}
+fn make_preview(image: &ImageChoice) -> Result<PreviewData, String> {
+    let preview_path = std::env::temp_dir().join("nova-case-preview.png");
+    let args = preview_args(image, &preview_path.to_string_lossy());
+    let out = Command::new(nova_write_bin())
+        .args(&args)
+        .output()
+        .map_err(|e| format!("cannot run nova-write: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let stats = parse_stats(&text)
+        .ok_or_else(|| text.lines().last().unwrap_or("preview failed").to_string())?;
+    let img = image::open(&preview_path)
+        .map_err(|e| format!("preview png: {e}"))?
+        .to_rgb8();
+    let (pw, ph) = letterbox_fit(
+        img.width() as usize,
+        img.height() as usize,
+        PREVIEW_BOX.0,
+        PREVIEW_BOX.1,
+    );
+    let (fw, fh) = (img.width() as usize, img.height() as usize);
+    let mut full = vec![WHITE; fw * fh];
+    for y in 0..fh {
+        for x in 0..fw {
+            let p = img.get_pixel(x as u32, y as u32);
+            full[y * fw + x] = rgb565(p[0], p[1], p[2]);
+        }
+    }
+    let mut pixels = vec![WHITE; pw * ph];
+    for y in 0..ph {
+        for x in 0..pw {
+            pixels[y * pw + x] = full[(y * fh / ph) * fw + x * fw / pw];
+        }
+    }
+    Ok(PreviewData { stats, thumb: pixels, full, fw, fh })
+}
+
+
+// ---------- zoom viewer (Preview > V) ----------
+// Shows the converted four-color full-res image (Atkinson, or
+// nearest for the daily card — what will actually be written),
+// not the original photo. Viewport is the full
+// 320x146 area above the bottom bar; rendering is nearest-neighbor
+// sampling of the visible window only (~47k px), so panning stays
+// fluid on the Pi Zero without pre-rendered scale pyramids.
+const ZOOM_VIEW_H: i32 = BOT_Y; // image area height above bottom bar
+const ZOOM_STEPS: [f64; 7] = [1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]; // x fit
+
+#[derive(Clone, Copy)]
+struct ZoomView {
+    rot: u8,       // 0..3, quarter turns clockwise
+    step: usize,   // index into ZOOM_STEPS
+    cx: f64,       // viewport center, rotated-image coords
+    cy: f64,
+}
+impl ZoomView {
+    fn new() -> Self {
+        ZoomView { rot: 0, step: 0, cx: 0.0, cy: 0.0 }
+    }
+    fn reset(&mut self, fw: usize, fh: usize) {
+        *self = ZoomView::new();
+        let (rw, rh) = self.dims(fw, fh);
+        self.cx = rw as f64 / 2.0;
+        self.cy = rh as f64 / 2.0;
+    }
+    fn dims(&self, fw: usize, fh: usize) -> (usize, usize) {
+        if self.rot % 2 == 1 { (fh, fw) } else { (fw, fh) }
+    }
+    fn fit_scale(&self, fw: usize, fh: usize) -> f64 {
+        let (rw, rh) = self.dims(fw, fh);
+        (W as f64 / rw as f64).min(ZOOM_VIEW_H as f64 / rh as f64)
+    }
+    fn scale(&self, fw: usize, fh: usize) -> f64 {
+        self.fit_scale(fw, fh) * ZOOM_STEPS[self.step]
+    }
+    /// Clamp center so the viewport never shows past the image edge
+    /// (when the image is smaller than the viewport on an axis, the
+    /// center is pinned to the image center on that axis).
+    fn clamp(&mut self, fw: usize, fh: usize) {
+        let (rw, rh) = self.dims(fw, fh);
+        let sc = self.scale(fw, fh);
+        let hvx = W as f64 / 2.0 / sc;
+        let hvy = ZOOM_VIEW_H as f64 / 2.0 / sc;
+        self.cx = if hvx * 2.0 >= rw as f64 {
+            rw as f64 / 2.0
+        } else {
+            self.cx.clamp(hvx, rw as f64 - hvx)
+        };
+        self.cy = if hvy * 2.0 >= rh as f64 {
+            rh as f64 / 2.0
+        } else {
+            self.cy.clamp(hvy, rh as f64 - hvy)
+        };
+    }
+    fn zoom_by(&mut self, d: i32, fw: usize, fh: usize) {
+        // Anchor = current viewport center: cx/cy unchanged, only
+        // the scale changes, then re-clamp.
+        self.step = (self.step as i32 + d).clamp(0, ZOOM_STEPS.len() as i32 - 1) as usize;
+        self.clamp(fw, fh);
+    }
+    fn rotate(&mut self, fw: usize, fh: usize) {
+        // 90deg clockwise: center (cx,cy) in old rotated dims
+        // (rw,rh) maps to (rh-cy, cx) in the new dims.
+        let (_rw, rh) = self.dims(fw, fh);
+        let (ncx, ncy) = (rh as f64 - self.cy, self.cx);
+        self.rot = (self.rot + 1) % 4;
+        self.cx = ncx;
+        self.cy = ncy;
+        self.clamp(fw, fh);
+    }
+    fn pan(&mut self, dx: i32, dy: i32, fw: usize, fh: usize) {
+        // ~28 screen px per press at any zoom level.
+        let step = 28.0 / self.scale(fw, fh);
+        self.cx += dx as f64 * step;
+        self.cy += dy as f64 * step;
+        self.clamp(fw, fh);
+    }
+    /// Rotated-image coords -> source coords.
+    fn unrotate(&self, rx: i32, ry: i32, fw: usize, fh: usize) -> (i32, i32) {
+        match self.rot {
+            0 => (rx, ry),
+            1 => (ry, fh as i32 - 1 - rx),
+            2 => (fw as i32 - 1 - rx, fh as i32 - 1 - ry),
+            _ => (fw as i32 - 1 - ry, rx),
+        }
+    }
+}
+
+fn draw_zoom(fb: &mut Fb, app: &App) {
+    fb.clear(BG);
+    let Some(pd) = &app.preview else {
+        fb.text(12, 50, "no preview", RED);
+        bottombar(fb, &[("Esc", "Back")]);
+        return;
+    };
+    let z = &app.zoom;
+    let sc = z.scale(pd.fw, pd.fh);
+    // Top-left of viewport in rotated-image coords.
+    let x0 = z.cx - W as f64 / 2.0 / sc;
+    let y0 = z.cy - ZOOM_VIEW_H as f64 / 2.0 / sc;
+    for sy in 0..ZOOM_VIEW_H {
+        let ry = (y0 + (sy as f64 + 0.5) / sc).floor() as i32;
+        for sx in 0..W as i32 {
+            let rx = (x0 + (sx as f64 + 0.5) / sc).floor() as i32;
+            let (px, py) = z.unrotate(rx, ry, pd.fw, pd.fh);
+            if px >= 0 && py >= 0 && (px as usize) < pd.fw && (py as usize) < pd.fh {
+                fb.px(sx, sy, pd.full[py as usize * pd.fw + px as usize]);
+            }
+        }
+    }
+    // Status pill top-right: zoom % of source + rotation.
+    let label = format!("{:.0}%  {}deg", sc * 100.0, z.rot as u32 * 90);
+    let bw = text_w(&label) + 10;
+    fb.round_rect(W as i32 - bw - 4, 4, bw, 15, 4, TOPBAR_BG);
+    fb.round_frame(W as i32 - bw - 4, 4, bw, 15, 4, CARD_BORDER);
+    fb.text_bold(W as i32 - bw + 1, 6, &label, ACCENT);
+    bottombar(
+        fb,
+        &[("FXZC", "Pan"), ("I/O", "Zoom"), ("R", "Rotate"), ("Esc", "Back")],
+    );
+}
+
+// ---------- screens (zerocell visual language) ----------
+const TOP_H: i32 = 22;
+const BOT_Y: i32 = 148;
+const CARD_Y: i32 = 27;
+const CARD_H: i32 = 116; // bottom = 143, >=5px content padding kept
+
+fn text_w(s: &str) -> i32 {
+    measure(s, true)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum NfcStatus {
+    Ready,
+    NoSpi,
+    RfOn,
+}
+/// Live topbar status: spidev missing/no-access -> !SPI, RF field on
+/// during scan/write -> RF ON, otherwise ready NFC. Demo override:
+/// NOVA_SPI_STATE=missing|noaccess|ready.
+fn nfc_status(rf_on: bool) -> NfcStatus {
+    match std::env::var("NOVA_SPI_STATE").ok().as_deref() {
+        Some("missing") | Some("noaccess") => return NfcStatus::NoSpi,
+        Some("ready") => return if rf_on { NfcStatus::RfOn } else { NfcStatus::Ready },
+        _ => {}
+    }
+    if std::env::var_os("NOVA_FB").is_some() {
+        return if rf_on { NfcStatus::RfOn } else { NfcStatus::Ready };
+    }
+    match std::fs::OpenOptions::new().read(true).write(true).open("/dev/spidev0.2") {
+        Ok(_) => if rf_on { NfcStatus::RfOn } else { NfcStatus::Ready },
+        Err(_) => NfcStatus::NoSpi,
+    }
+}
+
+/// Breadcrumb topbar (not fake tabs): HOME / IMAGE > PREVIEW / ...
+/// plus amber !LAB badge when expert params deviate, live NFC/RF/!SPI
+/// badge and clock.
+fn topbar(fb: &mut Fb, crumb: &str, lab: bool) {
+    topbar_rf(fb, crumb, lab, false);
+}
+fn topbar_rf(fb: &mut Fb, crumb: &str, lab: bool, rf_on: bool) {
+    fb.clear(BG);
+    fb.rect(0, 0, W as i32, TOP_H, TOPBAR_BG);
+    fb.rect(0, TOP_H, W as i32, 1, DIVIDER);
+    fb.text_bold(6, 5, crumb, ACCENT);
+    let clk = clock_hhmm();
+    let clk_x = W as i32 - text_w(&clk) - 6;
+    fb.text_bold(clk_x, 5, &clk, TEXT_PRI);
+    let mut rx = clk_x - 8;
+    match nfc_status(rf_on) {
+        NfcStatus::Ready => {
+            rx -= text_w("NFC");
+            fb.text_bold(rx, 5, "NFC", ACCENT);
+        }
+        NfcStatus::RfOn => {
+            let bw = text_w("RF ON") + 8;
+            rx -= bw;
+            fb.round_rect(rx, 3, bw, 16, 4, ACCENT);
+            fb.text_bold(rx + 4, 5, "RF ON", ACCENT_DARK);
+        }
+        NfcStatus::NoSpi => {
+            let bw = text_w("!SPI") + 8;
+            rx -= bw;
+            fb.round_rect(rx, 3, bw, 16, 4, RED);
+            fb.text_bold(rx + 4, 5, "!SPI", WHITE);
+        }
+    }
+    if lab {
+        let label = "!LAB";
+        let bw = text_w(label) + 8;
+        rx -= bw + 6;
+        fb.round_rect(rx, 3, bw, 16, 4, AMBER);
+        fb.text_bold(rx + 4, 5, label, BLACK);
+    }
+}
+
+fn bottombar(fb: &mut Fb, chips: &[(&str, &str)]) {
+    bottombar_dim(fb, chips, false);
+}
+fn bottombar_dim(fb: &mut Fb, chips: &[(&str, &str)], dim_first: bool) {
+    fb.rect(0, BOT_Y, W as i32, H as i32 - BOT_Y, BAR_BG);
+    fb.rect(0, BOT_Y, W as i32, 1, DIVIDER);
+    let mut x = 4;
+    for (i, (key, label)) in chips.iter().enumerate() {
+        let dim = dim_first && i == 0;
+        let kw = text_w(key) + 8;
+        if x + kw + 3 + text_w(label) > W as i32 - 2 {
+            break;
+        }
+        fb.round_rect(x, BOT_Y + 4, kw, 14, 3, if dim { CARD_BG } else { CARD_SEL });
+        if dim {
+            fb.text(x + 4, BOT_Y + 5, key, TEXT_DIM);
+        } else {
+            fb.text_bold(x + 4, BOT_Y + 5, key, ACCENT);
+        }
+        x += kw + 3;
+        fb.text(x, BOT_Y + 5, label, if dim { TEXT_DIM } else { TEXT_SEC });
+        x += text_w(label) + 8;
+    }
+}
+
+fn card(fb: &mut Fb, x: i32, y: i32, w: i32, h: i32, selected: bool) {
+    fb.round_rect(x, y, w, h, 6, if selected { CARD_SEL } else { CARD_BG });
+    fb.round_frame(x, y, w, h, 6, if selected { ACCENT } else { CARD_BORDER });
+}
+fn section(fb: &mut Fb, x: i32, y: i32, s: &str) {
+    fb.text(x, y, s, TEXT_DIM);
+}
+fn chip(fb: &mut Fb, x: i32, y: i32, s: &str, col: u16) -> i32 {
+    let w = text_w(s) + 10;
+    fb.round_frame(x, y, w, 15, 4, col);
+    fb.text(x + 5, y + 2, s, col);
+    w
+}
+
+enum Screen {
+    Home,
+    Images,
+    Preview,
+    Zoom,
+    Params,
+}
+
+struct App {
+    params: Params,
+    images: Vec<ImageChoice>,
+    img_sel: usize,
+    menu_sel: usize,
+    param_sel: usize,
+    advanced_unlocked: bool,
+    advanced_confirm: bool,
+    preview: Option<PreviewData>,
+    zoom: ZoomView,
+    preview_key: String,
+    preview_err: Option<String>,
+    confirm_stage: u8,
+    scanning: bool,
+    scan_rx: Option<Receiver<Vec<ImageChoice>>>,
+}
+impl App {
+    fn cur_image(&self) -> &ImageChoice {
+        &self.images[self.img_sel.min(self.images.len() - 1)]
+    }
+    fn start_image_scan(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        let (tx, rx) = channel();
+        self.scan_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(scan_images());
+        });
+    }
+    fn poll_image_scan(&mut self) -> bool {
+        if let Some(rx) = &self.scan_rx {
+            if let Ok(imgs) = rx.try_recv() {
+                let cur_key = self.cur_image().key();
+                self.images = imgs;
+                self.img_sel = self
+                    .images
+                    .iter()
+                    .position(|i| i.key() == cur_key)
+                    .unwrap_or(0);
+                self.scanning = false;
+                self.scan_rx = None;
+                return true;
+            }
+        }
+        false
+    }
+    fn precheck_summary(&self) -> Option<String> {
+        if self.preview_key == self.cur_image().key() {
+            if let Some(pd) = &self.preview {
+                let stats = &pd.stats;
+                let w = warning_level(stats.ratio, stats.packets);
+                let tag = match w.level {
+                    2 => "STRONG",
+                    1 => "WARN",
+                    _ => "OK",
+                };
+                return Some(format!(
+                    "{:.1}% / {}p {}",
+                    stats.ratio * 100.0,
+                    stats.packets,
+                    tag
+                ));
+            }
+        }
+        None
+    }
+
+    fn draw_home(&self, fb: &mut Fb) {
+        topbar(fb, "HOME", self.params.is_lab());
+        card(fb, 5, CARD_Y, 188, CARD_H, false);
+        section(fb, 12, 32, "NOVA CASE");
+        let items = [
+            "Write image".to_string(),
+            "Scan coupling".to_string(),
+            "Daily card".to_string(),
+            format!("Image: {}", fit_middle(&self.cur_image().label, 142)),
+            "Write params".to_string(),
+            format!("Save log: {}", if self.params.save_log { "ON" } else { "OFF" }),
+            "Quit".to_string(),
+        ];
+        // 7 rows at 13px pitch (was 6x15): last row y=124, selection
+        // rect ends 135, card bottom 143 — no overflow at 320x170.
+        for (i, it) in items.iter().enumerate() {
+            let y = 46 + i as i32 * 13;
+            if i == self.menu_sel {
+                fb.round_rect(9, y - 2, 180, 13, 4, CARD_SEL);
+                fb.round_frame(9, y - 2, 180, 13, 4, ACCENT);
+                fb.text_bold(14, y, it, TEXT_PRI);
+            } else {
+                fb.text(14, y, it, TEXT_SEC);
+            }
+        }
+        // right status card; last text row ends 131, card bottom 143
+        card(fb, 198, CARD_Y, 117, CARD_H, false);
+        section(fb, 205, 32, "RECIPE");
+        let p = &self.params;
+        fb.text(205, 47, &format!("pre {}s", p.precharge), TEXT_PRI);
+        fb.text(205, 61, &format!("pass {} d4 {:02X}", p.passes, p.d4_byte), TEXT_PRI);
+        let hold_col = if p.hold == Hold::Sleep { ACCENT } else { RED };
+        chip(fb, 205, 76, &format!("hold {}", p.hold.arg()), hold_col);
+        match self.precheck_summary() {
+            Some(s) => {
+                let col = if s.contains("STRONG") {
+                    RED
+                } else if s.contains("WARN") {
+                    AMBER
+                } else {
+                    GREEN
+                };
+                chip(fb, 205, 95, &s, col);
+            }
+            None => {
+                chip(fb, 205, 95, "precheck --", TEXT_DIM);
+            }
+        }
+        fb.text(205, 119, &fit_end(&self.cur_image().label, 102), TEXT_DIM);
+        bottombar(fb, &[("F/X", "Move"), ("Enter", "Open"), ("D", "Daily"), ("R", "Re-dl")]);
+    }
+
+    fn draw_images(&self, fb: &mut Fb) {
+        topbar(fb, "IMAGE", self.params.is_lab());
+        card(fb, 5, CARD_Y, 310, CARD_H, false);
+        section(
+            fb,
+            12,
+            32,
+            &format!(
+                "SELECT IMAGE  {}/{}{}",
+                self.img_sel + 1,
+                self.images.len(),
+                if self.scanning { "  Scanning..." } else { "" }
+            ),
+        );
+        let page = 6usize;
+        let start = (self.img_sel / page) * page;
+        for (row, idx) in (start..(start + page).min(self.images.len())).enumerate() {
+            let y = 46 + row as i32 * 13;
+            let img = &self.images[idx];
+            if idx == self.img_sel {
+                fb.round_rect(9, y - 2, 296, 14, 4, CARD_SEL);
+                fb.round_frame(9, y - 2, 296, 14, 4, ACCENT);
+                fb.text_bold(14, y, &fit_middle(&img.label, 196), TEXT_PRI);
+            } else {
+                fb.text(14, y, &fit_middle(&img.label, 196), TEXT_SEC);
+            }
+            let tag = format!("[{}]", trunc_end(&img.source, 10));
+            fb.text(302 - text_w(&tag), y, &tag, TEXT_DIM);
+        }
+        // 2px scrollbar
+        let total = self.images.len().max(1);
+        let track_y = 45;
+        let track_h = 84;
+        fb.rect(309, track_y, 2, track_h, DIVIDER);
+        let thumb_h = (track_h * page as i32 / total as i32).clamp(8, track_h);
+        let thumb_y = track_y + (track_h - thumb_h) * self.img_sel as i32 / total.max(1) as i32;
+        fb.rect(309, thumb_y, 2, thumb_h, ACCENT);
+        // detail line: size + date of selected
+        let img = self.cur_image();
+        let detail = if img.path.is_none() {
+            "built-in card, settled recipe".to_string()
+        } else {
+            format!("{} KB  {}  {}", img.size / 1024, img.date, display_dir(img.path.as_deref().unwrap_or("")))
+        };
+        fb.text(12, 128, &fit_middle(&detail, 296), TEXT_DIM);
+        bottombar(fb, &[("F/X", "Move"), ("Enter", "View"), ("R", "Scan"), ("Esc", "Back")]);
+    }
+
+    fn draw_preview(&self, fb: &mut Fb) {
+        topbar(fb, "IMAGE > PREVIEW", self.params.is_lab());
+        if let Some(e) = &self.preview_err {
+            card(fb, 5, CARD_Y, 310, CARD_H, false);
+            section(fb, 12, 32, "PREVIEW FAILED");
+            for (i, l) in wrap_line(e, 48).iter().take(6).enumerate() {
+                fb.text(12, 50 + i as i32 * 13, l, RED);
+            }
+            bottombar(fb, &[("Esc", "Back")]);
+            return;
+        }
+        let Some(pd) = &self.preview else {
+            card(fb, 5, CARD_Y, 310, CARD_H, false);
+            fb.text(12, 50, "converting...", TEXT_PRI);
+            bottombar(fb, &[("...", "Wait")]);
+            return;
+        };
+        card(fb, 5, CARD_Y, 118, CARD_H, true);
+        // Letterboxed 1:1 (pixels already fitted to PREVIEW_BOX at
+        // true 552:768 aspect), centered in the card.
+        let (pw, ph) = letterbox_fit(552, 768, PREVIEW_BOX.0, PREVIEW_BOX.1);
+        let ox = 9 + (PREVIEW_BOX.0 - pw) as i32 / 2;
+        let oy = 32 + (PREVIEW_BOX.1 - ph) as i32 / 2;
+        for y in 0..ph {
+            for x in 0..pw {
+                if let Some(&c) = pd.thumb.get(y * pw + x) {
+                    fb.px(ox + x as i32, oy + y as i32, c);
+                }
+            }
+        }
+        card(fb, 128, CARD_Y, 187, CARD_H, false);
+        section(
+            fb,
+            135,
+            32,
+            if use_nearest(self.cur_image()) {
+                "NEAREST PREVIEW"
+            } else {
+                "DITHERED PREVIEW"
+            },
+        );
+        fb.text(135, 45, &fit_middle(&self.cur_image().label, 173), TEXT_PRI);
+        let warn = warning_level(pd.stats.ratio, pd.stats.packets);
+        let (msg, col) = if warn.high_noise {
+            ("gray noise", AMBER)
+        } else {
+            match warn.level {
+                2 => ("!! STRONG", RED),
+                1 => ("! WARN", AMBER),
+                _ => ("ratio OK", GREEN),
+            }
+        };
+        fb.text_bold(135, 59, &format!("non-white {:.0}%", pd.stats.ratio * 100.0), col);
+        chip(fb, 313 - text_w(msg) - 10, 57, msg, col);
+        // four-color proportion bar (4px) + percent with color dots
+        let total: usize = pd.stats.counts.iter().sum::<usize>().max(1);
+        let cols = [BLACK, WHITE, YELLOW, RED];
+        let names = ["K", "W", "Y", "R"];
+        let mut bx = 135;
+        for (i, &c) in pd.stats.counts.iter().enumerate() {
+            let bw = (173 * c / total) as i32;
+            if bw > 0 {
+                fb.rect(bx, 76, bw, 4, cols[i]);
+                bx += bw;
+            }
+        }
+        fb.round_frame(135, 76, 173, 4, 1, SWATCH_BORDER);
+        for i in 0..4 {
+            let x = 135 + (i % 2) as i32 * 88;
+            let y = 85 + (i / 2) as i32 * 14;
+            fb.rect(x, y + 2, 7, 7, cols[i]);
+            fb.round_frame(x, y + 2, 7, 7, 1, SWATCH_BORDER);
+            let pct = pd.stats.counts[i] as f64 * 100.0 / total as f64;
+            fb.text(x + 11, y, &format!("{} {:.1}%", names[i], pct), TEXT_SEC);
+        }
+        let (grade, gcol) = packet_grade(pd.stats.packets);
+        // D3 time alone misreads as whole-write time; show total too.
+        // Grade always shown (red/grey states used to drop it for
+        // width) and the packet count itself is colored by grade, so
+        // a grey-bg blow-up reads as packet count, not coverage.
+        let d3_head = format!("D3 {}p", pd.stats.packets);
+        let d3_tail = format!(
+            " (~{}s) ~{}s ",
+            packet_eta_secs(pd.stats.packets),
+            total_eta_secs(&self.params, pd.stats.packets)
+        );
+        fb.text(135, 115, "D3 ", TEXT_SEC);
+        fb.text_bold(135 + text_w("D3 "), 115, &format!("{}p", pd.stats.packets), gcol);
+        fb.text(135 + text_w(&d3_head), 115, &d3_tail, TEXT_SEC);
+        fb.text_bold(135 + text_w(&d3_head) + text_w(&d3_tail), 115, grade, gcol);
+        if self.confirm_stage > 0 {
+            // Severity: STRONG (level 2, not grey-noise) red; WARN /
+            // grey-noise amber with dark text. 1px dark separator on
+            // top so the banner does not sit on the card borders.
+            let (bg, fg) = banner_colors(warn);
+            fb.rect(5, 127, 310, 1, BG);
+            fb.round_rect(5, 128, 310, 15, 4, bg);
+            fb.text_bold(12, 130, "Press Y again to write anyway, Esc cancel", fg);
+        }
+        let is_daily = is_daily_path(self.cur_image().path.as_deref());
+        // Daily adds an R Re-dl chip; shorten Write to "Y" there so
+        // Esc Back still fits the 320px bottom bar (Enter also works).
+        let mut chips: Vec<(&str, &str)> = vec![if warn.level > 0 {
+            ("Y", "Write(confirm)")
+        } else if is_daily {
+            ("Y", "Write")
+        } else {
+            ("Enter/Y", "Write")
+        }];
+        chips.push(("V", "Zoom"));
+        if is_daily {
+            chips.push(("R", "Re-dl"));
+            // No Scan chip for daily: five chips overflow 320px and
+            // Esc Back would be clipped (S still works, unlabelled).
+        } else {
+            chips.push(("S", "Scan"));
+        }
+        chips.push(("Esc", "Back"));
+        bottombar(fb, &chips);
+    }
+
+    fn draw_params(&self, fb: &mut Fb) {
+        topbar(fb, "PARAMS", self.params.is_lab());
+        card(fb, 5, CARD_Y, 310, CARD_H, false);
+        section(fb, 12, 32, "WRITE PARAMS");
+        let p = &self.params;
+        let d = Params::default();
+        // (label, value, bad, non_default)
+        let mut rows: Vec<(String, String, bool, bool)> = vec![
+            ("Precharge".into(), format!("{} s", p.precharge), false, p.precharge != d.precharge),
+            ("Passes".into(), format!("{}", p.passes), false, p.passes != d.passes),
+            (
+                "Save log".into(),
+                if p.save_log { "ON (file)".into() } else { "OFF (screen)".into() },
+                false,
+                p.save_log != d.save_log,
+            ),
+            (
+                "Advanced".into(),
+                if self.advanced_unlocked {
+                    "[Unlocked]".into()
+                } else if self.advanced_confirm {
+                    "Enter again to unlock".into()
+                } else {
+                    "[Locked]".into()
+                },
+                false,
+                p.is_lab(),
+            ),
+        ];
+        if self.advanced_unlocked {
+            rows.push(("Hold mode".into(), p.hold.name().into(), p.hold != Hold::Sleep, p.hold != d.hold));
+            rows.push((
+                "D4 byte4".into(),
+                format!("0x{:02X}{}", p.d4_byte, if p.d4_byte == 0 { " pwr-check" } else { "" }),
+                false,
+                p.d4_byte != d.d4_byte,
+            ));
+            rows.push((
+                "TX driver".into(),
+                p.tx_driver.map(|v| format!("0x{v:02X}")).unwrap_or_else(|| "default D0".into()),
+                false,
+                p.tx_driver != d.tx_driver,
+            ));
+        }
+        for (i, (label, value, bad, non_default)) in rows.iter().enumerate() {
+            let y = 46 + i as i32 * 13;
+            let selected = i == self.param_sel;
+            if selected {
+                fb.round_rect(9, y - 2, 302, 13, 4, CARD_SEL);
+                fb.round_frame(9, y - 2, 302, 13, 4, ACCENT);
+            }
+            fb.text(14, y, label, if selected { TEXT_PRI } else { TEXT_SEC });
+            let shown = if selected && i != 3 {
+                format!("< {value} >")
+            } else {
+                value.clone()
+            };
+            let vc = if *bad {
+                RED
+            } else if *non_default {
+                AMBER
+            } else if selected {
+                ACCENT
+            } else {
+                TEXT_SEC
+            };
+            fb.text(308 - text_w(&shown), y, &shown, vc);
+        }
+        if self.param_sel == 3 {
+            let act = if self.advanced_unlocked {
+                "Lock"
+            } else if self.advanced_confirm {
+                "Confirm"
+            } else {
+                "Unlock"
+            };
+            bottombar(fb, &[("F/X", "Select"), ("Enter", act), ("Esc", "Back")]);
+        } else {
+            bottombar(fb, &[("F/X", "Select"), ("Z/C", "Change"), ("Esc", "Back")]);
+        }
+    }
+}
+
+// ---------- daily card screens ----------
+fn draw_daily_fetching(fb: &mut Fb, app: &App, stage: &str, elapsed: u64, url: &str) {
+    topbar(fb, "DAILY", app.params.is_lab());
+    card(fb, 5, CARD_Y, 310, CARD_H, false);
+    section(fb, 12, 32, "DAILY CARD");
+    let dots = ".".repeat((elapsed % 4) as usize);
+    fb.text_scaled(12, 48, &format!("Fetching{dots}"), ACCENT, 2);
+    fb.text(12, 82, &fit_end(stage, 296), TEXT_PRI);
+    fb.text(12, 98, &fit_middle(url, 296), TEXT_DIM);
+    fb.text(12, 118, &format!("{elapsed}s elapsed (15s timeout/request)"), TEXT_DIM);
+    bottombar(fb, &[("Esc", "Cancel")]);
+}
+
+fn draw_daily_error(fb: &mut Fb, app: &App, err: &DailyError) {
+    topbar(fb, "DAILY", app.params.is_lab());
+    card(fb, 5, CARD_Y, 310, CARD_H, false);
+    section(fb, 12, 32, "DAILY CARD FAILED");
+    let (title, lines) = err.lines();
+    fb.text_scaled(12, 46, &title, RED, 2);
+    let mut y = 80;
+    for l in lines.iter().filter(|l| !l.is_empty()) {
+        for w in wrap_line(l, 48).iter().take(2) {
+            if y > 128 {
+                break;
+            }
+            fb.text(12, y, &fit_end(w, 296), TEXT_SEC);
+            y += 13;
+        }
+    }
+    bottombar(fb, &[("Enter/R", "Retry"), ("Esc", "Back (cache kept)")]);
+}
+
+/// Daily flow: fetching screen while a worker thread pulls
+/// latest.json + PNG (Esc cancels, killing curl); on success the
+/// card becomes the current image and caller goes to Preview.
+/// Returns false on cancel / Esc from the error screen.
+fn run_daily_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App, force: bool) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let sources = config_daily_sources();
+    let sources_label = daily_sources_label(&sources);
+    loop {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (stage_tx, stage_rx) = channel::<String>();
+        let (done_tx, done_rx) = channel::<Result<DailyOutcome, DailyError>>();
+        {
+            let cancel = cancel.clone();
+            let sources = sources.clone();
+            std::thread::spawn(move || {
+                let stage = |s: &str| {
+                    let _ = stage_tx.send(s.to_string());
+                };
+                let _ = done_tx.send(fetch_daily(&sources, force, &cancel, &stage));
+            });
+        }
+        let start = Instant::now();
+        let mut stage = "Fetching latest.json".to_string();
+        let result = loop {
+            while let Ok(s) = stage_rx.try_recv() {
+                stage = s;
+            }
+            draw_daily_fetching(fb, app, &stage, start.elapsed().as_secs(), &sources_label);
+            fb.flush();
+            if let Ok(r) = done_rx.try_recv() {
+                break Some(r);
+            }
+            match keys.recv_timeout(Duration::from_millis(200)) {
+                Ok(ev) if ev.pressed && matches!(ev.key, Key::Esc | Key::Char('q')) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    break None;
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+            if let Ok(r) = done_rx.try_recv() {
+                break Some(r);
+            }
+        };
+        match result {
+            None => return false,
+            Some(Ok(out)) => {
+                // Become the current image (replace same-path entry
+                // if the scan already found it), drop stale preview
+                // so Preview re-converts the fresh file (nearest).
+                let size = std::fs::metadata(&out.path).map(|m| m.len()).unwrap_or(0);
+                let choice = ImageChoice {
+                    label: out.label.clone(),
+                    path: Some(out.path.clone()),
+                    source: "nova-img".into(),
+                    size,
+                    date: out.date.clone(),
+                };
+                match app.images.iter().position(|i| i.path.as_deref() == Some(out.path.as_str())) {
+                    Some(pos) => {
+                        app.images[pos] = choice;
+                        app.img_sel = pos;
+                    }
+                    None => {
+                        app.images.insert(1.min(app.images.len()), choice);
+                        app.img_sel = 1.min(app.images.len() - 1);
+                    }
+                }
+                app.preview = None;
+                app.preview_key = String::new();
+                app.preview_err = None;
+                app.confirm_stage = 0;
+                return true;
+            }
+            Some(Err(DailyError::Cancelled)) => return false,
+            Some(Err(e)) => {
+                draw_daily_error(fb, app, &e);
+                fb.flush();
+                loop {
+                    match keys.recv() {
+                        Ok(ev) if ev.pressed => match ev.key {
+                            Key::Esc | Key::Char('q') => return false,
+                            Key::Enter | Key::Char('r') => break, // retry
+                            _ => {}
+                        },
+                        Ok(_) => {}
+                        Err(_) => return false,
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- scan / write screens ----------
+/// Full log: logical lines wrapped for display, top edge snapped to a
+/// logical-line start (never a half continuation row), 2px scrollbar
+/// when it overflows. `scroll` = first logical line shown;
+/// usize::MAX = follow tail. Returns the clamped scroll used.
+fn draw_log_screen(
+    fb: &mut Fb,
+    crumb: &str,
+    lab: bool,
+    lines: &[String],
+    foot: &[(&str, &str)],
+    scroll: usize,
+) -> usize {
+    topbar(fb, crumb, lab);
+    card(fb, 5, CARD_Y, 310, CARD_H, false);
+    section(fb, 12, 32, "LOG");
+    let max_rows = 7usize;
+    // display rows: (text, logical index)
+    let mut rows: Vec<(String, usize)> = Vec::new();
+    for (li, l) in lines.iter().enumerate() {
+        for (wi, w) in wrap_line(l, 48).into_iter().enumerate() {
+            rows.push((if wi == 0 { w } else { format!("  {w}") }, li));
+        }
+    }
+    let follow = scroll == usize::MAX;
+    let scroll = scroll.min(lines.len().saturating_sub(1));
+    let start_row = if follow || rows.len() <= max_rows {
+        rows.len().saturating_sub(max_rows)
+    } else {
+        // first display row of logical line `scroll`, but not so far
+        // that the tail leaves blank rows
+        let want = rows.iter().position(|(_, li)| *li >= scroll).unwrap_or(0);
+        want.min(rows.len().saturating_sub(max_rows))
+    };
+    // snap: if start_row is a continuation, advance to next logical
+    let mut start_row = start_row;
+    while start_row > 0
+        && start_row < rows.len()
+        && rows[start_row].1 == rows[start_row - 1].1
+        && rows.len() - start_row > max_rows
+    {
+        start_row += 1;
+    }
+    for (i, (l, _)) in rows[start_row..].iter().take(max_rows).enumerate() {
+        let col = if l.contains("RESULT") && !l.contains("FAIL") {
+            GREEN
+        } else if l.contains("FATAL") || l.contains("FAIL") || l.contains("WARNING") || l.contains("ABORTED") {
+            RED
+        } else {
+            TEXT_SEC
+        };
+        fb.text(12, 47 + i as i32 * 12, &fit_end(l, 296), col);
+    }
+    if rows.len() > max_rows {
+        let track_y = 45;
+        let track_h = 84;
+        fb.rect(309, track_y, 2, track_h, DIVIDER);
+        let thumb_h = (track_h * max_rows as i32 / rows.len() as i32).clamp(8, track_h);
+        let thumb_y = track_y
+            + (track_h - thumb_h) * start_row as i32
+                / rows.len().saturating_sub(max_rows).max(1) as i32;
+        fb.rect(309, thumb_y, 2, thumb_h, ACCENT);
+    }
+    bottombar(fb, foot);
+    rows.get(start_row).map(|(_, li)| *li).unwrap_or(0)
+}
+
+enum ScanOutcome {
+    Back,
+    WriteNow,
+}
+
+fn stop_child(child: &mut Child, sig: i32) {
+    unsafe {
+        libc::kill(child.id() as i32, sig);
+    }
+}
+
+/// Scan mode: live coupling meter; at a good spot Enter writes in
+/// place (scan child stopped first, releasing SPI/RF).
+/// Pre-flight check of /dev/spidev0.2 before launching scan/write.
+/// The GUI runs unprivileged, so nova-write's dtoverlay fallback cannot
+/// work; surface the exact cause instead of a cryptic child failure.
+#[derive(Debug, PartialEq)]
+enum CapCheck { Ok, Missing, NoAccess, Other(String) }
+
+fn classify_cap_error(kind: std::io::ErrorKind) -> CapCheck {
+    use std::io::ErrorKind::*;
+    match kind {
+        NotFound => CapCheck::Missing,
+        PermissionDenied => CapCheck::NoAccess,
+        k => CapCheck::Other(format!("{k:?}")),
+    }
+}
+
+fn cap_precheck() -> CapCheck {
+    if std::env::var_os("NOVA_FB").is_some() {
+        return CapCheck::Ok; // demo/host rendering
+    }
+    match std::fs::OpenOptions::new().read(true).write(true).open("/dev/spidev0.2") {
+        Ok(_) => CapCheck::Ok,
+        Err(e) => classify_cap_error(e.kind()),
+    }
+}
+
+fn cap_check_lines(check: &CapCheck) -> Vec<String> {
+    match check {
+        CapCheck::Ok => vec![],
+        CapCheck::Missing => vec![
+            "/dev/spidev0.2 MISSING (ENOENT)".into(),
+            "SPI overlay not loaded.".into(),
+            "check: systemctl status".into(),
+            "  nova-case-overlay.service".into(),
+            "or reboot to apply.".into(),
+        ],
+        CapCheck::NoAccess => vec![
+            "/dev/spidev0.2 NO ACCESS (EACCES)".into(),
+            "pi must be in spi group and".into(),
+            "udev rules must have applied.".into(),
+            "After adding groups, restart the".into(),
+            "APPLaunch session for new GIDs.".into(),
+        ],
+        CapCheck::Other(e) => vec![format!("/dev/spidev0.2 error: {e}")],
+    }
+}
+
+/// Returns true if scan/write may proceed; otherwise shows the
+/// precheck screen and waits for a key.
+fn cap_gate(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App, crumb: &str) -> bool {
+    let check = cap_precheck();
+    if check == CapCheck::Ok {
+        return true;
+    }
+    draw_log_screen(fb, crumb, app.params.is_lab(), &cap_check_lines(&check), &[("Esc", "Back")], usize::MAX);
+    fb.flush();
+    wait_key(keys);
+    false
+}
+
+fn draw_scan_screen(
+    fb: &mut Fb,
+    app: &App,
+    score: Option<i32>,
+    rate: u32,
+    peak: u32,
+    last: &str,
+    done: bool,
+) {
+    let good = matches!(score, Some(s) if s >= 16) && rate >= 80;
+    topbar_rf(fb, "SCAN", app.params.is_lab(), !done);
+    card(fb, 5, CARD_Y, 310, CARD_H, false);
+    section(fb, 12, 32, "SCAN COUPLING - COIL = CAMERA FRAME");
+    match score {
+        Some(sc) => {
+            let col = if sc >= 16 { ACCENT } else if sc >= 10 { AMBER } else { RED };
+            fb.text_scaled(12, 46, &format!("{sc}/26"), col, 3);
+            fb.round_frame(12, 90, 296, 14, 5, CARD_BORDER);
+            let filled = (sc * 292) / 26;
+            if filled > 4 {
+                fb.round_rect(14, 92, filled, 10, 4, col);
+            }
+            fb.text(150, 50, &format!("answer rate {rate}%"), TEXT_PRI);
+            chip(fb, 150, 64, if good { "good spot" } else { "keep moving" }, col);
+        }
+        None => {
+            fb.text_scaled(12, 46, "--/26", TEXT_DIM, 3);
+            fb.text(150, 54, "no answer", AMBER);
+            fb.text(150, 68, "keep moving", TEXT_SEC);
+            fb.text(150, 82, &format!("peak {peak}/26"), TEXT_DIM);
+        }
+    }
+    fb.text(12, 112, "hold still at ~18/26, then write", CYAN_SOFT);
+    fb.text(252, 112, &format!("peak {peak}"), TEXT_SEC);
+    if !last.is_empty() {
+        fb.text(12, 126, &compact_log_line(last, 296), TEXT_DIM);
+    }
+    if done {
+        bottombar(fb, &[("Esc", "Back")]);
+    } else if good {
+        bottombar(fb, &[("Enter", "Write Now"), ("Esc", "Stop")]);
+    } else {
+        // not at a good spot yet: dimmed Write-anyway, never misleading
+        bottombar_dim(fb, &[("Enter", "Write anyway"), ("Esc", "Stop")], true);
+    }
+}
+
+fn run_scan_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) -> ScanOutcome {
+    if !cap_gate(fb, keys, app, "SCAN") {
+        return ScanOutcome::Back;
+    }
+    let log_path = make_log_path(&app.params, "scan");
+    let mut args = vec!["--scan".to_string(), "--events".into()];
+    args.extend(log_args(&log_path));
+    let (mut child, rx) = match spawn_nova(&args) {
+        Ok(v) => v,
+        Err(e) => {
+            draw_log_screen(fb, "SCAN", app.params.is_lab(), &[format!("cannot start nova-write: {e}")], &[("Esc", "Back")], usize::MAX);
+            fb.flush();
+            wait_key(keys);
+            return ScanOutcome::Back;
+        }
+    };
+    let mut score: Option<i32> = None;
+    let mut rate: u32 = 0;
+    let mut peak: u32 = 0;
+    let mut last = String::new();
+    let mut done = false;
+    loop {
+        while let Ok(line) = rx.try_recv() {
+            match parse_event(&line) {
+                Some(Evt::Scan { score: s, rate: r, peak: p }) => {
+                    score = if s < 0 { None } else { Some(s) };
+                    rate = r;
+                    peak = p;
+                }
+                Some(_) => {}
+                None => {
+                    if !line.starts_with('@')
+                        && !line.contains("move case over")
+                        && !line.contains("scan:")
+                    {
+                        last = line.clone();
+                    }
+                    if let Some((r, s, _)) = parse_scan_line(&line) {
+                        rate = r;
+                        score = s.map(|v| v as i32);
+                    }
+                }
+            }
+        }
+        if !done {
+            if let Ok(Some(_)) = child.try_wait() {
+                done = true;
+                if let Some(p) = &log_path {
+                    chown_to_home_owner(p);
+                }
+            }
+        }
+        draw_scan_screen(fb, app, score, rate, peak, &last, done);
+        fb.flush();
+        match keys.recv_timeout(Duration::from_millis(80)) {
+            Ok(ev) if ev.pressed && !ev.repeat => match ev.key {
+                Key::Enter if !done => {
+                    stop_child(&mut child, libc::SIGINT);
+                    let _ = child.wait();
+                    if let Some(p) = &log_path {
+                        chown_to_home_owner(p);
+                    }
+                    return ScanOutcome::WriteNow;
+                }
+                Key::Esc | Key::Char('q') => {
+                    if !done {
+                        stop_child(&mut child, libc::SIGINT);
+                        let _ = child.wait();
+                        if let Some(p) = &log_path {
+                            chown_to_home_owner(p);
+                        }
+                    }
+                    return ScanOutcome::Back;
+                }
+                Key::Enter if done => return ScanOutcome::Back,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+const PHASES: [&str; 5] = ["WAKE", "CHG", "SEND", "D4", "HOLD"];
+fn phase_index(phase: &str) -> usize {
+    match phase {
+        "wake" | "auth" => 0,
+        "chg" => 1,
+        "send" => 2,
+        "d4" => 3,
+        "hold" => 4,
+        "done" => 5,
+        _ => 0,
+    }
+}
+
+
+struct WriteView<'a> {
+    phase: &'a str,
+    cur: u64,
+    tot: u64,
+    done: bool,
+    success: bool,
+    aborted: bool,
+    lines: &'a [String],
+    esc_frac: Option<f32>, // long-Esc abort fill 0..1
+    packets: usize,
+    elapsed_secs: u64,
+}
+fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
+    topbar_rf(fb, "WRITE", app.params.is_lab(), !v.done);
+    card(fb, 5, CARD_Y, 310, 72, false);
+    // 5-segment phase bar, three states: done (pale mint + mint
+    // outline), current (mint fill), upcoming (dim, no outline).
+    let pi = phase_index(v.phase);
+    for (i, name) in PHASES.iter().enumerate() {
+        let x = 12 + i as i32 * 60;
+        let (bg, fg, frame) = if v.done && v.success {
+            (PHASE_DONE_BG, ACCENT, Some(ACCENT))
+        } else if i < pi || (v.done && i < pi) {
+            (PHASE_DONE_BG, ACCENT, Some(ACCENT))
+        } else if i == pi && !v.done {
+            (ACCENT, ACCENT_DARK, Some(ACCENT))
+        } else if i == pi && v.done {
+            (CARD_BG, if v.aborted { AMBER } else { RED }, Some(if v.aborted { AMBER } else { RED }))
+        } else {
+            (CARD_BG, TEXT_DIM, None)
+        };
+        fb.round_rect(x, 33, 54, 16, 4, bg);
+        if let Some(fc) = frame {
+            fb.round_frame(x, 33, 54, 16, 4, fc);
+        }
+        fb.text_bold(x + (54 - text_w(name)) / 2, 35, name, fg);
+    }
+    let big = if v.done {
+        if v.aborted {
+            "ABORTED".to_string()
+        } else if v.success {
+            "WRITE DONE".to_string()
+        } else {
+            "FAILED".to_string()
+        }
+    } else {
+        match v.phase {
+            "chg" => format!("CHARGING {}s", v.tot.saturating_sub(v.cur)),
+            "send" => format!("SEND {}/{}", v.cur, v.tot),
+            "d4" => "REFRESH D4".to_string(),
+            "hold" => format!("HOLD STILL {}/{}s", v.cur, v.tot),
+            _ => format!("WAKE {}s", v.cur),
+        }
+    };
+    let big_col = if v.done {
+        if v.success { GREEN } else if v.aborted { AMBER } else { RED }
+    } else {
+        TEXT_PRI
+    };
+    fb.text_scaled(12, 54, &big, big_col, 2);
+    if v.done {
+        // explicit physical signal: hands can leave the case now
+        let summary = if v.packets > 0 {
+            format!("Safe to remove case | {} pkts | {}s", v.packets, v.elapsed_secs)
+        } else {
+            format!("Safe to remove case | {}s", v.elapsed_secs)
+        };
+        fb.text_bold(12, 84, &summary, if v.success { GREEN } else { AMBER });
+    } else if v.tot > 0 {
+        fb.round_frame(12, 82, 296, 10, 4, CARD_BORDER);
+        let filled = (296 * v.cur.min(v.tot) / v.tot) as i32;
+        if filled > 4 {
+            fb.round_rect(14, 84, filled - 4, 6, 3, ACCENT);
+        }
+    }
+    if !v.done {
+        fb.text(262, 58, "do not", AMBER);
+        fb.text(262, 70, "move!", AMBER);
+    }
+    // lower: last 3 events, never wrapped (no orphan words)
+    card(fb, 5, 103, 310, 40, false);
+    let start = v.lines.len().saturating_sub(3);
+    for (i, l) in v.lines[start..].iter().enumerate() {
+        fb.text(12, 107 + i as i32 * 12, &compact_log_line(l, 296), TEXT_SEC);
+    }
+    if v.done {
+        bottombar(fb, &[("L", "Full log"), ("Esc", "Back")]);
+    } else if let Some(frac) = v.esc_frac {
+        fb.rect(0, BOT_Y, W as i32, H as i32 - BOT_Y, BAR_BG);
+        fb.rect(0, BOT_Y, (W as f32 * frac.min(1.0)) as i32, H as i32 - BOT_Y, RED);
+        // 1px dark-red slot border: at 0-20% fill the bar must still
+        // read as a progress slot being held, not a stray smear.
+        fb.rect(0, BOT_Y, W as i32, 1, DARK_RED);
+        fb.rect(0, H as i32 - 1, W as i32, 1, DARK_RED);
+        fb.rect(0, BOT_Y, 1, H as i32 - BOT_Y, DARK_RED);
+        fb.rect(W as i32 - 1, BOT_Y, 1, H as i32 - BOT_Y, DARK_RED);
+        let msg = if pi >= 3 {
+            "Aborting leaves ghosting..."
+        } else {
+            "Hold Esc to abort..."
+        };
+        fb.text_bold(8, BOT_Y + 5, msg, WHITE);
+    } else {
+        bottombar(fb, &[("Hold Esc", "Abort"), ("L", "Log")]);
+    }
+}
+
+/// Post-hoc save of the in-memory log (WRITE > LOG, S key): zero
+/// files normally, evidence on failure.
+fn save_memory_log(lines: &[String]) -> std::io::Result<String> {
+    let dir = format!("{}/nova-case-logs", home_dir());
+    std::fs::create_dir_all(&dir)?;
+    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let path = format!("{dir}/nova-case-write-{unix}.log");
+    std::fs::write(&path, lines.join("\n") + "\n")?;
+    chown_to_home_owner(&path);
+    Ok(path)
+}
+
+/// Write mode: big phase/countdown on top, last log lines below,
+/// long-press Esc (1.5 s) aborts via SIGTERM -> SIGKILL.
+fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
+    if !cap_gate(fb, keys, app, "WRITE") {
+        return;
+    }
+    let image = app.cur_image().clone();
+    let log_path = make_log_path(&app.params, "write");
+    let args = write_args(&app.params, &image, &log_path);
+    let mut lines: Vec<String> = vec![
+        format!("writing: {}", image.label),
+        format!(
+            "pre {}s hold {} pass {} d4 {:02X} log {}",
+            app.params.precharge,
+            app.params.hold.arg(),
+            app.params.passes,
+            app.params.d4_byte,
+            if app.params.save_log { "file" } else { "screen" }
+        ),
+    ];
+    let (mut child, rx) = match spawn_nova(&args) {
+        Ok(v) => v,
+        Err(e) => {
+            lines.push(format!("cannot start nova-write: {e}"));
+            draw_log_screen(fb, "WRITE", app.params.is_lab(), &lines, &[("Esc", "Back")], usize::MAX);
+            fb.flush();
+            wait_key(keys);
+            return;
+        }
+    };
+    let mut phase = "wake".to_string();
+    let (mut cur, mut tot) = (0u64, 0u64);
+    let mut done = false;
+    let mut success = false;
+    let mut aborted = false;
+    let mut aborting_since: Option<Instant> = None;
+    let mut esc_since: Option<Instant> = None;
+    let mut full_log = false;
+    let mut log_scroll: usize = usize::MAX; // MAX = follow tail
+    // Save-log ON: nova-write already writes the file, so S is a
+    // no-op receipt, not a second copy.
+    let mut log_saved = app.params.save_log;
+    let mut done_elapsed: Option<u64> = None;
+    let started = Instant::now();
+    let packets = app.preview.as_ref().map(|pd| pd.stats.packets).unwrap_or(0);
+    loop {
+        while let Ok(line) = rx.try_recv() {
+            match parse_event(&line) {
+                Some(Evt::Phase { phase: p, cur: c, tot: t }) => {
+                    phase = p;
+                    cur = c;
+                    tot = t;
+                }
+                Some(Evt::Aborted { .. }) => {
+                    aborted = true;
+                }
+                Some(Evt::Scan { .. }) => {}
+                None => lines.push(line),
+            }
+        }
+        if !done {
+            if let Ok(Some(status)) = child.try_wait() {
+                while let Ok(line) = rx.try_recv() {
+                    if parse_event(&line).is_none() {
+                        lines.push(line);
+                    }
+                }
+                success = status.success() && lines.iter().any(|l| l.contains("WRITE_DONE"));
+                if status.code() == Some(130) {
+                    aborted = true;
+                }
+                lines.push(format!("nova-write exited: {status}"));
+                done = true;
+                // Freeze on nova-write's log clock so the summary
+                // matches the final [NNs] log line and stops growing.
+                done_elapsed = Some(log_elapsed_secs(&lines).unwrap_or_else(|| started.elapsed().as_secs()));
+                if let Some(p) = &log_path {
+                    chown_to_home_owner(p);
+                }
+            } else if let Some(t) = aborting_since {
+                if t.elapsed() > Duration::from_millis(700) {
+                    stop_child(&mut child, libc::SIGKILL);
+                    aborting_since = None;
+                }
+            }
+        }
+        // ---- draw ----
+        if full_log {
+            let foot: &[(&str, &str)] = if log_saved && app.params.save_log {
+                &[("F/X", "Scroll"), ("S", "In file"), ("L/Esc", "Phase")]
+            } else if log_saved {
+                &[("F/X", "Scroll"), ("S", "Saved OK"), ("L/Esc", "Phase")]
+            } else {
+                &[("F/X", "Scroll"), ("S", "Save"), ("L/Esc", "Phase")]
+            };
+            log_scroll = draw_log_screen(
+                fb,
+                "WRITE > LOG",
+                app.params.is_lab(),
+                &lines,
+                foot,
+                log_scroll,
+            );
+            // draw returns snapped logical index; keep following if at tail
+            if log_scroll + 7 >= lines.len() {
+                log_scroll = usize::MAX;
+            }
+        } else {
+            draw_write_screen(
+                fb,
+                app,
+                &WriteView {
+                    phase: &phase,
+                    cur,
+                    tot,
+                    done,
+                    success,
+                    aborted,
+                    lines: &lines,
+                    esc_frac: esc_since.map(|t| t.elapsed().as_secs_f32() / 1.5),
+                    packets,
+                    elapsed_secs: done_elapsed.unwrap_or_else(|| started.elapsed().as_secs()),
+                },
+            );
+        }
+        fb.flush();
+        // ---- keys ----
+        match keys.recv_timeout(Duration::from_millis(50)) {
+            Ok(ev) => match ev.key {
+                Key::Esc => {
+                    if ev.pressed && !ev.repeat {
+                        if esc_since.is_none() {
+                            esc_since = Some(Instant::now());
+                        }
+                    } else if !ev.pressed {
+                        let held = esc_since.map(|t| t.elapsed()).unwrap_or_default();
+                        esc_since = None;
+                        if done && held < Duration::from_millis(400) {
+                            if full_log {
+                                full_log = false;
+                            } else {
+                                return;
+                            }
+                        } else if full_log && held < Duration::from_millis(400) {
+                            full_log = false;
+                        }
+                    }
+                }
+                Key::Char('l') if ev.pressed => {
+                    full_log = !full_log;
+                    if full_log {
+                        log_scroll = usize::MAX;
+                    }
+                }
+                Key::Up if ev.pressed && full_log => {
+                    let cur_scroll = if log_scroll == usize::MAX {
+                        lines.len().saturating_sub(7)
+                    } else {
+                        log_scroll
+                    };
+                    log_scroll = cur_scroll.saturating_sub(1);
+                }
+                Key::Down if ev.pressed && full_log => {
+                    if log_scroll != usize::MAX {
+                        log_scroll += 1;
+                        if log_scroll + 7 >= lines.len() {
+                            log_scroll = usize::MAX;
+                        }
+                    }
+                }
+                Key::Char('s') if ev.pressed && full_log && s_save_allowed(log_saved) => {
+                    match save_memory_log(&lines) {
+                        Ok(path) => {
+                            lines.push(log_saved_line(&path));
+                            log_saved = true;
+                            log_scroll = usize::MAX;
+                        }
+                        Err(e) => lines.push(format!("log save failed: {e}")),
+                    }
+                }
+                Key::Enter if ev.pressed && done && !full_log => return,
+                Key::Char('q') if ev.pressed && done => return,
+                _ => {}
+            },
+            Err(_) => {}
+        }
+        // long-press abort trigger
+        if !done && aborting_since.is_none() {
+            if let Some(t) = esc_since {
+                if t.elapsed() >= Duration::from_millis(1500) {
+                    aborted = true;
+                    aborting_since = Some(Instant::now());
+                    stop_child(&mut child, libc::SIGTERM);
+                    lines.push("abort requested: SIGTERM (field off in nova-write)".into());
+                }
+            }
+        }
+    }
+}
+
+fn wait_key(keys: &Receiver<KeyEvent>) {
+    loop {
+        match keys.recv() {
+            Ok(ev) if ev.pressed => match ev.key {
+                Key::Esc | Key::Enter | Key::Char('q') => return,
+                _ => {}
+            },
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+
+// ---------- demo screens (host rendering, incl. boundary states) ----------
+fn demo_app() -> App {
+    App {
+        params: Params::default(),
+        images: vec![ImageChoice::builtin()],
+        img_sel: 0,
+        menu_sel: 0,
+        param_sel: 0,
+        advanced_unlocked: false,
+        advanced_confirm: false,
+        preview: None,
+        preview_key: String::new(),
+        preview_err: None,
+        zoom: ZoomView::new(),
+        confirm_stage: 0,
+        scanning: false,
+        scan_rx: None,
+    }
+}
+fn demo_preview(ratio: f64, packets: usize) -> PreviewData {
+    let (fw, fh) = (552usize, 768usize);
+    let mut full = vec![WHITE; fw * fh];
+    for y in 0..fh {
+        for x in 0..fw {
+            // border + cross + red band + yellow block: rotation and
+            // pan direction are visible at a glance in demo shots.
+            full[y * fw + x] = if x < 6 || y < 6 || x >= fw - 6 || y >= fh - 6 {
+                BLACK
+            } else if x == fw / 2 || y == fh / 3 {
+                BLACK
+            } else if (fh * 3 / 4..fh * 3 / 4 + 40).contains(&y) && (40..fw - 40).contains(&x) {
+                RED
+            } else if x < 120 && y < 120 {
+                YELLOW
+            } else {
+                WHITE
+            };
+        }
+    }
+    PreviewData { stats: demo_stats(ratio, packets), thumb: demo_pixels(), full, fw, fh }
+}
+fn demo_pixels() -> Vec<u16> {
+    let (pw, ph) = letterbox_fit(552, 768, PREVIEW_BOX.0, PREVIEW_BOX.1);
+    let mut px = vec![WHITE; pw * ph];
+    for y in 0..ph {
+        for x in 0..pw {
+            if x == 0 || y == 0 || x == pw - 1 || y == ph - 1 || x == pw / 2 || y == ph / 3 {
+                px[y * pw + x] = BLACK;
+            }
+        }
+    }
+    for y in ph * 3 / 4..ph * 3 / 4 + 8 {
+        for x in 8..pw - 8 {
+            px[y * pw + x] = RED;
+        }
+    }
+    px
+}
+fn demo_stats(ratio: f64, packets: usize) -> ImageStats {
+    let total = 552 * 768usize;
+    let nonwhite = (total as f64 * ratio) as usize;
+    ImageStats {
+        ratio,
+        counts: [nonwhite * 3 / 4, total - nonwhite, nonwhite / 8, nonwhite / 8],
+        packets,
+    }
+}
+fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
+    let mut app = demo_app();
+    let write_lines: Vec<String> = vec![
+        "writing: [built-in] Buzz card".into(),
+        "pre 30s hold sleep pass 1 d4 80 log screen".into(),
+        "[  0.413s] RESULT: WAKE_OK chosen=0x7A after 1 rounds".into(),
+        "[  0.725s] RESULT: AUTH_OK".into(),
+        "[  0.726s] precharge: holding field 30 s before D3 (keep the case still)".into(),
+        "[ 30.726s] phase D3: sending 103 packets".into(),
+        "[ 33.744s] RESULT: D3_OK (103 packets in 3.0s)".into(),
+        "[ 35.984s] hold mode=sleep: silent 20 s, no DE (keep still)".into(),
+    ];
+    match name {
+        "font" => {
+            topbar(fb, "FONT TEST", false);
+            card(fb, 5, CARD_Y, 310, CARD_H, false);
+            fb.text(12, 36, "gypqj Image coupling Buzz", TEXT_PRI);
+            fb.text(12, 52, "png jpg gypsy query jumpy", TEXT_PRI);
+            fb.text(12, 68, "trunc: mla-yige\u{2026}v0.6.2.png [nova-img]", TEXT_SEC);
+            fb.text_scaled(12, 88, "gypz Buzz", ACCENT, 2);
+            fb.text(12, 120, "abcdefghijklmnopqrstuvwxyz", TEXT_SEC);
+            bottombar(fb, &[("Esc", "Exit")]);
+        }
+        "home" => {
+            app.preview = Some(demo_preview(0.13, 103));
+            app.preview_key = app.cur_image().key();
+            app.draw_home(fb);
+        }
+        "home-lab" => {
+            app.params.hold = Hold::Feed;
+            app.preview = Some(demo_preview(0.13, 103));
+            app.preview_key = app.cur_image().key();
+            app.draw_home(fb);
+        }
+        "images" | "images-full" => {
+            let names = [
+                "mla-yige-yanshen-v0.6.2.png",
+                "\u{7167}\u{7247}_\u{6d77}\u{8fb9}\u{65e5}\u{843d}_2026-12-22_final_v3.jpg",
+                "IMG_20261222_154309_very_long_filename_here.jpg",
+                "\u{4e2d}\u{6587}\u{6587}\u{4ef6}\u{540d}\u{6d4b}\u{8bd5}_v2.png",
+                "cardputer-zero-on-desk-2026-12-20.jpg",
+                "pebble-time-slidetag-album-cover-11.png",
+                "\u{6b4c}\u{8bcd}\u{5361}\u{7247}_\u{5c11}\u{5e74}\u{7248}_v7.4.png",
+                "holocubic-lyric-preview-frame-0042.png",
+                "nova-case-first-write-success-photo.jpg",
+                "garmin-265-apple-music-cover-test.png",
+                "\u{9999}\u{6e2f}\u{884c}_\u{4e5d}\u{9f99}\u{57ce}\u{6cf0}\u{56fd}\u{83dc}.jpg",
+                "zero-cellular-ui-reference-shot2.png",
+                "buzz-message-card-bold-v0.5.0.png",
+                "sg90-cc1101-chat-ack-test-result.jpg",
+            ];
+            let sources = ["nova-img", "Pictures", "USB", "nova-img"];
+            app.images = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| ImageChoice {
+                    label: n.to_string(),
+                    path: Some(format!(
+                        "{}/{n}",
+                        match sources[i % sources.len()] {
+                            "Pictures" => "/home/pi/Pictures",
+                            "USB" => "/media/usb0",
+                            _ => "/home/pi/nova-images",
+                        }
+                    )),
+                    source: sources[i % sources.len()].into(),
+                    size: (120 + i * 37) as u64 * 1024,
+                    date: "2026-12-22".into(),
+                })
+                .collect();
+            app.images.insert(0, ImageChoice::builtin());
+            app.img_sel = if name == "images-full" { 9 } else { 1 };
+            app.draw_images(fb);
+        }
+        "preview" | "preview-orange" | "preview-red" | "preview-grey" => {
+            let (ratio, packets) = match name {
+                "preview-orange" => (0.38, 180),
+                "preview-red" => (0.634, 420),
+                "preview-grey" => (0.17, 360),
+                _ => (0.13, 103),
+            };
+            app.preview = Some(demo_preview(ratio, packets));
+            app.preview_key = app.cur_image().key();
+            if name != "preview" {
+                app.confirm_stage = 1;
+            }
+            app.draw_preview(fb);
+        }
+        "params" | "params-confirm" | "params-unlocked" => {
+            if name == "params-confirm" {
+                app.param_sel = 3;
+                app.advanced_confirm = true;
+            } else if name == "params-unlocked" {
+                app.param_sel = 4;
+                app.advanced_unlocked = true;
+                app.params.hold = Hold::Feed;
+            }
+            app.draw_params(fb);
+        }
+        "zoom-fit" | "zoom-in" | "zoom-rot90" | "zoom-pan" => {
+            app.preview = Some(demo_preview(0.13, 103));
+            app.preview_key = app.cur_image().key();
+            app.zoom.reset(552, 768);
+            match name {
+                "zoom-in" => app.zoom.zoom_by(4, 552, 768),
+                "zoom-rot90" => app.zoom.rotate(552, 768),
+                "zoom-pan" => {
+                    app.zoom.zoom_by(4, 552, 768);
+                    app.zoom.pan(1, 1, 552, 768);
+                    app.zoom.pan(1, 1, 552, 768);
+                }
+                _ => {}
+            }
+            draw_zoom(fb, &app);
+        }
+        "daily" => draw_daily_fetching(
+            fb,
+            &app,
+            "Downloading daily 2026-12-24",
+            3,
+            &daily_sources_label(&daily_sources_from_config("")),
+        ),
+        "daily-mirror" => draw_daily_fetching(
+            fb,
+            &app,
+            "Source 1 failed - trying mirror (2/2)",
+            16,
+            &daily_sources_label(&daily_sources_from_config("")),
+        ),
+        "preview-daily" => {
+            app.images = vec![ImageChoice {
+                label: "daily-2026-12-24.png".into(),
+                path: Some("/home/pi/nova-images/daily-2026-12-24.png".into()),
+                source: "nova-img".into(),
+                size: 48 * 1024,
+                date: "2026-12-24".into(),
+            }];
+            app.img_sel = 0;
+            app.preview = Some(demo_preview(0.13, 103));
+            app.preview_key = app.cur_image().key();
+            app.draw_preview(fb);
+        }
+        "daily-error" => draw_daily_error(
+            fb,
+            &app,
+            &DailyError::Offline("curl: (6) Could not resolve host".into()),
+        ),
+        "daily-error-404" => draw_daily_error(fb, &app, &DailyError::Http(404)),
+        "daily-error-both" => draw_daily_error(
+            fb,
+            &app,
+            &DailyError::AllSourcesFailed(
+                Box::new(DailyError::Offline("curl: (6) Could not resolve host".into())),
+                Box::new(DailyError::Http(404)),
+            ),
+        ),
+        "scan" => draw_scan_screen(fb, &app, Some(18), 100, 18, "", false),
+        "scan-low" => draw_scan_screen(
+            fb,
+            &app,
+            Some(7),
+            45,
+            12,
+            "[  3.200s] coupling weak, move over camera frame",
+            false,
+        ),
+        "write-send" => draw_write_screen(fb, &app, &WriteView {
+            phase: "send", cur: 64, tot: 103, done: false, success: false,
+            aborted: false, lines: &write_lines[..6], esc_frac: None,
+            packets: 103, elapsed_secs: 32,
+        }),
+        "write-hold" => draw_write_screen(fb, &app, &WriteView {
+            phase: "hold", cur: 12, tot: 20, done: false, success: false,
+            aborted: false, lines: &write_lines, esc_frac: None,
+            packets: 103, elapsed_secs: 48,
+        }),
+        "write-done" => {
+            let mut l = write_lines.clone();
+            l.push("[ 63.716s] RESULT: WRITE_DONE (pass 1 D4 SW=9000)".into());
+            draw_write_screen(fb, &app, &WriteView {
+                phase: "done", cur: 20, tot: 20, done: true, success: true,
+                aborted: false, lines: &l, esc_frac: None,
+                packets: 103, elapsed_secs: 63,
+            });
+        }
+        "write-fail" => {
+            let mut l = write_lines.clone();
+            l.push("[ 41.479s] RESULT: D4_FAIL SW=68CA insufficient current".into());
+            l.push("nova-write exited: exit status: 1".into());
+            draw_write_screen(fb, &app, &WriteView {
+                phase: "d4", cur: 0, tot: 0, done: true, success: false,
+                aborted: false, lines: &l, esc_frac: None,
+                packets: 103, elapsed_secs: 41,
+            });
+        }
+        "write-abort" => draw_write_screen(fb, &app, &WriteView {
+            phase: "hold", cur: 8, tot: 20, done: false, success: false,
+            aborted: false, lines: &write_lines, esc_frac: Some(0.62),
+            packets: 103, elapsed_secs: 44,
+        }),
+        "write-log" | "write-log-saved" => {
+            let mut l = write_lines.clone();
+            l.push("[ 63.716s] RESULT: WRITE_DONE (pass 1 D4 SW=9000); success is judged by the picture".into());
+            l.push("nova-write exited: exit status: 0".into());
+            let foot: &[(&str, &str)] = if name == "write-log-saved" {
+                l.push(log_saved_line("/home/pi/nova-case-logs/nova-case-write-1797957767.log"));
+                &[("F/X", "Scroll"), ("S", "Saved OK"), ("L/Esc", "Phase")]
+            } else {
+                &[("F/X", "Scroll"), ("S", "Save"), ("L/Esc", "Phase")]
+            };
+            draw_log_screen(fb, "WRITE > LOG", false, &l, foot, usize::MAX);
+        }
+        "write-abort-early" => draw_write_screen(fb, &app, &WriteView {
+            phase: "send", cur: 20, tot: 103, done: false, success: false,
+            aborted: false, lines: &write_lines[..6], esc_frac: Some(0.12),
+            packets: 103, elapsed_secs: 33,
+        }),
+        _ => {
+            topbar(fb, "DEMO ?", false);
+            fb.text(12, 50, &format!("unknown demo: {name}"), RED);
+            bottombar(fb, &[("Esc", "Exit")]);
+        }
+    }
+    fb.flush();
+    wait_key(keys);
+}
+
+// ---------- main ----------
+fn goto_preview(app: &mut App) -> Screen {
+    app.confirm_stage = 0;
+    if app.preview_key == app.cur_image().key() && app.preview.is_some() {
+        app.preview_err = None;
+        return Screen::Preview;
+    }
+    match make_preview(app.cur_image()) {
+        Ok(p) => {
+            app.preview = Some(p);
+            app.preview_key = app.cur_image().key();
+            app.preview_err = None;
+        }
+        Err(e) => {
+            app.preview = None;
+            app.preview_err = Some(e);
+        }
+    }
+    Screen::Preview
+}
+
+fn main() {
+    if std::env::args().any(|a| a == "--version") {
+        println!("nova-case-app v{VERSION}");
+        return;
+    }
+    // Restore the launcher frame on panic too.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_fb_snapshot();
+        default_hook(info);
+    }));
+    let mut fb = match Fb::open() {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("nova-case-app: cannot open framebuffer: {e}");
+            std::process::exit(1);
+        }
+    };
+    let keys = spawn_keys();
+    // Wrapper reports sudo/permission failure on screen, never silent.
+    if let Ok(msg) = std::env::var("NOVA_PERM_ERROR") {
+        topbar(&mut fb, "PERMISSION ERROR", false);
+        card(&mut fb, 5, CARD_Y, 310, CARD_H, false);
+        section(&mut fb, 12, 32, "CANNOT ACCESS CAP / DISPLAY");
+        for (i, l) in wrap_line(&msg, 48).iter().take(6).enumerate() {
+            fb.text(12, 50 + i as i32 * 13, l, RED);
+        }
+        fb.text(12, 124, "check groups: spi gpio video input", TEXT_SEC);
+        bottombar(&mut fb, &[("Esc", "Exit")]);
+        fb.flush();
+        wait_key(&keys);
+        return;
+    }
+    if std::env::var_os("NOVA_FONT_TEST").is_some() {
+        topbar(&mut fb, "FONT TEST", false);
+        card(&mut fb, 5, CARD_Y, 310, CARD_H, false);
+        fb.text(12, 36, "gypqj Image coupling Buzz", TEXT_PRI);
+        fb.text(12, 52, "png jpg gypsy query jumpy", TEXT_PRI);
+        fb.text_scaled(12, 72, "gypz Buzz", ACCENT, 2);
+        fb.text(12, 104, "abcdefghijklmnopqrstuvwxyz", TEXT_SEC);
+        fb.text(12, 120, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", TEXT_SEC);
+        bottombar(&mut fb, &[("Esc", "Exit")]);
+        fb.flush();
+        wait_key(&keys);
+        return;
+    }
+    if let Ok(demo) = std::env::var("NOVA_DEMO") {
+        run_demo(&mut fb, &keys, &demo);
+        return;
+    }
+    if std::env::var_os("NOVA_FB").is_none()
+        && !std::path::Path::new("/dev/spidev0.2").exists()
+    {
+        topbar(&mut fb, "CAP NOT READY", false);
+        card(&mut fb, 5, CARD_Y, 310, CARD_H, false);
+        section(&mut fb, 12, 32, "/dev/spidev0.2 MISSING");
+        fb.text(12, 50, "SPI overlay not loaded.", RED);
+        fb.text(12, 66, "check: systemctl status", TEXT_SEC);
+        fb.text(12, 80, "  nova-case-overlay.service", TEXT_SEC);
+        fb.text(12, 98, "UI runs unprivileged (pi);", TEXT_SEC);
+        fb.text(12, 112, "needs groups spi gpio video input", TEXT_SEC);
+        bottombar(&mut fb, &[("Enter", "Continue anyway"), ("Esc", "Exit")]);
+        fb.flush();
+        loop {
+            match keys.recv() {
+                Ok(ev) if ev.pressed && ev.key == Key::Enter => break,
+                Ok(ev) if ev.pressed && ev.key == Key::Esc => return,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    }
+    let mut app = App {
+        params: Params::default(), // expert layer always starts locked/default
+        images: vec![ImageChoice::builtin()],
+        img_sel: 0,
+        menu_sel: 0,
+        param_sel: 0,
+        advanced_unlocked: false,
+        advanced_confirm: false,
+        preview: None,
+        preview_key: String::new(),
+        preview_err: None,
+        zoom: ZoomView::new(),
+        confirm_stage: 0,
+        scanning: false,
+        scan_rx: None,
+    };
+    // Precheck summary for the built-in card on Home (fast, no hardware).
+    if let Ok(p) = make_preview(app.cur_image()) {
+        app.preview = Some(p);
+        app.preview_key = app.cur_image().key();
+    }
+    app.start_image_scan();
+    let mut screen = Screen::Home;
+    let mut last_clock = clock_hhmm();
+    loop {
+        match screen {
+            Screen::Home => app.draw_home(&mut fb),
+            Screen::Images => app.draw_images(&mut fb),
+            Screen::Preview => app.draw_preview(&mut fb),
+            Screen::Zoom => draw_zoom(&mut fb, &app),
+            Screen::Params => app.draw_params(&mut fb),
+        }
+        fb.flush();
+        // Event-driven: wake on key, image-scan completion, or clock tick.
+        let ev = match keys.recv_timeout(Duration::from_millis(250)) {
+            Ok(ev) => Some(ev),
+            Err(_) => None,
+        };
+        let scan_done = app.poll_image_scan();
+        let clk = clock_hhmm();
+        if ev.is_none() && !scan_done && clk == last_clock && !app.scanning {
+            continue;
+        }
+        last_clock = clk;
+        let Some(ev) = ev else { continue };
+        if !ev.pressed {
+            continue;
+        }
+        let key = ev.key;
+        match screen {
+            Screen::Home => match key {
+                Key::Up | Key::Char('k') => app.menu_sel = (app.menu_sel + 6) % 7,
+                Key::Down | Key::Char('j') => app.menu_sel = (app.menu_sel + 1) % 7,
+                Key::Char('q') => return,
+                // 'd' was unbound everywhere (FXZC arrows, W/S/I/P/L/Q)
+                Key::Char('d') => {
+                    if run_daily_ui(&mut fb, &keys, &mut app, false) {
+                        screen = goto_preview(&mut app);
+                    }
+                }
+                // 'r' unbound on Home (Images=rescan, Zoom=rotate):
+                // force re-download today's daily card past the cache.
+                Key::Char('r') => {
+                    if run_daily_ui(&mut fb, &keys, &mut app, true) {
+                        screen = goto_preview(&mut app);
+                    }
+                }
+                Key::Char('w') => screen = goto_preview(&mut app),
+                Key::Char('s') => {
+                    if let ScanOutcome::WriteNow = run_scan_ui(&mut fb, &keys, &app) {
+                        screen = goto_preview(&mut app);
+                        maybe_write(&mut fb, &keys, &mut app, &mut screen);
+                    }
+                }
+                Key::Char('i') => {
+                    app.start_image_scan();
+                    screen = Screen::Images;
+                }
+                Key::Char('p') => screen = Screen::Params,
+                Key::Char('l') => app.params.save_log = !app.params.save_log,
+                Key::Enter => match app.menu_sel {
+                    0 => screen = goto_preview(&mut app),
+                    1 => {
+                        if let ScanOutcome::WriteNow = run_scan_ui(&mut fb, &keys, &app) {
+                            screen = goto_preview(&mut app);
+                            maybe_write(&mut fb, &keys, &mut app, &mut screen);
+                        }
+                    }
+                    2 => {
+                        if run_daily_ui(&mut fb, &keys, &mut app, false) {
+                            screen = goto_preview(&mut app);
+                        }
+                    }
+                    3 => {
+                        app.start_image_scan();
+                        screen = Screen::Images;
+                    }
+                    4 => screen = Screen::Params,
+                    5 => app.params.save_log = !app.params.save_log,
+                    _ => return,
+                },
+                _ => {}
+            },
+            Screen::Images => match key {
+                Key::Up | Key::Char('k') => {
+                    app.img_sel = (app.img_sel + app.images.len() - 1) % app.images.len()
+                }
+                Key::Down | Key::Char('j') => app.img_sel = (app.img_sel + 1) % app.images.len(),
+                Key::Char('r') => app.start_image_scan(),
+                Key::Enter => screen = goto_preview(&mut app),
+                Key::Esc | Key::Char('q') => screen = Screen::Home,
+                _ => {}
+            },
+            Screen::Preview => match key {
+                Key::Esc | Key::Char('q') => {
+                    app.confirm_stage = 0;
+                    screen = Screen::Images;
+                }
+                Key::Char('s') => {
+                    if let ScanOutcome::WriteNow = run_scan_ui(&mut fb, &keys, &app) {
+                        maybe_write(&mut fb, &keys, &mut app, &mut screen);
+                    }
+                }
+                Key::Char('r') => {
+                    // Re-fetch only makes sense for the daily card;
+                    // other images ignore R here.
+                    let is_daily = is_daily_path(app.cur_image().path.as_deref());
+                    if is_daily && run_daily_ui(&mut fb, &keys, &mut app, true) {
+                        screen = goto_preview(&mut app);
+                    }
+                }
+                Key::Char('v') => {
+                    if let Some(pd) = &app.preview {
+                        let (fw, fh) = (pd.fw, pd.fh);
+                        app.zoom.reset(fw, fh);
+                        screen = Screen::Zoom;
+                    }
+                }
+                Key::Enter | Key::Char('y') => {
+                    maybe_write(&mut fb, &keys, &mut app, &mut screen);
+                }
+                _ => {}
+            },
+            Screen::Zoom => {
+                let dims = app.preview.as_ref().map(|pd| (pd.fw, pd.fh));
+                match key {
+                    Key::Esc | Key::Char('q') | Key::Char('v') => screen = Screen::Preview,
+                    _ => {
+                        if let Some((fw, fh)) = dims {
+                            match key {
+                                Key::Up | Key::Char('k') => app.zoom.pan(0, -1, fw, fh),
+                                Key::Down | Key::Char('j') => app.zoom.pan(0, 1, fw, fh),
+                                Key::Left | Key::Char('h') => app.zoom.pan(-1, 0, fw, fh),
+                                Key::Right | Key::Char('l') => app.zoom.pan(1, 0, fw, fh),
+                                Key::Char('i') | Key::Char('+') => app.zoom.zoom_by(1, fw, fh),
+                                Key::Char('o') | Key::Char('-') => app.zoom.zoom_by(-1, fw, fh),
+                                Key::Char('r') => app.zoom.rotate(fw, fh),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            Screen::Params => match key {
+                Key::Up | Key::Char('k') => {
+                    let n = Params::row_count(app.advanced_unlocked);
+                    app.param_sel = (app.param_sel + n - 1) % n;
+                    app.advanced_confirm = false;
+                }
+                Key::Down | Key::Char('j') => {
+                    let n = Params::row_count(app.advanced_unlocked);
+                    app.param_sel = (app.param_sel + 1) % n;
+                    app.advanced_confirm = false;
+                }
+                Key::Left | Key::Char('h') => {
+                    app.params.adjust(app.param_sel, -1, app.advanced_unlocked)
+                }
+                Key::Right | Key::Char('l') => {
+                    app.params.adjust(app.param_sel, 1, app.advanced_unlocked)
+                }
+                Key::Enter => {
+                    if app.param_sel == 3 {
+                        if app.advanced_unlocked {
+                            app.advanced_unlocked = false;
+                            app.param_sel = 3;
+                        } else if app.advanced_confirm {
+                            app.advanced_unlocked = true;
+                            app.advanced_confirm = false;
+                        } else {
+                            app.advanced_confirm = true;
+                        }
+                    } else {
+                        app.params.adjust(app.param_sel, 1, app.advanced_unlocked);
+                    }
+                }
+                Key::Esc | Key::Char('q') => {
+                    // Re-lock expert layer on exit (values stay for
+                    // this run only; restart restores defaults).
+                    app.advanced_unlocked = false;
+                    app.advanced_confirm = false;
+                    app.param_sel = app.param_sel.min(3);
+                    screen = Screen::Home;
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+/// Write from Preview honouring the dual-dimension warning confirm.
+fn maybe_write(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App, screen: &mut Screen) {
+    let lvl = app
+        .preview
+        .as_ref()
+        .map(|pd| warning_level(pd.stats.ratio, pd.stats.packets).level)
+        .unwrap_or(0);
+    if app.preview.is_none() {
+        return;
+    }
+    if lvl > 0 && app.confirm_stage == 0 {
+        app.confirm_stage = 1;
+        *screen = Screen::Preview;
+        return;
+    }
+    app.confirm_stage = 0;
+    run_write_ui(fb, keys, app);
+    *screen = Screen::Home;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_precheck_classification() {
+        use std::io::ErrorKind::*;
+        assert_eq!(classify_cap_error(NotFound), CapCheck::Missing);
+        assert_eq!(classify_cap_error(PermissionDenied), CapCheck::NoAccess);
+        assert!(matches!(classify_cap_error(Other), CapCheck::Other(_)));
+        assert!(cap_check_lines(&CapCheck::Missing)
+            .iter()
+            .any(|l| l.contains("nova-case-overlay.service")));
+        assert!(cap_check_lines(&CapCheck::NoAccess)
+            .iter()
+            .any(|l| l.contains("spi group")));
+        assert!(cap_check_lines(&CapCheck::Ok).is_empty());
+    }
+
+    #[test]
+    fn warning_dual_dimension() {
+        assert_eq!(warning_level(0.13, 103).level, 0);
+        assert_eq!(warning_level(0.34, 220).level, 0);
+        assert_eq!(warning_level(0.35, 100).level, 1);
+        assert_eq!(warning_level(0.41, 100).level, 1);
+        assert_eq!(warning_level(0.634, 100).level, 2);
+        // grey-bg failure case: low ratio, 360 packets
+        let w = warning_level(0.17, 360);
+        assert_eq!(w.level, 2);
+        assert!(w.high_noise);
+        let w2 = warning_level(0.20, 250);
+        assert_eq!(w2.level, 1);
+        assert!(w2.high_noise);
+        assert!(!warning_level(0.50, 250).high_noise);
+    }
+
+    #[test]
+    fn parse_stats_line() {
+        let s = "image: x; non-white ratio 17.0% (black 66071 / white 351990 / yellow 0 / red 5875), LZO compressed 82254 bytes in 360 D3 packets";
+        let st = parse_stats(s).unwrap();
+        assert!((st.ratio - 0.17).abs() < 1e-9);
+        assert_eq!(st.counts, [66071, 351990, 0, 5875]);
+        assert_eq!(st.packets, 360);
+    }
+
+    #[test]
+    fn parse_scan_status() {
+        let (rate, score, peak) =
+            parse_scan_line("  100%   7 11  18/26 [##################--------]  peak 18@1335 (100%)  aux=0x00 gain=0x00")
+                .unwrap();
+        assert_eq!(rate, 100);
+        assert_eq!(score, Some(18));
+        assert!(peak.contains("18@1335"));
+        let (_, score2, _) =
+            parse_scan_line("    0%  ----  --/26 [--------------------------]  peak --  (no answer)").unwrap();
+        assert_eq!(score2, None);
+    }
+
+    #[test]
+    fn parse_events() {
+        assert_eq!(
+            parse_event("@EVT phase=hold cur=14 tot=20"),
+            Some(Evt::Phase { phase: "hold".into(), cur: 14, tot: 20 })
+        );
+        assert_eq!(
+            parse_event("@EVT scan score=18 rate=100 peak=18 round=42"),
+            Some(Evt::Scan { score: 18, rate: 100, peak: 18 })
+        );
+        assert_eq!(
+            parse_event("@EVT phase=aborted at=hold"),
+            Some(Evt::Aborted { phase: "hold".into() })
+        );
+        assert_eq!(parse_event("[  1.000s] normal log"), None);
+        assert_eq!(parse_event("@EVT stats ratio=13.0 packets=103"), None);
+    }
+
+    #[test]
+    fn params_defaults_expert_lock_and_reset() {
+        let mut p = Params::default();
+        assert_eq!(p.precharge, 30);
+        assert_eq!(p.hold, Hold::Sleep);
+        assert_eq!(p.passes, 1);
+        assert_eq!(p.d4_byte, 0x80);
+        assert!(!p.save_log);
+        assert!(!p.is_lab());
+        // precharge floor locked at 15 s
+        for _ in 0..10 {
+            p.adjust(0, -1, false);
+        }
+        assert_eq!(p.precharge, 15);
+        // expert rows inert while locked
+        p.adjust(4, 1, false);
+        assert_eq!(p.hold, Hold::Sleep);
+        p.adjust(5, 1, false);
+        assert_eq!(p.d4_byte, 0x80);
+        // unlocked expert changes + lab flag + reset
+        p.adjust(4, 1, true);
+        assert_eq!(p.hold, Hold::Feed);
+        assert!(p.is_lab());
+        p.reset_expert();
+        assert_eq!(p.hold, Hold::Sleep);
+        assert!(!p.is_lab());
+        assert_eq!(Params::row_count(false), 4);
+        assert_eq!(Params::row_count(true), 7);
+    }
+
+    #[test]
+    fn write_args_settled_recipe() {
+        let p = Params::default();
+        let img = ImageChoice {
+            label: "x".into(),
+            path: Some("/tmp/x.jpg".into()),
+            source: "t".into(),
+            size: 0,
+            date: String::new(),
+        };
+        let a = write_args(&p, &img, &None);
+        assert!(a.iter().any(|s| s == "--events"));
+        assert!(a.windows(2).any(|w| w == ["--hold", "sleep"]));
+        assert!(a.windows(2).any(|w| w == ["--precharge-seconds", "30"]));
+        assert!(a.windows(2).any(|w| w == ["--passes", "1"]));
+        assert!(a.windows(2).any(|w| w == ["--log", "/dev/null"]));
+        // ordinary image: Atkinson (no --nearest) in write+preview
+        assert!(!a.iter().any(|s| s == "--nearest"));
+        assert!(!preview_args(&img, "/tmp/p.png").iter().any(|s| s == "--nearest"));
+        let p2 = Params { save_log: true, ..Params::default() };
+        let lp = make_log_path(&p2, "write");
+        assert!(lp.unwrap().contains("nova-case-write-"));
+    }
+
+    #[test]
+    fn filename_middle_truncate_and_sanitize() {
+        assert_eq!(middle_truncate("short.png", 20), "short.png");
+        let t = middle_truncate("mla-yige-yanshen-v0.6.2.png", 20);
+        assert_eq!(t.chars().count(), 20);
+        assert!(t.ends_with("v0.6.2.png"), "{t}");
+        assert!(t.starts_with("mla-"), "{t}");
+        let a = sanitize_name("照片_v2.png");
+        let b = sanitize_name("图片_v2.png");
+        assert!(a.starts_with("[UTF#") && a.ends_with("]_v2.png"), "{a}");
+        assert_ne!(a, b);
+        assert_eq!(sanitize_name("plain.jpg"), "plain.jpg");
+    }
+
+    #[test]
+    fn config_dirs_parse() {
+        let dirs = parse_config_dirs("image_dirs = [\"~/nova-images\", \"/media\", \"~/Pictures\"]\n").unwrap();
+        assert_eq!(dirs.len(), 3);
+        assert!(dirs[0].ends_with("/nova-images"));
+        assert_eq!(dirs[1], "/media");
+        assert!(parse_config_dirs("# nothing\n").is_none());
+    }
+
+    #[test]
+    fn compact_log_line_no_wrap_no_orphan() {
+        let l = "[  0.726s] precharge: holding field 30 s before D3 (keep the case still)";
+        let c = compact_log_line(l, 296);
+        assert!(c.starts_with("[0s] precharge:"), "{c}");
+        assert!(measure(&c, false) <= 296, "{c}");
+        assert!(c.ends_with('\u{2026}'), "{c}");
+        assert_eq!(
+            compact_log_line("[ 30.726s] phase D3: sending 103 packets", 296),
+            "[30s] phase D3: sending 103 packets"
+        );
+        assert_eq!(compact_log_line("plain line", 296), "plain line");
+        // truncation marker is ellipsis, never '~' (home collision)
+        assert!(!trunc_end("abcdefghijklmnopqrstuvwxyz", 10).contains('~'));
+        assert!(trunc_end("abcdefghijklmnopqrstuvwxyz", 10).ends_with('\u{2026}'));
+        let m = middle_truncate("mla-yige-yanshen-v0.6.2.png", 20);
+        assert!(m.contains('\u{2026}') && !m.contains('~') && !m.contains(".."), "{m}");
+        assert!(m.ends_with("v0.6.2.png"), "{m}");
+    }
+
+    #[test]
+    fn preview_letterbox_keeps_aspect() {
+        let (w, h) = letterbox_fit(552, 768, PREVIEW_BOX.0, PREVIEW_BOX.1);
+        assert!(w <= PREVIEW_BOX.0 && h <= PREVIEW_BOX.1);
+        let want = 552.0 / 768.0;
+        assert!((w as f64 / h as f64 - want).abs() < 0.02, "{w}x{h}");
+        assert_eq!(letterbox_fit(100, 100, 110, 106), (106, 106));
+    }
+
+    #[test]
+    fn source_tags_short() {
+        use std::path::Path;
+        assert_eq!(source_tag(Path::new("/home/pi/nova-images")), "nova-img");
+        assert_eq!(source_tag(Path::new("/home/pi/Pictures")), "Pictures");
+        assert_eq!(source_tag(Path::new("/media/usb0")), "USB");
+        assert_eq!(source_tag(Path::new("/mnt/card")), "USB");
+    }
+
+    #[test]
+    fn total_eta_includes_precharge_and_hold() {
+        let p = Params::default(); // 30 + 3 + 2.2 + 20 = 55
+        assert_eq!(total_eta_secs(&p, 103), 55);
+        let p2 = Params { passes: 2, ..Params::default() };
+        assert_eq!(total_eta_secs(&p2, 103), 75);
+    }
+
+    #[test]
+    fn save_memory_log_writes_file() {
+        let dir = std::env::temp_dir().join("nova-case-test-home");
+        std::env::set_var("HOME", &dir);
+        let lines = vec!["line one".to_string(), "RESULT: WRITE_DONE".to_string()];
+        let path = save_memory_log(&lines).unwrap();
+        assert!(path.contains("nova-case-logs/nova-case-write-"), "{path}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "line one\nRESULT: WRITE_DONE\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn d3_grade_always_labeled() {
+        assert_eq!(packet_grade(103), ("OK", GREEN));
+        assert_eq!(packet_grade(220).0, "OK");
+        assert_eq!(packet_grade(221), ("WARN", AMBER));
+        assert_eq!(packet_grade(300).0, "WARN");
+        assert_eq!(packet_grade(360), ("HIGH", RED));
+        // compact line fits the 187px preview card (30 chars at 6px)
+        let line = format!("D3 {}p (~{}s) \u{00b7} ~{}s {}", 360, packet_eta_secs(360), 63, packet_grade(360).0);
+        assert!(line.chars().count() <= 30, "{line}");
+    }
+
+    #[test]
+    fn done_elapsed_uses_log_clock() {
+        let lines = vec![
+            "writing: x".to_string(),
+            "[ 30.726s] phase D3".to_string(),
+            "[ 63.716s] RESULT: WRITE_DONE".to_string(),
+            "nova-write exited: exit status: 0".to_string(),
+        ];
+        assert_eq!(log_elapsed_secs(&lines), Some(63));
+        assert_eq!(log_elapsed_secs(&["no stamps".into()]), None);
+    }
+
+    #[test]
+    fn collapse_home_for_log_display() {
+        assert_eq!(
+            collapse_home("/home/pi/nova-case-logs/nova-case-write-1.log"),
+            "~/nova-case-logs/nova-case-write-1.log"
+        );
+        assert_eq!(collapse_home("/home/pi"), "~");
+        assert_eq!(collapse_home("/media/usb0/x.log"), "/media/usb0/x.log");
+        assert_eq!(collapse_home("/homebrew/x"), "/homebrew/x");
+        let line = log_saved_line("/home/pi/nova-case-logs/nova-case-write-1797957767.log");
+        assert!(line.len() <= 48, "{line}"); // wrap_line counts bytes, … is 3
+        assert!(line.starts_with("log saved: ~/nova-case"), "{line}");
+        assert!(line.ends_with(".log"), "{line}");
+    }
+
+    #[test]
+    fn s_save_idempotent() {
+        // not yet saved: S allowed once
+        assert!(s_save_allowed(false));
+        // after Saved OK, or save-log ON from start (log_saved
+        // initialised true): further S presses are no-ops
+        assert!(!s_save_allowed(true));
+    }
+
+    #[test]
+    fn preview_grey_banner_amber_by_design() {
+        // 17% ratio / 360 packets: packet grade HIGH (red on D3 line)
+        // but banner amber to distinguish grey noise from strong
+        // ratio overload (63% -> red banner).
+        let grey = warning_level(0.17, 360);
+        assert_eq!(grey.level, 2);
+        assert!(grey.high_noise);
+        assert_eq!(packet_grade(360), ("HIGH", RED));
+        assert_eq!(banner_colors(grey), (AMBER, BLACK));
+        let strong = warning_level(0.63, 420);
+        assert!(!strong.high_noise);
+        assert_eq!(banner_colors(strong), (RED, WHITE));
+        let warn = warning_level(0.36, 180);
+        assert_eq!(banner_colors(warn), (AMBER, BLACK));
+    }
+
+    #[test]
+    fn display_dir_real_path() {
+        assert_eq!(display_dir("/home/pi/nova-images/a.png"), "~/nova-images");
+        assert_eq!(display_dir("/home/pi/Pictures/b.jpg"), "~/Pictures");
+        assert_eq!(display_dir("/media/usb0/c.jpg"), "/media/usb0");
+        assert_eq!(display_dir("/home/pi/d.png"), "~");
+    }
+
+    #[test]
+    fn wrap_and_keys() {
+        assert_eq!(wrap_line("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(evdev_key(1), Key::Esc);
+        assert_eq!(evdev_key(28), Key::Enter);
+        assert_eq!(evdev_key(103), Key::Up);
+        assert_eq!(evdev_key(21), Key::Char('y'));
+    }
+
+    #[test]
+    fn fxzc_diamond_is_arrows() {
+        // evdev codes: F=33 up, X=45 down, Z=44 left, C=46 right,
+        // identical to the physical arrow keys.
+        assert_eq!(evdev_key(33), Key::Up);
+        assert_eq!(evdev_key(45), Key::Down);
+        assert_eq!(evdev_key(44), Key::Left);
+        assert_eq!(evdev_key(46), Key::Right);
+        assert_eq!(evdev_key(33), evdev_key(103));
+        assert_eq!(evdev_key(45), evdev_key(108));
+        assert_eq!(evdev_key(44), evdev_key(105));
+        assert_eq!(evdev_key(46), evdev_key(106));
+        // stdin fallback, case-insensitive.
+        assert_eq!(stdin_key(b'f'), Key::Up);
+        assert_eq!(stdin_key(b'X'), Key::Down);
+        assert_eq!(stdin_key(b'z'), Key::Left);
+        assert_eq!(stdin_key(b'C'), Key::Right);
+        // Existing letter shortcuts untouched by the remap.
+        for (code, ch) in [
+            (16, 'q'), (17, 'w'), (19, 'r'), (21, 'y'), (23, 'i'),
+            (25, 'p'), (31, 's'), (35, 'h'), (36, 'j'), (37, 'k'),
+            (38, 'l'),
+        ] {
+            assert_eq!(evdev_key(code), Key::Char(ch));
+            assert_eq!(stdin_key(ch as u8), Key::Char(ch));
+        }
+        assert_eq!(phase_index("hold"), 4);
+        assert_eq!(packet_eta_secs(103), 3);
+    }
+
+    #[test]
+    fn daily_latest_json_parse() {
+        let j = "{\n  \"date\": \"2026-12-24\",\n  \"text\": [\"a\", \"b\"],\n  \"image\": \"cards/2026-12-24.png\"\n}";
+        let l = parse_latest_json(j).unwrap();
+        assert_eq!(l.date, "2026-12-24");
+        assert_eq!(l.image, "cards/2026-12-24.png");
+        // field order / spacing / escapes do not matter
+        let l2 = parse_latest_json("{\"image\":\"cards\\/x.png\",\"date\":\"2027-01-01\"}").unwrap();
+        assert_eq!(l2.image, "cards/x.png");
+        assert_eq!(l2.date, "2027-01-01");
+        // failures are Parse-class, never a panic or a bogus date
+        assert!(parse_latest_json("{}").is_err());
+        assert!(parse_latest_json("not json").is_err());
+        assert!(parse_latest_json("{\"date\":\"2026/12/24\",\"image\":\"a.png\"}").is_err());
+        assert!(parse_latest_json("{\"date\":\"../../etc\",\"image\":\"a.png\"}").is_err());
+        assert!(parse_latest_json("{\"date\":\"2026-12-24\"}").is_err());
+        assert!(parse_latest_json("{\"date\":\"2026-12-24\",\"image\":\"../secret.png\"}").is_err());
+        assert!(parse_latest_json("{\"date\":20261224,\"image\":\"a.png\"}").is_err());
+    }
+
+    #[test]
+    fn daily_image_url_join() {
+        // default source: image is relative to latest.json's directory
+        assert_eq!(
+            daily_image_url(DEFAULT_DAILY_URL, "cards/2026-12-24.png"),
+            "https://raw.githubusercontent.com/hexbyte42-bot/woody-daily-card/main/cards/2026-12-24.png"
+        );
+        assert_eq!(
+            daily_image_url("https://example.com/a/latest.json?v=2", "./cards/x.png"),
+            "https://example.com/a/cards/x.png"
+        );
+        assert_eq!(
+            daily_image_url("https://example.com/a/latest.json", "/img/x.png"),
+            "https://example.com/img/x.png"
+        );
+        assert_eq!(
+            daily_image_url("https://example.com/a/latest.json", "https://cdn.example.com/x.png"),
+            "https://cdn.example.com/x.png"
+        );
+        assert_eq!(
+            daily_image_url("http://example.com/latest.json", "//cdn.example.com/x.png"),
+            "http://cdn.example.com/x.png"
+        );
+    }
+
+    #[test]
+    fn daily_url_config_parse() {
+        assert_eq!(
+            parse_config_daily_url("daily_url = \"https://example.com/latest.json\"\n").as_deref(),
+            Some("https://example.com/latest.json")
+        );
+        // coexists with image_dirs, either order
+        let both = "image_dirs = [\"~/nova-images\"]\ndaily_url=\"http://192.168.1.2/latest.json\"\n";
+        assert_eq!(
+            parse_config_daily_url(both).as_deref(),
+            Some("http://192.168.1.2/latest.json")
+        );
+        assert!(parse_config_dirs(both).is_some());
+        // commented out / lookalike key / empty / missing -> default
+        assert!(parse_config_daily_url("# daily_url = \"https://x/\"\n").is_none());
+        assert!(parse_config_daily_url("daily_url_extra = \"https://x/\"\n").is_none());
+        assert!(parse_config_daily_url("daily_url = \"\"\n").is_none());
+        assert!(parse_config_daily_url("image_dirs = []\n").is_none());
+    }
+
+    #[test]
+    fn daily_cache_filename() {
+        assert_eq!(daily_cache_name("2026-12-24"), "daily-2026-12-24.png");
+        let p = daily_cache_path("2026-12-24");
+        assert!(p.ends_with("/nova-images/daily-2026-12-24.png"), "{p}");
+        // cached outcome is labelled as such (offline提示)
+        let c = daily_outcome(p.clone(), "2026-12-24", true);
+        assert!(c.label.contains("(cached)"), "{}", c.label);
+        let f = daily_outcome(p, "2026-12-24", false);
+        assert_eq!(f.label, "daily-2026-12-24.png");
+    }
+
+    #[test]
+    fn daily_path_detection_for_refetch() {
+        assert!(is_daily_path(Some("/home/pi/nova-images/daily-2026-12-24.png")));
+        assert!(!is_daily_path(Some("/home/pi/nova-images/photo.png")));
+        assert!(!is_daily_path(Some("/home/pi/daily-notes.txt")));
+        assert!(!is_daily_path(None));
+    }
+
+    #[test]
+    fn daily_error_classification() {
+        assert_eq!(classify_curl(Some(0), 200, ""), None);
+        assert_eq!(classify_curl(Some(0), 404, ""), Some(DailyError::Http(404)));
+        assert_eq!(classify_curl(Some(22), 404, ""), Some(DailyError::Http(404)));
+        assert_eq!(classify_curl(Some(28), 0, ""), Some(DailyError::Timeout));
+        assert!(matches!(
+            classify_curl(Some(6), 0, "curl: (6) Could not resolve host"),
+            Some(DailyError::Offline(_))
+        ));
+        assert!(matches!(classify_curl(Some(7), 0, ""), Some(DailyError::Offline(_))));
+        assert!(matches!(classify_curl(Some(47), 0, ""), Some(DailyError::Io(_))));
+        // every class renders an English title for the error screen
+        for e in [
+            DailyError::Offline("x".into()),
+            DailyError::Http(404),
+            DailyError::Timeout,
+            DailyError::Parse("missing".into()),
+        ] {
+            assert!(!e.lines().0.is_empty() && !e.lines().1.is_empty());
+        }
+        // D shortcut: evdev 32, stdin 'd', no clash with FXZC/home keys
+        assert_eq!(evdev_key(32), Key::Char('d'));
+        assert_eq!(stdin_key(b'd'), Key::Char('d'));
+        assert_eq!(stdin_key(b'D'), Key::Char('d'));
+    }
+
+    #[test]
+    fn daily_nearest_write_and_preview_args() {
+        // Daily card: --nearest in BOTH write and preview args, so
+        // Preview/zoom/stats show the exact frame that is written.
+        let daily = ImageChoice {
+            label: "daily-2026-12-24.png".into(),
+            path: Some("/home/pi/nova-images/daily-2026-12-24.png".into()),
+            source: "nova-img".into(),
+            size: 0,
+            date: "2026-12-24".into(),
+        };
+        assert!(use_nearest(&daily));
+        let w = write_args(&Params::default(), &daily, &None);
+        assert!(w.iter().any(|s| s == "--nearest"), "{w:?}");
+        assert!(w.windows(2).any(|x| x == ["--image", "/home/pi/nova-images/daily-2026-12-24.png"]));
+        let pv = preview_args(&daily, "/tmp/p.png");
+        assert!(pv.iter().any(|s| s == "--nearest"), "{pv:?}");
+        assert!(pv.windows(2).any(|x| x == ["--preview", "/tmp/p.png"]));
+        // Built-in card and ordinary photos stay Atkinson.
+        assert!(!use_nearest(&ImageChoice::builtin()));
+        let photo = ImageChoice {
+            label: "photo.jpg".into(),
+            path: Some("/home/pi/Pictures/photo.jpg".into()),
+            source: "Pictures".into(),
+            size: 0,
+            date: String::new(),
+        };
+        assert!(!use_nearest(&photo));
+        assert!(!write_args(&Params::default(), &photo, &None)
+            .iter()
+            .any(|s| s == "--nearest"));
+    }
+
+    #[test]
+    fn daily_sources_default_and_config_override() {
+        // Defaults: raw.githubusercontent.com primary, github.io mirror.
+        assert_eq!(
+            daily_sources_from_config(""),
+            vec![
+                "https://raw.githubusercontent.com/hexbyte42-bot/woody-daily-card/main/latest.json"
+                    .to_string(),
+                "https://hexbyte42-bot.github.io/woody-daily-card/latest.json".to_string(),
+            ]
+        );
+        // daily_url override keeps the default mirror.
+        let s = daily_sources_from_config("daily_url = \"https://example.com/latest.json\"\n");
+        assert_eq!(s[0], "https://example.com/latest.json");
+        assert_eq!(s[1], DEFAULT_DAILY_MIRROR);
+        // daily_mirror override keeps the default primary.
+        let s = daily_sources_from_config("daily_mirror = \"https://mirror.example/latest.json\"\n");
+        assert_eq!(s, vec![DEFAULT_DAILY_URL.to_string(), "https://mirror.example/latest.json".into()]);
+        // Both overridden.
+        let s = daily_sources_from_config(
+            "daily_url=\"https://a.example/l.json\"\ndaily_mirror=\"https://b.example/l.json\"\n",
+        );
+        assert_eq!(s, vec!["https://a.example/l.json".to_string(), "https://b.example/l.json".into()]);
+        // daily_mirror = "" disables the mirror; lookalike keys ignored.
+        assert_eq!(
+            daily_sources_from_config("daily_mirror = \"\"\n"),
+            vec![DEFAULT_DAILY_URL.to_string()]
+        );
+        assert_eq!(daily_sources_from_config("daily_mirror_x = \"https://x/\"\n").len(), 2);
+        assert_eq!(daily_sources_from_config("# daily_mirror = \"\"\n").len(), 2);
+        // Mirror identical to primary is dropped.
+        let s = daily_sources_from_config(&format!(
+            "daily_url = \"{DEFAULT_DAILY_MIRROR}\"\n"
+        ));
+        assert_eq!(s, vec![DEFAULT_DAILY_MIRROR.to_string()]);
+        // Fetching-screen label.
+        assert_eq!(
+            daily_sources_label(&daily_sources_from_config("")),
+            "raw.githubusercontent.com (+mirror)"
+        );
+        assert_eq!(
+            daily_sources_label(&daily_sources_from_config("daily_mirror = \"\"\n")),
+            "raw.githubusercontent.com"
+        );
+    }
+
+    #[test]
+    fn daily_mirror_fallback_order() {
+        let sources = vec!["https://primary/latest.json".to_string(), "https://mirror/latest.json".to_string()];
+        let stage = |_: &str| {};
+        let ok_out = || daily_outcome("/tmp/daily-2026-12-24.png".into(), "2026-12-24", false);
+        // Primary OK: mirror never tried.
+        let mut tried: Vec<String> = Vec::new();
+        let r = fetch_daily_sources_with(&sources, false, &stage, |url| {
+            tried.push(url.to_string());
+            Ok(ok_out())
+        });
+        assert!(r.is_ok());
+        assert_eq!(tried, vec![sources[0].clone()]);
+        // Primary fails (any class): mirror tried, its success wins.
+        for first_err in [
+            DailyError::Offline("dns".into()),
+            DailyError::Http(404),
+            DailyError::Timeout,
+            DailyError::Parse("bad json".into()),
+        ] {
+            let mut tried: Vec<String> = Vec::new();
+            let r = fetch_daily_sources_with(&sources, false, &stage, |url| {
+                tried.push(url.to_string());
+                if url == sources[0] {
+                    Err(first_err.clone())
+                } else {
+                    Ok(ok_out())
+                }
+            });
+            assert!(r.is_ok(), "fallback after {first_err:?}");
+            assert_eq!(tried, sources);
+        }
+        // Both fail: one combined error carrying both classes.
+        let r = fetch_daily_sources_with(&sources, true, &stage, |url| {
+            if url == sources[0] {
+                Err(DailyError::Offline("dns".into()))
+            } else {
+                Err(DailyError::Http(404))
+            }
+        });
+        match r {
+            Err(DailyError::AllSourcesFailed(a, b)) => {
+                assert!(matches!(*a, DailyError::Offline(_)));
+                assert_eq!(*b, DailyError::Http(404));
+                let (title, lines) = DailyError::AllSourcesFailed(a, b).lines();
+                assert_eq!(title, "BOTH SOURCES FAILED");
+                assert!(lines.iter().any(|l| l.contains("NO NETWORK")), "{lines:?}");
+                assert!(lines.iter().any(|l| l.contains("HTTP 404")), "{lines:?}");
+            }
+            Err(e) => panic!("want AllSourcesFailed, got {e:?}"),
+            Ok(_) => panic!("want error, got Ok"),
+        }
+        // Cancel stops at once: mirror is NOT tried.
+        let mut tried = 0;
+        let r = fetch_daily_sources_with(&sources, false, &stage, |_| {
+            tried += 1;
+            Err(DailyError::Cancelled)
+        });
+        assert_eq!(r.err(), Some(DailyError::Cancelled));
+        assert_eq!(tried, 1);
+        // Single source (mirror disabled): its error passes through.
+        let r = fetch_daily_sources_with(&sources[..1], true, &stage, |_| {
+            Err(DailyError::Http(500))
+        });
+        assert_eq!(r.err(), Some(DailyError::Http(500)));
+    }
+
+    #[test]
+    fn zoom_fit_and_steps() {
+        let mut z = ZoomView::new();
+        z.reset(552, 768);
+        // fit: height-limited 146/768, whole image visible
+        assert!((z.scale(552, 768) - 148.0 / 768.0).abs() < 1e-9);
+        assert_eq!((z.cx, z.cy), (276.0, 384.0));
+        z.zoom_by(99, 552, 768);
+        assert_eq!(z.step, ZOOM_STEPS.len() - 1);
+        z.zoom_by(-99, 552, 768);
+        assert_eq!(z.step, 0);
+        assert_eq!((z.cx, z.cy), (276.0, 384.0));
+    }
+
+    #[test]
+    fn zoom_pan_clamps_to_edges() {
+        let mut z = ZoomView::new();
+        z.reset(552, 768);
+        z.zoom_by(4, 552, 768); // 4x fit
+        for _ in 0..50 {
+            z.pan(1, 1, 552, 768);
+        }
+        let sc = z.scale(552, 768);
+        assert!((z.cx - (552.0 - 160.0 / sc)).abs() < 1e-6);
+        assert!((z.cy - (768.0 - 74.0 / sc)).abs() < 1e-6);
+        for _ in 0..50 {
+            z.pan(-1, -1, 552, 768);
+        }
+        assert!((z.cx - 160.0 / sc).abs() < 1e-6);
+        assert!((z.cy - 74.0 / sc).abs() < 1e-6);
+        // at fit, pan is pinned to center
+        z.zoom_by(-99, 552, 768);
+        z.pan(1, 1, 552, 768);
+        assert_eq!((z.cx, z.cy), (276.0, 384.0));
+    }
+
+    #[test]
+    fn zoom_rotate_cycle_and_center() {
+        let mut z = ZoomView::new();
+        z.reset(552, 768);
+        z.zoom_by(4, 552, 768);
+        z.pan(1, 0, 552, 768);
+        let (cx0, cy0) = (z.cx, z.cy);
+        z.rotate(552, 768);
+        assert_eq!(z.rot, 1);
+        assert_eq!(z.dims(552, 768), (768, 552));
+        // center mapped (cx,cy)->(768-cy,cx), within new bounds
+        assert!(z.cx >= 0.0 && z.cx <= 768.0 && z.cy >= 0.0 && z.cy <= 552.0);
+        z.rotate(552, 768);
+        z.rotate(552, 768);
+        z.rotate(552, 768);
+        assert_eq!(z.rot, 0);
+        assert!((z.cx - cx0).abs() < 1e-6 && (z.cy - cy0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zoom_unrotate_corners() {
+        let mut z = ZoomView::new();
+        // rot1 (90 CW): rotated top-left = source bottom-left
+        z.rot = 1;
+        assert_eq!(z.unrotate(0, 0, 552, 768), (0, 767));
+        assert_eq!(z.unrotate(767, 551, 552, 768), (551, 0));
+        z.rot = 2;
+        assert_eq!(z.unrotate(0, 0, 552, 768), (551, 767));
+        z.rot = 3;
+        assert_eq!(z.unrotate(0, 0, 552, 768), (551, 0));
+        assert_eq!(z.unrotate(767, 551, 552, 768), (0, 767));
+    }
+}

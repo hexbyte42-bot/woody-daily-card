@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NovaCase
+Exec=/usr/bin/nova-case-app
+Icon=share/images/nova-case.png
+Terminal=false
+Categories=Utility;
+X-Harbour-Aliases=nova eink case

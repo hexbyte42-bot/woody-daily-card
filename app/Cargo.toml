@@ -1,0 +1,17 @@
+[package]
+name = "nova-probe"
+version = "0.1.1"
+edition = "2021"
+license = "MIT"
+description = "Stage-0 read-only probe: Cap CC1101 (ST25R3916) vs Huawei nova e-ink case (FMSC)"
+
+[dependencies]
+spidev = "0.7"
+gpiocdev = "0.7"
+libc = "0.2"
+ab_glyph = "0.2" # system-font fallback rasterizer (zerocell engine)  # SIGINT handler for --scan
+# --image decode (PNG/JPEG) + --preview PNG export; pure Rust, no other formats
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[profile.release]
+opt-level = 2

@@ -1,0 +1,18 @@
+#!/bin/sh
+set -e
+# Order matters for no-reboot first run: reload udev rules FIRST, then
+# start the overlay oneshot, so the kernel add event for the new
+# spidev0.2 node immediately matches the new rule. Every step is
+# fault-tolerant (|| true) so one failure cannot fail dpkg configure.
+udevadm control --reload-rules || true
+systemctl daemon-reload || true
+systemctl enable --now nova-case-overlay.service || true
+udevadm trigger --subsystem-match=spidev --subsystem-match=gpio --subsystem-match=graphics --subsystem-match=input || true
+systemd-tmpfiles --create /usr/lib/tmpfiles.d/nova-case.conf || true
+# UI runs as pi; ensure group membership for device access (re-login applies).
+for g in spi gpio video input; do
+    if getent group "$g" >/dev/null 2>&1; then
+        usermod -aG "$g" pi 2>/dev/null || true
+    fi
+done
+exit 0

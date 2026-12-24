@@ -1,0 +1,20 @@
+[Unit]
+Description=Load ST25R3916 SPI overlay for NovaCase
+DefaultDependencies=no
+After=local-fs.target
+Before=basic.target
+ConditionPathExists=!/dev/spidev0.2
+
+[Service]
+Type=oneshot
+# Only privileged piece: loading a device-tree overlay needs root.
+# Everything else (UI, nova-write) runs unprivileged as pi, like
+# zero-cellular. No sudo, no setuid, no sudoers file.
+# Idempotent: ConditionPathExists skips when the node already exists
+# (e.g. package upgrade re-running postinst), so dtoverlay is never
+# called twice for the same boot.
+ExecStart=/usr/bin/dtoverlay spi0-spidev2-gpio22-overlay
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

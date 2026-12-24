@@ -1,0 +1,1687 @@
+// SPDX-License-Identifier: MIT
+//! nova-write v0.6.3 — write arbitrary images to the Huawei Nova 15 Pro
+//! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
+//! coupling scan. Without --image it sends the built-in Buzz card.
+//!
+//! Flow: 90 s private wake scan (0x7A preferred) -> select -> RATS ->
+//! D1 -> D8 -> one known-PIN verify if 6985 -> D8 again ->
+//! [dry-run stops here] -> precharge (default 30 s) -> D3 compressed
+//! image -> D4 refresh with the stored factory driver -> field hold
+//! (default sleep = silent; feed/sparse DE keep-alive proved harmful
+//! on hardware 2026-12-22, see --help) -> field off.
+//! --preview without --write-test/--scan only converts + exports a PNG
+//! and exits without touching hardware.
+//!
+//! Safety: default is dry-run; sending the image requires --write-test.
+//! DA/DB driver overwrite is not implemented and the APDU whitelist
+//! refuses it. PIN/D3/D4 are never resent automatically; any
+//! no-response stops the run.
+//!
+//! Protocol facts (PIN APDU/value, D3 packet framing, A1 packing) from
+//! solar2ain/ink-nfc-fmsc-by-pn532 docs + source text (GPL project;
+//! facts only, implementation original). Driver layer adapted from
+//! ZeroTag (MIT).
+
+#[path = "../chip.rs"]
+mod chip;
+#[path = "../ext.rs"]
+mod ext;
+#[path = "../hw.rs"]
+mod hw;
+#[path = "../lzo.rs"]
+mod lzo;
+#[path = "../regs.rs"]
+mod regs;
+
+use chip::Chip;
+use ext::irq_str;
+use hw::{open_cap, CapConfig, SpiBus};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::sleep;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const VERSION: &str = "0.6.3";
+/// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
+const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
+/// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
+/// column scan (x forward, then y; x-reversed was disproved on
+/// hardware 2026-12-22), 105984 bytes. Content: Buzz message card,
+/// Noto Sans CJK Bold, non-white ratio ~13%.
+const TEST_IMAGE: &[u8] = include_bytes!("../buzz_card.bin");
+const IMAGE_W: usize = 552;
+const IMAGE_H: usize = 768;
+
+// ---------- logging ----------
+struct Log {
+    start: Instant,
+    file: Option<File>,
+    events: bool,
+}
+impl Log {
+    /// Log-file only (scan mode refreshes one terminal line with \r).
+    fn file_line(&mut self, msg: &str) {
+        if let Some(f) = &mut self.file {
+            let t = self.start.elapsed().as_secs_f64();
+            let _ = writeln!(f, "[{t:8.3}s] {msg}");
+            let _ = f.flush();
+        }
+    }
+    fn line(&mut self, msg: &str) {
+        let t = self.start.elapsed().as_secs_f64();
+        let s = format!("[{t:8.3}s] {msg}");
+        // Explicit flush: when stdout is a pipe (GUI subprocess) the
+        // default buffering would otherwise batch lines and freeze
+        // the on-screen progress (Gemini review P0, v0.6.2).
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{s}");
+        let _ = out.flush();
+        drop(out);
+        if let Some(f) = &mut self.file {
+            let _ = writeln!(f, "{s}");
+            let _ = f.flush();
+        }
+    }
+    /// Structured event for the GUI (--events): "@EVT key=value ..."
+    /// on stdout only, flushed immediately; human log unchanged.
+    fn event(&mut self, msg: &str) {
+        if !self.events {
+            return;
+        }
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "@EVT {msg}");
+        let _ = out.flush();
+    }
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ")
+}
+
+fn hex_dump(log: &mut Log, label: &str, data: &[u8]) {
+    for (i, chunk) in data.chunks(16).enumerate() {
+        let ascii: String = chunk
+            .iter()
+            .map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { '.' })
+            .collect();
+        log.line(&format!("  {label} {:04X}: {:<47} |{ascii}|", i * 16, hex(chunk)));
+    }
+}
+
+// ---------- ISO-DEP ----------
+struct IsoDep {
+    block_num: u8,
+    fsc: usize,
+    fwt_ms: u64,
+}
+
+const FSC_TABLE: [usize; 9] = [16, 24, 32, 40, 48, 64, 96, 128, 256];
+
+#[derive(Debug, PartialEq)]
+struct Ats {
+    fsc: usize,
+    fwi: u8,
+    sfgi: u8,
+    ta: Option<u8>,
+    tc: Option<u8>,
+    historical: Vec<u8>,
+}
+
+fn parse_ats(ats: &[u8]) -> Option<Ats> {
+    if ats.len() < 2 {
+        return None;
+    }
+    let t0 = ats[1];
+    let fsci = (t0 & 0x0F) as usize;
+    let fsc = *FSC_TABLE.get(fsci).unwrap_or(&256);
+    let mut i = 2;
+    let mut ta = None;
+    let mut tc = None;
+    let (mut fwi, mut sfgi) = (4u8, 0u8);
+    if t0 & 0x10 != 0 {
+        ta = ats.get(i).copied();
+        i += 1;
+    }
+    if t0 & 0x20 != 0 {
+        if let Some(tb) = ats.get(i) {
+            fwi = tb >> 4;
+            sfgi = tb & 0x0F;
+        }
+        i += 1;
+    }
+    if t0 & 0x40 != 0 {
+        tc = ats.get(i).copied();
+        i += 1;
+    }
+    let historical = if i < ats.len() { ats[i..].to_vec() } else { Vec::new() };
+    Some(Ats { fsc, fwi, sfgi, ta, tc, historical })
+}
+
+fn fwt_ms(fwi: u8) -> u64 {
+    (0.3021 * (1u64 << fwi.min(14)) as f64).ceil() as u64
+}
+
+/// APDU INS whitelist. DA/DB (driver overwrite) deliberately absent.
+fn apdu_allowed(apdu: &[u8]) -> bool {
+    apdu.len() >= 2 && matches!(apdu[1], 0xD1 | 0xD8 | 0xDE | 0xD3 | 0xD4 | 0x20)
+}
+
+fn sw_of(resp: &[u8]) -> Option<u16> {
+    if resp.len() >= 2 {
+        Some(((resp[resp.len() - 2] as u16) << 8) | resp[resp.len() - 1] as u16)
+    } else {
+        None
+    }
+}
+
+impl IsoDep {
+    fn apdu<B: chip::Bus>(
+        &mut self,
+        chip: &mut Chip<B>,
+        log: &mut Log,
+        apdu: &[u8],
+        label: &str,
+    ) -> Result<Vec<u8>, String> {
+        if !apdu_allowed(apdu) {
+            return Err(format!("REFUSED non-whitelisted APDU: {}", hex(apdu)));
+        }
+        // Cap INF at 240 bytes, matching the tested PN532-tool path;
+        // the FMSC 250-byte image subpacket stride is unchanged and
+        // ISO-DEP chaining carries the rest.
+        let max_inf = (self.fsc.saturating_sub(1)).min(240).max(1);
+        let mut chunks: Vec<&[u8]> = apdu.chunks(max_inf).collect();
+        if chunks.is_empty() {
+            chunks.push(&[]);
+        }
+        let mut response: Vec<u8> = Vec::new();
+        let mut timeout = self.fwt_ms.max(200) + 100;
+        let mut idx = 0;
+        loop {
+            let last = idx + 1 == chunks.len();
+            let mut pcb = 0x02 | self.block_num;
+            if !last {
+                pcb |= 0x10;
+            }
+            let mut frame = vec![pcb];
+            frame.extend_from_slice(chunks[idx]);
+            if apdu.len() <= 32 && apdu[1] != 0x20 {
+                log.line(&format!("  TX {label} I-block PCB=0x{pcb:02X}: {}", hex(&frame)));
+            }
+            let ex = chip.transceive(&frame, timeout);
+            let data = ex
+                .data
+                .ok_or_else(|| format!("{label}: no answer (irq {})", irq_str(ex.irq)))?;
+            if apdu.len() <= 32 {
+                log.line(&format!("  RX {label} (irq {}): {}", irq_str(ex.irq), hex(&data)));
+            }
+            if data.is_empty() {
+                return Err(format!("{label}: empty frame"));
+            }
+            let rpcb = data[0];
+            match rpcb & 0xE2 {
+                0x02 => {
+                    self.block_num ^= 1;
+                    response.extend_from_slice(&data[1..]);
+                    if rpcb & 0x10 != 0 {
+                        let rack = 0xA2 | (rpcb & 0x01);
+                        let ex2 = chip.transceive(&[rack], timeout);
+                        let d2 = ex2.data.ok_or_else(|| {
+                            format!("{label}: no answer after R(ACK) (irq {})", irq_str(ex2.irq))
+                        })?;
+                        return self.continue_chain(chip, d2, response, timeout, label);
+                    }
+                    if last {
+                        return Ok(response);
+                    }
+                    idx += 1;
+                }
+                0xA2 => {
+                    self.block_num ^= 1;
+                    if last {
+                        return Err(format!("{label}: unexpected R(ACK) after final block"));
+                    }
+                    idx += 1;
+                }
+                0xC2 => return Err(format!("{label}: R(NAK) PCB=0x{rpcb:02X}")),
+                0xE2 => { // S(WTX): PCB 0xF2 masked with 0xE2
+                    let wtxm = data.get(1).copied().unwrap_or(1).max(1);
+                    timeout = (self.fwt_ms.max(200) * wtxm as u64) + 100;
+                    log.line(&format!("  {label}: S(WTX) WTXM={wtxm}, timeout now {timeout} ms; echoing"));
+                    let ex2 = chip.transceive(&[0xF2, wtxm], timeout);
+                    let d2 = ex2.data.ok_or_else(|| {
+                        format!("{label}: no answer after WTX echo (irq {})", irq_str(ex2.irq))
+                    })?;
+                    return self.continue_chain(chip, d2, response, timeout, label);
+                }
+                _ => return Err(format!("{label}: unexpected PCB=0x{rpcb:02X}")),
+            }
+        }
+    }
+
+    fn continue_chain<B: chip::Bus>(
+        &mut self,
+        chip: &mut Chip<B>,
+        mut frame: Vec<u8>,
+        mut response: Vec<u8>,
+        timeout: u64,
+        label: &str,
+    ) -> Result<Vec<u8>, String> {
+        loop {
+            if frame.is_empty() {
+                return Err(format!("{label}: empty frame in chain"));
+            }
+            let rpcb = frame[0];
+            if rpcb & 0xE2 == 0xE2 {
+                let wtxm = frame.get(1).copied().unwrap_or(1).max(1);
+                let ex = chip.transceive(&[0xF2, wtxm], timeout * wtxm as u64);
+                frame = ex
+                    .data
+                    .ok_or_else(|| format!("{label}: no answer after WTX echo (irq {})", irq_str(ex.irq)))?;
+                continue;
+            }
+            if rpcb & 0xE2 != 0x02 {
+                return Err(format!("{label}: unexpected PCB=0x{rpcb:02X} in chain"));
+            }
+            self.block_num ^= 1;
+            response.extend_from_slice(&frame[1..]);
+            if rpcb & 0x10 == 0 {
+                return Ok(response);
+            }
+            let rack = 0xA2 | (rpcb & 0x01);
+            let ex = chip.transceive(&[rack], timeout);
+            frame = ex
+                .data
+                .ok_or_else(|| format!("{label}: no answer after R(ACK) (irq {})", irq_str(ex.irq)))?;
+        }
+    }
+}
+
+// ---------- D1 TLV ----------
+fn parse_tlv(log: &mut Log, data: &[u8]) {
+    let mut i = 0;
+    while i + 2 <= data.len() {
+        let (tag, len) = (data[i], data[i + 1] as usize);
+        i += 2;
+        if i + len > data.len() {
+            log.line(&format!("  TLV: tag=0x{tag:02X} len={len} overruns buffer"));
+            return;
+        }
+        log.line(&format!("  TLV: tag=0x{tag:02X} len={len} value={}", hex(&data[i..i + len])));
+        i += len;
+    }
+}
+
+// ---------- D3 packets ----------
+/// Build D3 APDUs for one image plane: raw split into independent
+/// 2000-byte blocks, each LZO1X-compressed, stream split into
+/// 250-byte subpackets. APDU: F0 D3 slot last Lc block sub + chunk,
+/// Lc = chunk + 2. Every block is round-trip verified before sending.
+fn build_d3_packets(raw: &[u8]) -> Result<(Vec<Vec<u8>>, usize), String> {
+    let mut packets = Vec::new();
+    let mut compressed_total = 0usize;
+    for (block, part) in raw.chunks(2000).enumerate() {
+        let stream = lzo::compress_block(part);
+        if lzo::decompress(&stream, part.len()).as_deref() != Some(part) {
+            return Err(format!("LZO round-trip failed on block {block}; not sending"));
+        }
+        compressed_total += stream.len();
+        for (sub, chunk) in stream.chunks(250).enumerate() {
+            let last = sub * 250 + chunk.len() == stream.len();
+            let mut apdu = vec![
+                0xF0,
+                0xD3,
+                0x00, // slot 0
+                last as u8,
+                (chunk.len() + 2) as u8,
+                block as u8,
+                sub as u8,
+            ];
+            apdu.extend_from_slice(chunk);
+            packets.push(apdu);
+        }
+    }
+    Ok((packets, compressed_total))
+}
+
+fn nonwhite_ratio(raw: &[u8]) -> f64 {
+    let mut nonwhite = 0usize;
+    for &b in raw {
+        for shift in [6, 4, 2, 0] {
+            if (b >> shift) & 3 != 1 {
+                nonwhite += 1;
+            }
+        }
+    }
+    nonwhite as f64 / (IMAGE_W * IMAGE_H) as f64
+}
+
+/// Non-white ratio power-risk warning (qpoll-lite dual-device
+/// measurements: <34% stable, >41% prone to current-starvation 68CA
+/// during refresh). Warning only, never a hard refusal.
+fn ratio_warning(ratio: f64) -> Option<&'static str> {
+    if ratio > 0.41 {
+        Some("STRONG WARNING: non-white ratio >41% — refresh current peak will very likely starve (68CA) and corrupt the waveform; strongly consider a brighter image")
+    } else if ratio > 0.34 {
+        Some("WARNING: non-white ratio >34% — above the measured stable band, refresh may starve (68CA); best coupling spot + full precharge essential")
+    } else {
+        None
+    }
+}
+
+// ---------- arbitrary image -> A1 frame (--image / --preview) ----------
+// Palette in code order (black0/white1/yellow2/red3), using typical
+// perceived BWRY e-ink colours rather than saturated primaries, so
+// error diffusion mixes toward what the panel actually shows:
+//   black (0,0,0), white (255,255,255),
+//   yellow (240,190,0), red (200,40,35).
+// Nearest-colour matching is done in CIELAB (D65); Atkinson error
+// diffusion runs in RGB and spreads only 6/8 of the error, which
+// keeps flip density (and thus refresh current) down vs
+// Floyd-Steinberg — a power requirement here, not just image quality.
+// --nearest (v0.6.3) skips diffusion entirely: each pixel maps to
+// its CIELAB-nearest palette colour, so flat-colour artwork (the
+// daily card) stays flat — no halftone speckle in solid areas and
+// typically fewer D3 packets — at the cost of banding on photos.
+const PALETTE_RGB: [[u8; 3]; 4] = [[0, 0, 0], [255, 255, 255], [240, 190, 0], [200, 40, 35]];
+
+fn srgb_to_lab(r: f32, g: f32, b: f32) -> [f32; 3] {
+    fn lin(c: f32) -> f32 {
+        let c = (c / 255.0).clamp(0.0, 1.0);
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    }
+    let (r, g, b) = (lin(r), lin(g), lin(b));
+    let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+    fn f(t: f32) -> f32 {
+        if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 }
+    }
+    let (fx, fy, fz) = (f(x), f(y), f(z));
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+fn palette_lab() -> [[f32; 3]; 4] {
+    PALETTE_RGB.map(|[r, g, b]| srgb_to_lab(r as f32, g as f32, b as f32))
+}
+
+fn nearest_code(rgb: [f32; 3], pal_lab: &[[f32; 3]; 4]) -> u8 {
+    let lab = srgb_to_lab(rgb[0], rgb[1], rgb[2]);
+    let mut best = 0u8;
+    let mut best_d = f32::INFINITY;
+    for (i, p) in pal_lab.iter().enumerate() {
+        let d = (lab[0] - p[0]).powi(2) + (lab[1] - p[1]).powi(2) + (lab[2] - p[2]).powi(2);
+        if d < best_d {
+            best_d = d;
+            best = i as u8;
+        }
+    }
+    best
+}
+
+/// Atkinson dither an RGB buffer (row-major, values 0..=255) to
+/// palette codes (row-major). Kernel (each err/8):
+///        X  1  2
+///     -1 0  1        (row below)
+///        0               (two rows below)
+fn dither_atkinson(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
+    assert_eq!(pixels.len(), w * h);
+    let pal_lab = palette_lab();
+    let mut buf: Vec<[f32; 3]> = pixels.to_vec();
+    let mut codes = vec![0u8; w * h];
+    const KERNEL: [(isize, isize); 6] = [(1, 0), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2)];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let old = buf[idx].map(|c| c.clamp(0.0, 255.0));
+            let code = nearest_code(old, &pal_lab);
+            codes[idx] = code;
+            let pal = PALETTE_RGB[code as usize];
+            let err = [
+                (old[0] - pal[0] as f32) / 8.0,
+                (old[1] - pal[1] as f32) / 8.0,
+                (old[2] - pal[2] as f32) / 8.0,
+            ];
+            for (dx, dy) in KERNEL {
+                let (nx, ny) = (x as isize + dx, y as isize + dy);
+                if nx >= 0 && (nx as usize) < w && ny >= 0 && (ny as usize) < h {
+                    let n = &mut buf[ny as usize * w + nx as usize];
+                    for c in 0..3 {
+                        n[c] += err[c];
+                    }
+                }
+            }
+        }
+    }
+    codes
+}
+
+/// No-dither mapping (--nearest): each pixel independently to its
+/// CIELAB-nearest palette code. Solid areas stay a single code
+/// (zero speckle); intermediate colours snap to the nearest of the
+/// four, with no error carried to neighbours.
+fn map_nearest(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
+    assert_eq!(pixels.len(), w * h);
+    let pal_lab = palette_lab();
+    pixels
+        .iter()
+        .map(|px| nearest_code(px.map(|c| c.clamp(0.0, 255.0)), &pal_lab))
+        .collect()
+}
+
+/// Pack row-major codes into the A1 frame: column scan (x forward,
+/// then y; stream index = x*IMAGE_H + y — verified against
+/// buzz_card.bin / buzz-card-v0.5.0.png and on hardware 2026-12-22),
+/// 4 pixels per byte, first pixel in the high bits.
+fn pack_codes(codes: &[u8]) -> Vec<u8> {
+    assert_eq!(codes.len(), IMAGE_W * IMAGE_H);
+    let mut raw = vec![0u8; IMAGE_W * IMAGE_H / 4];
+    for x in 0..IMAGE_W {
+        for y in 0..IMAGE_H {
+            let stream = x * IMAGE_H + y;
+            raw[stream / 4] |= (codes[y * IMAGE_W + x] & 3) << (6 - 2 * (stream % 4));
+        }
+    }
+    raw
+}
+
+/// Inverse of pack_codes (preview of the built-in card, tests).
+fn unpack_codes(raw: &[u8]) -> Vec<u8> {
+    assert_eq!(raw.len(), IMAGE_W * IMAGE_H / 4);
+    let mut codes = vec![0u8; IMAGE_W * IMAGE_H];
+    for x in 0..IMAGE_W {
+        for y in 0..IMAGE_H {
+            let stream = x * IMAGE_H + y;
+            codes[y * IMAGE_W + x] = (raw[stream / 4] >> (6 - 2 * (stream % 4))) & 3;
+        }
+    }
+    codes
+}
+
+fn code_counts(codes: &[u8]) -> [usize; 4] {
+    let mut counts = [0usize; 4];
+    for &c in codes {
+        counts[(c & 3) as usize] += 1;
+    }
+    counts
+}
+
+/// Center-crop rectangle (x, y, w, h) of a src_w x src_h image to the
+/// panel aspect ratio.
+fn crop_rect(src_w: u32, src_h: u32) -> (u32, u32, u32, u32) {
+    let target = IMAGE_W as f64 / IMAGE_H as f64;
+    let src = src_w as f64 / src_h as f64;
+    if src > target {
+        let w = ((src_h as f64 * target).round() as u32).clamp(1, src_w);
+        ((src_w - w) / 2, 0, w, src_h)
+    } else {
+        let h = ((src_w as f64 / target).round() as u32).clamp(1, src_h);
+        (0, (src_h - h) / 2, src_w, h)
+    }
+}
+
+struct ConvertedImage {
+    src_w: u32,
+    src_h: u32,
+    codes: Vec<u8>, // row-major palette codes, IMAGE_W x IMAGE_H
+    packed: Vec<u8>,
+}
+
+/// Decode PNG/JPEG (EXIF orientation applied, alpha composited over
+/// white), center-crop to panel aspect, resize to 552x768 (Lanczos3),
+/// map to the four colours (Atkinson dither, or CIELAB nearest with
+/// no diffusion when `nearest`), pack the A1 frame.
+fn convert_image_file(path: &str, nearest: bool) -> Result<ConvertedImage, String> {
+    use image::{DynamicImage, ImageDecoder, ImageReader};
+    let reader = ImageReader::open(path)
+        .map_err(|e| format!("cannot open --image {path}: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("cannot read --image {path}: {e}"))?;
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("cannot decode --image {path} (PNG/JPEG only): {e}"))?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut img = DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("cannot decode --image {path} (PNG/JPEG only): {e}"))?;
+    img.apply_orientation(orientation);
+    let (src_w, src_h) = (img.width(), img.height());
+    if src_w == 0 || src_h == 0 {
+        return Err(format!("--image {path}: empty image"));
+    }
+    let (cx, cy, cw, ch) = crop_rect(src_w, src_h);
+    let cropped = img.crop_imm(cx, cy, cw, ch);
+    let resized = cropped.resize_exact(
+        IMAGE_W as u32,
+        IMAGE_H as u32,
+        image::imageops::FilterType::Lanczos3,
+    );
+    let rgba = resized.to_rgba8();
+    let mut pixels: Vec<[f32; 3]> = Vec::with_capacity(IMAGE_W * IMAGE_H);
+    for px in rgba.pixels() {
+        let a = px[3] as f32 / 255.0;
+        pixels.push([
+            px[0] as f32 * a + 255.0 * (1.0 - a),
+            px[1] as f32 * a + 255.0 * (1.0 - a),
+            px[2] as f32 * a + 255.0 * (1.0 - a),
+        ]);
+    }
+    let codes = if nearest {
+        map_nearest(&pixels, IMAGE_W, IMAGE_H)
+    } else {
+        dither_atkinson(&pixels, IMAGE_W, IMAGE_H)
+    };
+    let packed = pack_codes(&codes);
+    Ok(ConvertedImage { src_w, src_h, codes, packed })
+}
+
+/// Export converted codes as a PNG in palette colours (pre-write check).
+fn write_preview_png(codes: &[u8], path: &str) -> Result<(), String> {
+    assert_eq!(codes.len(), IMAGE_W * IMAGE_H);
+    let mut img = image::RgbImage::new(IMAGE_W as u32, IMAGE_H as u32);
+    for y in 0..IMAGE_H {
+        for x in 0..IMAGE_W {
+            img.put_pixel(
+                x as u32,
+                y as u32,
+                image::Rgb(PALETTE_RGB[(codes[y * IMAGE_W + x] & 3) as usize]),
+            );
+        }
+    }
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| format!("cannot write --preview {path}: {e}"))
+}
+
+// ---------- main ----------
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldMode {
+    Feed,
+    Sleep,
+    Sparse,
+}
+
+struct Args {
+    spi: String,
+    no_power: bool,
+    log_path: Option<String>,
+    write_test: bool,
+    precharge_secs: u64,
+    d4_byte: u8,
+    hold: HoldMode,
+    passes: u32,
+    scan: bool,
+    tx_driver: Option<u8>,
+    image: Option<String>,
+    preview: Option<String>,
+    nearest: bool,
+    events: bool,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args {
+        spi: "/dev/spidev0.2".into(),
+        no_power: false,
+        log_path: None,
+        write_test: false,
+        // Settled recipe (hardware-verified 2026-12-22): precharge
+        // 20-30 s, silent sleep hold, single pass. The old defaults
+        // (feed hold, 5 s precharge) were the opposite and failed.
+        precharge_secs: 30,
+        d4_byte: 0x80,
+        hold: HoldMode::Sleep,
+        passes: 1,
+        scan: false,
+        tx_driver: None,
+        image: None,
+        preview: None,
+        nearest: false,
+        events: false,
+    };
+    let argv: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--spi" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    a.spi = v.clone();
+                }
+            }
+            "--no-power" => a.no_power = true,
+            "--log" => {
+                i += 1;
+                a.log_path = argv.get(i).cloned();
+            }
+            "--write-test" => a.write_test = true,
+            "--nearest" => a.nearest = true,
+            "--events" => a.events = true,
+            "--scan" => a.scan = true,
+            "--image" => {
+                i += 1;
+                match argv.get(i) {
+                    Some(v) => a.image = Some(v.clone()),
+                    None => {
+                        eprintln!("--image needs a path (PNG/JPEG)");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--preview" => {
+                i += 1;
+                match argv.get(i) {
+                    Some(v) => a.preview = Some(v.clone()),
+                    None => {
+                        eprintln!("--preview needs an output PNG path");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--tx-driver" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    a.tx_driver =
+                        u8::from_str_radix(v.trim_start_matches("0x"), 16).ok();
+                    if a.tx_driver.is_none() {
+                        eprintln!("bad --tx-driver value: {v} (hex byte, e.g. D0)");
+                    }
+                }
+            }
+            "--precharge-seconds" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    a.precharge_secs = v.parse().unwrap_or(30);
+                }
+            }
+            "--d4-byte" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    a.d4_byte = u8::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0x80);
+                }
+            }
+            "--hold" => {
+                i += 1;
+                match argv.get(i).map(|s| s.as_str()) {
+                    Some("sleep") => a.hold = HoldMode::Sleep,
+                    Some("feed") => a.hold = HoldMode::Feed,
+                    Some("sparse") => a.hold = HoldMode::Sparse,
+                    other => eprintln!("unknown --hold value: {other:?} (feed|sleep|sparse)"),
+                }
+            }
+            "--passes" => {
+                i += 1;
+                if let Some(v) = argv.get(i) {
+                    a.passes = v.parse::<u32>().unwrap_or(1).clamp(1, 5);
+                }
+            }
+            "--help" | "-h" => {
+                println!(
+                    "nova-write v{VERSION} — write an image to the Huawei Nova e-ink case via Cap ST25R3916\n\
+                     usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--nearest] [--preview OUT.png]\n\
+                     \x20      [--precharge-seconds 30] [--hold sleep|feed|sparse] [--passes 1]\n\
+                     \x20      [--d4-byte 80] [--tx-driver D0] [--spi /dev/spidev0.2] [--no-power] [--log PATH] [--events]\n\
+                     \n\
+                     settled recipe (hardware-verified 2026-12-22): best coupling spot (--scan score ~18/26),\n\
+                     \x20 precharge 20-30 s, silent sleep hold, single pass:\n\
+                     \x20   sudo ./nova-write-v{VERSION} --write-test --image photo.jpg\n\
+                     \n\
+                     --image PATH: PNG/JPEG, center-cropped to 552x768 aspect, Atkinson-dithered to\n\
+                     \x20 black(0,0,0)/white(255,255,255)/yellow(240,190,0)/red(200,40,35) (CIELAB nearest).\n\
+                     --nearest: no dithering — each pixel maps to its CIELAB-nearest palette colour.\n\
+                     \x20 For flat-colour artwork (daily card): solid areas stay solid, no speckle,\n\
+                     \x20 typically fewer D3 packets. Photos band; default Atkinson stays better there.\n\
+                     \x20 Applies to --image conversion, so --preview shows exactly what is written.\n\
+                     \x20 Without --image the built-in Buzz card is sent. Non-white ratio is printed:\n\
+                     \x20 >34% power-risk warning, >41% strong warning (refresh may starve, 68CA).\n\
+                     --preview OUT.png: export the converted result as PNG. Without --write-test/--scan\n\
+                     \x20 this only converts and exits (no hardware touched) — check before writing.\n\
+                     default mode is DRY-RUN (wake/D1/D8/PIN only, no image sent);\n\
+                     --write-test sends the current image (--image if given, else built-in card) and refreshes.\n\
+                     --hold sleep (DEFAULT): silent 20 s after D4. feed (DE every 500 ms) and sparse\n\
+                     \x20 (DE every 2 s) are PROVEN HARMFUL on hardware — DE during the refresh current\n\
+                     \x20 peak (~8 s after D4) breaks the waveform (68CA, dark-grey reversal). Do not use.\n\
+                     --passes N: repeat D4+hold N times without re-sending D3/PIN (default 1).\n\
+                     --scan: coupling scan (0x7A wake + RSSI meter, Ctrl-C to stop).\n\
+                     --events: also emit structured @EVT progress lines on stdout (GUI use).\n\
+                     --tx-driver writes TX_DRIVER reg 0x28 after init (default D0 = am_mod 13, d_res 0\n\
+                     \x20 = minimum driver resistance = strongest carrier; experiment knob only)."
+                );
+                std::process::exit(0);
+            }
+            other => eprintln!("unknown argument: {other} (try --help)"),
+        }
+        i += 1;
+    }
+    a
+}
+
+// ---------- coupling scan (--scan) ----------
+// RSSI display register: space A 0x2D, rssi_am in bits 7:4, rssi_pm in
+// bits 3:0 (ST AN5768 Table 5 register map for ST25R3916; an earlier
+// 0x4A recollection was wrong and would have been masked to 0x0A by
+// the 6-bit SPI address). Each channel is a 4-bit peak-hold value,
+// LSB 2.8 dB, max 13 (DS12484); the receiver auto-clears it when a
+// new reception starts, and we also issue Clear RSSI (0xDA) per round
+// so the meter follows position instead of latching the best spot.
+// AGC gain-reduction state (0x2E) is shown raw alongside: RSSI alone
+// is not comparable across gain steps. Not yet verified on hardware.
+/// Set by SIGINT/SIGTERM. The handler only sets the flag (async-signal
+/// safe); the main flow checks it at checkpoints (wake rounds, D3
+/// packets, 1 s ticks during precharge/hold, scan rounds) and then
+/// turns the RF field OFF before exiting, so an aborted write never
+/// leaves the carrier on (Gemini review P0, v0.6.2).
+static ABORT: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_abort_signal(_sig: i32) {
+    ABORT.store(true, Ordering::SeqCst);
+}
+fn install_abort_handlers() {
+    unsafe {
+        libc::signal(libc::SIGINT, on_abort_signal as usize);
+        libc::signal(libc::SIGTERM, on_abort_signal as usize);
+    }
+}
+fn abort_requested() -> bool {
+    ABORT.load(Ordering::SeqCst)
+}
+/// Checkpoint: if abort was requested, field OFF + log + exit 130.
+fn check_abort<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log, phase: &str) {
+    if abort_requested() {
+        log.event(&format!("phase=aborted at={phase}"));
+        log.line(&format!(
+            "RESULT: ABORTED during {phase} (SIGINT/SIGTERM) — turning RF field OFF"
+        ));
+        chip.field_off();
+        log.line("field OFF, done.");
+        std::process::exit(130);
+    }
+}
+/// Sleep `secs` in 200 ms ticks, emitting progress events each second
+/// and honouring abort checkpoints. Total duration unchanged.
+fn sleep_with_progress<B: chip::Bus>(
+    chip: &mut Chip<B>,
+    log: &mut Log,
+    phase: &str,
+    secs: u64,
+) {
+    let start = Instant::now();
+    let total = Duration::from_secs(secs);
+    let mut last_emit = u64::MAX;
+    loop {
+        check_abort(chip, log, phase);
+        let elapsed = start.elapsed();
+        if elapsed >= total {
+            break;
+        }
+        let cur = elapsed.as_secs();
+        if cur != last_emit {
+            last_emit = cur;
+            log.event(&format!("phase={phase} cur={cur} tot={secs}"));
+        }
+        sleep(Duration::from_millis(200).min(total - elapsed));
+    }
+    log.event(&format!("phase={phase} cur={secs} tot={secs}"));
+}
+
+/// am+pm combined score 0..=26 (each channel max 13).
+fn rssi_score(rssi: u8) -> u8 {
+    (rssi >> 4) + (rssi & 0x0F)
+}
+
+fn rssi_bar(score: u8) -> String {
+    let filled = (score.min(26)) as usize;
+    format!("[{}{}]", "#".repeat(filled), "-".repeat(26 - filled))
+}
+
+fn run_scan<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log) {
+    install_abort_handlers();
+    let aat1 = chip.read_register(regs::REG_ANTENNA_TUNING_CONTROL1).unwrap_or(0);
+    let aat2 = chip.read_register(regs::REG_ANTENNA_TUNING_CONTROL2).unwrap_or(0);
+    let txd = chip.read_register(regs::REG_TX_DRIVER).unwrap_or(0);
+    log.line(&format!(
+        "scan: 0x7A wake every ~200 ms; move the case slowly over the camera-frame coil, watch score/rate; Ctrl-C stops"
+    ));
+    log.line(&format!(
+        "scan regs: tx_driver(0x28)=0x{txd:02X} aat1(0x26)=0x{aat1:02X} aat2(0x27)=0x{aat2:02X} rssi_reg=0x2D (am hi nibble, pm lo nibble)"
+    ));
+    println!("  rate%  am pm score bar                            peak(score@round,rate%)  aux gain");
+    let mut window: VecDeque<bool> = VecDeque::with_capacity(20);
+    let mut round: u64 = 0;
+    let mut answered_total: u64 = 0;
+    // (score, rate_pct, round, elapsed_s)
+    let mut peak: Option<(u8, u32, u64, f64)> = None;
+    let start = Instant::now();
+    while !abort_requested() {
+        let t0 = Instant::now();
+        round += 1;
+        if round > 1 {
+            chip.field_cycle(80); // reset board state between rounds
+        }
+        sleep(Duration::from_millis(40));
+        let _ = chip.direct_command(regs::CMD_CLEAR_RSSI);
+        let (_irq, atqa) = chip.short_frame(0x7A);
+        let answered = atqa.is_some();
+        if answered {
+            answered_total += 1;
+        }
+        window.push_back(answered);
+        if window.len() > 20 {
+            window.pop_front();
+        }
+        let rate = (window.iter().filter(|&&b| b).count() * 100 / window.len()) as u32;
+        let elapsed = start.elapsed().as_secs_f64();
+        let mut cur_score: i32 = -1;
+        let line = if answered {
+            let rssi = chip.read_register(regs::REG_RSSI_DISPLAY).unwrap_or(0);
+            let gain = chip.read_register(regs::REG_GAIN_REDUCTION_STATE).unwrap_or(0);
+            let aux = chip.read_register(regs::REG_AUXILIARY_DISPLAY).unwrap_or(0);
+            let (am, pm) = (rssi >> 4, rssi & 0x0F);
+            let score = rssi_score(rssi);
+            cur_score = score as i32;
+            let better = match peak {
+                None => true,
+                Some((ps, pr, _, _)) => score > ps || (score == ps && rate > pr),
+            };
+            if better {
+                peak = Some((score, rate, round, elapsed));
+                log.file_line(&format!(
+                    "scan new peak: score={score} am={am} pm={pm} rate={rate}% round={round} t={elapsed:.1}s rssi_raw=0x{rssi:02X} gain_raw=0x{gain:02X} aux=0x{aux:02X}"
+                ));
+            }
+            let (ps, pr, pround, _) = peak.unwrap();
+            format!(
+                "\r  {rate:3}%  {am:2} {pm:2}  {score:2}/26 {}  peak {ps}@{pround} ({pr}%)  aux=0x{aux:02X} gain=0x{gain:02X}   ",
+                rssi_bar(score)
+            )
+        } else {
+            let peak_str = match peak {
+                Some((ps, pr, pround, _)) => format!("peak {ps}@{pround} ({pr}%)"),
+                None => "peak --".to_string(),
+            };
+            format!(
+                "\r  {rate:3}%  ----  --/26 {}  {peak_str}  (no answer)   ",
+                rssi_bar(0)
+            )
+        };
+        print!("{line}");
+        let _ = std::io::stdout().flush();
+        if log.events {
+            // machine-readable twin of the meter line for the GUI
+            let pk = peak.map(|(ps, _, _, _)| ps).unwrap_or(0);
+            log.event(&format!(
+                "scan score={cur_score} rate={rate} peak={pk} round={round}"
+            ));
+        }
+        let spent = t0.elapsed();
+        if spent < Duration::from_millis(200) {
+            sleep(Duration::from_millis(200) - spent);
+        }
+    }
+    println!();
+    chip.field_off();
+    match peak {
+        Some((ps, pr, pround, pt)) => log.line(&format!(
+            "RESULT: SCAN_DONE rounds={round} answered={answered_total} peak score={ps}/26 rate={pr}% at round {pround} (t={pt:.1}s) — that was the best coupling spot seen; mark it and use it for --write-test"
+        )),
+        None => log.line(&format!(
+            "RESULT: SCAN_DONE rounds={round} answered=0 — never answered; check position/overlay/Cap power"
+        )),
+    }
+    log.line("field OFF, done.");
+}
+
+fn main() {
+    install_abort_handlers();
+    let args = parse_args();
+    // --preview alone (no --write-test/--scan) is convert-only:
+    // no log file, no hardware, so it works on any host pre-write.
+    let preview_only = args.preview.is_some() && !args.write_test && !args.scan;
+    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let log_path = args
+        .log_path
+        .clone()
+        .unwrap_or_else(|| format!("nova-write-v{VERSION}-{unix}.log"));
+    let file = if preview_only { None } else { File::create(&log_path).ok() };
+    let mut log = Log { start: Instant::now(), file, events: args.events };
+    log.line(&format!(
+        "nova-write v{VERSION}, unix_time={unix}, mode={}",
+        if preview_only {
+            "PREVIEW-ONLY"
+        } else if args.scan {
+            "SCAN"
+        } else if args.write_test {
+            "WRITE-TEST"
+        } else {
+            "DRY-RUN"
+        }
+    ));
+    log.line("whitelist APDU INS = {D1, D8, DE, D3, D4, 20 PIN}; DA/DB driver overwrite not implemented");
+    if preview_only {
+        log.line("preview only: converting image, hardware not touched");
+    } else {
+        log.line(&format!("log file: {log_path}"));
+        log.line("position hint: case coil is in/around the camera frame; align the Cap antenna over that area, keep still for the whole run");
+    }
+    if args.hold != HoldMode::Sleep {
+        log.line("WARNING: --hold feed/sparse is PROVEN HARMFUL on hardware (2026-12-22): DE during the refresh current peak (~8 s after D4) breaks the waveform (68CA, dark-grey reversal). Settled recipe is --hold sleep. Continuing only because you asked explicitly.");
+    }
+
+    // Image selection + conversion + compression plan (before hardware).
+    assert_eq!(TEST_IMAGE.len(), IMAGE_W * IMAGE_H / 4);
+    let (image_label, codes, packed): (String, Vec<u8>, Vec<u8>) = match &args.image {
+        Some(path) => match convert_image_file(path, args.nearest) {
+            Ok(c) => {
+                let label = format!(
+                    "--image {path} ({}x{} -> center-crop/resize {IMAGE_W}x{IMAGE_H}, {})",
+                    c.src_w,
+                    c.src_h,
+                    if args.nearest { "nearest, no dither" } else { "Atkinson" }
+                );
+                (label, c.codes, c.packed)
+            }
+            Err(e) => {
+                log.line(&format!("FATAL {e}"));
+                std::process::exit(8);
+            }
+        },
+        None => (
+            "built-in Buzz card".to_string(),
+            unpack_codes(TEST_IMAGE),
+            TEST_IMAGE.to_vec(),
+        ),
+    };
+    let ratio = nonwhite_ratio(&packed);
+    let counts = code_counts(&codes);
+    let (packets, compressed_total) = match build_d3_packets(&packed) {
+        Ok(v) => v,
+        Err(e) => {
+            log.line(&format!("FATAL image plan: {e}"));
+            std::process::exit(8);
+        }
+    };
+    log.line(&format!(
+        "image: {image_label}; {IMAGE_W}x{IMAGE_H} A1 2bpp, raw {} bytes, non-white ratio {:.1}% (black {} / white {} / yellow {} / red {}), LZO compressed {} bytes in {} D3 packets (all blocks round-trip verified)",
+        packed.len(),
+        ratio * 100.0,
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        compressed_total,
+        packets.len()
+    ));
+    log.event(&format!(
+        "stats ratio={:.1} packets={} black={} white={} yellow={} red={}",
+        ratio * 100.0,
+        packets.len(),
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3]
+    ));
+    if let Some(w) = ratio_warning(ratio) {
+        log.line(w);
+    }
+    if let Some(preview_path) = &args.preview {
+        match write_preview_png(&codes, preview_path) {
+            Ok(()) => log.line(&format!(
+                "preview written: {preview_path} ({IMAGE_W}x{IMAGE_H} PNG, palette black{:?}/white{:?}/yellow{:?}/red{:?})",
+                PALETTE_RGB[0], PALETTE_RGB[1], PALETTE_RGB[2], PALETTE_RGB[3]
+            )),
+            Err(e) => {
+                log.line(&format!("FATAL {e}"));
+                std::process::exit(8);
+            }
+        }
+        if preview_only {
+            log.line("RESULT: PREVIEW_OK — check the PNG, then write with: --write-test (same --image, same --nearest if used) at the best coupling spot, defaults precharge 30 s / hold sleep / 1 pass");
+            return;
+        }
+    }
+
+    // --- open chip ---
+    let cfg = CapConfig { spi_device: args.spi.clone(), ..CapConfig::default() };
+    let mut chip = if args.no_power {
+        log.line("--no-power: skipping GPIO26/ext_5v_out power control");
+        match SpiBus::open(&cfg.spi_device, cfg.spi_speed_hz)
+            .map_err(|e| format!("cannot open {}: {e}", cfg.spi_device))
+            .and_then(|bus| Chip::open(bus, None).map_err(|e| e.message))
+        {
+            Ok(c) => c,
+            Err(e) => {
+                log.line(&format!("FATAL open: {e}"));
+                std::process::exit(1);
+            }
+        }
+    } else {
+        match open_cap(&cfg) {
+            Ok(c) => c,
+            Err(e) => {
+                log.line(&format!("FATAL open_cap: {} (kind={:?})", e.message, e.kind));
+                log.line("hints: Cap installed with power OFF then booted? SPI overlay loaded (sudo dtoverlay spi0-spidev2-gpio22-overlay)? run with sudo?");
+                std::process::exit(1);
+            }
+        }
+    };
+    log.line(&format!(
+        "ST25R3916 identity=0x{:02X} revision={}",
+        chip.ic_identity(),
+        chip.revision()
+    ));
+    if let Err(e) = chip.init_nfc_a() {
+        log.line(&format!("FATAL init_nfc_a: {}", e.message));
+        log.line(&format!("regs: {}", chip.reg_dump()));
+        std::process::exit(2);
+    }
+    log.line("NFC-A reader init done, field ON");
+    check_abort(&mut chip, &mut log, "init");
+    // --tx-driver: write TX_DRIVER (0x28) after init. Layout (DS12484):
+    // am_mod<7:4> = AM modulation index, d_res<3:0> = RFO driver
+    // resistance. Init default 0xD0 = am_mod 13 (22%), d_res 0 =
+    // MINIMUM resistance, i.e. already the strongest carrier this
+    // register can give; D8 (d_res 8) weakens it, E0/F0 only deepen
+    // modulation (26%/40%). Kept as an experiment knob, never default.
+    if let Some(v) = args.tx_driver {
+        let _ = chip.write_reg(regs::REG_TX_DRIVER, v, false);
+        let back = chip.read_register(regs::REG_TX_DRIVER).unwrap_or(0);
+        log.line(&format!(
+            "tx-driver: wrote 0x{v:02X} to reg 0x28, read back 0x{back:02X} (am_mod={}, d_res={}; d_res 0 = min resistance/strongest)",
+            back >> 4,
+            back & 0x0F
+        ));
+    }
+    if args.scan {
+        run_scan(&mut chip, &mut log);
+        return;
+    }
+
+    // --- phase 1: private wake scan, up to 90 s, 0x7A preferred ---
+    log.event("phase=wake cur=0 tot=90");
+    log.line("phase 1: private wake scan 0x7A/0x7D repeating up to 90s — position the case over the Cap antenna now");
+    let mut chosen: Option<u8> = None;
+    let scan_start = Instant::now();
+    let mut round = 0u32;
+    while chosen.is_none() && scan_start.elapsed() < Duration::from_secs(90) {
+        check_abort(&mut chip, &mut log, "wake");
+        round += 1;
+        log.event(&format!(
+            "phase=wake cur={} tot=90",
+            scan_start.elapsed().as_secs()
+        ));
+        for cmd in [0x7A_u8, 0x7D] {
+            if round > 1 || cmd == 0x7D {
+                chip.field_cycle(150);
+            }
+            sleep(Duration::from_millis(50));
+            let (irq, atqa) = chip.short_frame(cmd);
+            if let Some(a) = atqa {
+                log.line(&format!(
+                    "  round {round} wake 0x{cmd:02X}: ATQA=0x{a:04X} (bytes {:02X} {:02X}) irq {}",
+                    a & 0xFF,
+                    a >> 8,
+                    irq_str(irq)
+                ));
+                chosen = Some(cmd);
+                break;
+            }
+        }
+        if chosen.is_none() && round % 5 == 0 {
+            log.line(&format!(
+                "  ...no answer yet after {round} rounds ({:.0}s), keep moving slowly along the camera frame",
+                scan_start.elapsed().as_secs_f32()
+            ));
+        }
+    }
+    let chosen = match chosen {
+        Some(c) => c,
+        None => {
+            log.line("RESULT: WAKE_FAIL — nothing answered 0x7A/0x7D in 90s");
+            log.line(&format!("regs: {}", chip.reg_dump()));
+            chip.field_off();
+            std::process::exit(3);
+        }
+    };
+    log.line(&format!("RESULT: WAKE_OK chosen=0x{chosen:02X} after {round} rounds"));
+    log.event("phase=auth cur=0 tot=0");
+
+    // --- session: re-wake, select, RATS ---
+    chip.field_cycle(150);
+    sleep(Duration::from_millis(50));
+    let (irq, atqa) = chip.short_frame(chosen);
+    match atqa {
+        Some(a) => log.line(&format!("session wake 0x{chosen:02X}: ATQA=0x{a:04X} irq {}", irq_str(irq))),
+        None => {
+            log.line(&format!("FATAL session wake 0x{chosen:02X} no answer, irq {}", irq_str(irq)));
+            log.line(&format!("regs: {}", chip.reg_dump()));
+            chip.field_off();
+            std::process::exit(4);
+        }
+    }
+    let (uid, sak) = match chip.anticollision_select() {
+        Ok(v) => v,
+        Err(e) => {
+            log.line(&format!("FATAL anticollision/select: {e}"));
+            log.line(&format!("regs: {}", chip.reg_dump()));
+            chip.field_off();
+            std::process::exit(5);
+        }
+    };
+    log.line(&format!("selected: UID({})={} SAK=0x{sak:02X}", uid.len(), hex(&uid)));
+
+    log.line("TX RATS: E0 80");
+    let ex = chip.transceive(&[0xE0, 0x80], 200);
+    let ats = match ex.data {
+        Some(d) => {
+            log.line(&format!("RX ATS (irq {}): {}", irq_str(ex.irq), hex(&d)));
+            d
+        }
+        None => {
+            log.line(&format!("FATAL RATS no answer, irq {}", irq_str(ex.irq)));
+            log.line(&format!("regs: {}", chip.reg_dump()));
+            chip.field_off();
+            std::process::exit(6);
+        }
+    };
+    let parsed = parse_ats(&ats);
+    let (fsc, fwt) = match &parsed {
+        Some(p) => {
+            log.line(&format!(
+                "ATS parsed: FSC={} FWI={} (FWT={} ms) SFGI={} historical={}",
+                p.fsc,
+                p.fwi,
+                fwt_ms(p.fwi),
+                p.sfgi,
+                hex(&p.historical)
+            ));
+            (p.fsc, fwt_ms(p.fwi))
+        }
+        None => {
+            log.line("WARNING: ATS too short to parse, assuming FSC=256 FWT=100 ms");
+            (256, 100)
+        }
+    };
+    if let Some(p) = &parsed {
+        if p.sfgi > 0 {
+            let sfgt_ms = (0.3021 * (1u64 << p.sfgi.min(14)) as f64).ceil() as u64;
+            sleep(Duration::from_millis(sfgt_ms));
+        }
+    }
+    let mut iso = IsoDep { block_num: 0, fsc, fwt_ms: fwt };
+
+    // Helper closures cannot borrow chip/log mutably twice; use a macro.
+    macro_rules! apdu_or_stop {
+        ($apdu:expr, $label:expr, $code:expr) => {
+            match iso.apdu(&mut chip, &mut log, $apdu, $label) {
+                Ok(resp) => resp,
+                Err(e) => {
+                    log.line(&format!("FATAL {}: {e} — stopping, no retry", $label));
+                    log.line(&format!("regs: {}", chip.reg_dump()));
+                    chip.field_off();
+                    std::process::exit($code);
+                }
+            }
+        };
+    }
+
+    // --- D1 ---
+    log.line("APDU D1 (read driver-board TLV): 00 D1 00 00 00");
+    let resp = apdu_or_stop!(&[0x00, 0xD1, 0x00, 0x00, 0x00], "D1", 7);
+    let sw = sw_of(&resp).unwrap_or(0);
+    log.line(&format!("D1 response {} bytes, SW={sw:04X}", resp.len().saturating_sub(2)));
+    hex_dump(&mut log, "D1", &resp);
+    if sw != 0x9000 {
+        log.line("RESULT: D1_FAIL — stopping before any write");
+        chip.field_off();
+        std::process::exit(7);
+    }
+    parse_tlv(&mut log, &resp[..resp.len() - 2]);
+    log.line("RESULT: D1_OK");
+
+    // --- D8 / PIN (once) / D8 ---
+    let d8_apdu = [0xF0, 0xD8, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x0E];
+    log.line("APDU D8 (permission check)");
+    let resp = apdu_or_stop!(&d8_apdu, "D8", 9);
+    let sw = sw_of(&resp).unwrap_or(0);
+    log.line(&format!("D8 SW={sw:04X}"));
+    if sw == 0x6985 {
+        log.line("D8=6985: verifying known PIN once (no retry on failure)");
+        let mut pin_apdu = vec![0x00, 0x20, 0x00, 0x01, 0x05];
+        pin_apdu.extend_from_slice(&FACTORY_PIN);
+        // apdu() redacts PIN frames from the log (INS 0x20).
+        let resp = match iso.apdu(&mut chip, &mut log, &pin_apdu, "PIN") {
+            Ok(r) => r,
+            Err(e) => {
+                log.line(&format!("FATAL PIN: {e} — stopping, PIN not resent"));
+                log.line(&format!("regs: {}", chip.reg_dump()));
+                chip.field_off();
+                std::process::exit(9);
+            }
+        };
+        let sw = sw_of(&resp).unwrap_or(0);
+        log.line(&format!("PIN SW={sw:04X}"));
+        if sw != 0x9000 {
+            log.line("RESULT: PIN_FAIL — stopping, no retry");
+            chip.field_off();
+            std::process::exit(9);
+        }
+        log.line("APDU D8 again after PIN");
+        let resp = apdu_or_stop!(&d8_apdu, "D8-after-PIN", 9);
+        let sw = sw_of(&resp).unwrap_or(0);
+        log.line(&format!("D8-after-PIN SW={sw:04X}"));
+        if sw != 0x9000 {
+            log.line("RESULT: D8_FAIL after PIN — stopping before any write");
+            chip.field_off();
+            std::process::exit(9);
+        }
+    } else if sw != 0x9000 {
+        log.line("RESULT: D8_FAIL — stopping before any write");
+        chip.field_off();
+        std::process::exit(9);
+    }
+    log.line("RESULT: AUTH_OK");
+    check_abort(&mut chip, &mut log, "auth");
+
+    if !args.write_test {
+        log.line("RESULT: DRY_RUN_OK — wake/D1/D8/PIN all passed; no image sent (rerun with --write-test to write)");
+        chip.field_off();
+        log.line("field OFF, done. Please send back this whole log file.");
+        return;
+    }
+
+    // --- precharge ---
+    if args.precharge_secs > 0 {
+        log.line(&format!(
+            "precharge: holding field {} s before D3 (keep the case still)",
+            args.precharge_secs
+        ));
+        sleep_with_progress(&mut chip, &mut log, "chg", args.precharge_secs);
+    }
+
+    // --- D3 image upload ---
+    log.line(&format!("phase D3: sending {} packets", packets.len()));
+    log.event(&format!("phase=send cur=0 tot={}", packets.len()));
+    let d3_start = Instant::now();
+    for (i, pkt) in packets.iter().enumerate() {
+        check_abort(&mut chip, &mut log, "send");
+        let label = format!("D3[{}/{}]", i + 1, packets.len());
+        let resp = apdu_or_stop!(pkt, &label, 10);
+        let sw = sw_of(&resp).unwrap_or(0);
+        if sw != 0x9000 {
+            log.line(&format!(
+                "RESULT: D3_FAIL at packet {}/{} SW={sw:04X} — stopping, D4 not sent",
+                i + 1,
+                packets.len()
+            ));
+            log.line(&format!("regs: {}", chip.reg_dump()));
+            chip.field_off();
+            std::process::exit(10);
+        }
+        if (i + 1) % 20 == 0 || i + 1 == packets.len() {
+            log.line(&format!(
+                "  D3 progress {}/{} ({:.1}s)",
+                i + 1,
+                packets.len(),
+                d3_start.elapsed().as_secs_f32()
+            ));
+            log.event(&format!("phase=send cur={} tot={}", i + 1, packets.len()));
+        }
+    }
+    log.line(&format!(
+        "RESULT: D3_OK ({} packets in {:.1}s)",
+        packets.len(),
+        d3_start.elapsed().as_secs_f32()
+    ));
+
+    // --- D4 refresh passes (stored factory driver) ---
+    // The image is already on the board after D3, so extra passes only
+    // repeat D4 + field hold (no D3 re-send, no PIN re-verify). A second
+    // full refresh of the same image drives e-ink particles further,
+    // which should reduce stripes / faint strokes.
+    let d4_apdu = [0xF0, 0xD4, 0x85, args.d4_byte, 0x00];
+    let mut d4_note = String::new();
+    for pass in 1..=args.passes {
+        check_abort(&mut chip, &mut log, "d4");
+        log.event(&format!("phase=d4 cur={pass} tot={}", args.passes));
+        log.line(&format!(
+            "refresh pass {pass}/{}: APDU D4 {} (byte4=0x{:02X}); keep the case perfectly still now",
+            args.passes,
+            hex(&d4_apdu),
+            args.d4_byte
+        ));
+        let mut pass_abnormal = false;
+        match iso.apdu(&mut chip, &mut log, &d4_apdu, "D4") {
+            Ok(resp) => {
+                let sw = sw_of(&resp).unwrap_or(0);
+                log.line(&format!("pass {pass} D4 SW={sw:04X}"));
+                d4_note = format!("pass {pass} D4 SW={sw:04X}");
+                if sw == 0x68CA {
+                    log.line("D4=68CA low voltage: refresh may not complete; still holding field, do not move");
+                }
+                if pass > 1 && sw != 0x9000 {
+                    pass_abnormal = true;
+                }
+            }
+            Err(e) => {
+                // D4 may already be executing; never resend within a pass.
+                log.line(&format!("pass {pass} D4 no answer ({e}); NOT resending, holding field anyway"));
+                d4_note = format!("pass {pass} D4 no answer");
+                if pass > 1 {
+                    pass_abnormal = true;
+                }
+            }
+        }
+
+        // --- field hold during refresh ---
+        match args.hold {
+            HoldMode::Sleep => {
+                log.line("hold mode=sleep: silent 20 s, no DE (keep still)");
+                sleep_with_progress(&mut chip, &mut log, "hold", 20);
+                log.line("hold done (sleep)");
+            }
+            HoldMode::Sparse => {
+                // One DE every 2 s for ~25 s. DISPROVED on hardware
+                // 2026-12-22: like feed, DE at the refresh current
+                // peak (~8 s after D4) turns 68CA and breaks the
+                // waveform. Kept only for explicit experiments;
+                // settled recipe is silent sleep hold. Every DE
+                // return code is logged: 01 9000 = busy,
+                // 68CA = insufficient current.
+                log.line("hold mode=sparse: DE every 2 s for 25 s — PROVEN HARMFUL on hardware, do not use (keep still)");
+                let hold_start = Instant::now();
+                let mut tick = 0u32;
+                let mut answered = 0u32;
+                while hold_start.elapsed() < Duration::from_secs(25) {
+                    check_abort(&mut chip, &mut log, "hold");
+                    log.event(&format!(
+                        "phase=hold cur={} tot=25",
+                        hold_start.elapsed().as_secs()
+                    ));
+                    sleep(Duration::from_secs(2));
+                    tick += 1;
+                    match iso.apdu(&mut chip, &mut log, &[0xF0, 0xDE, 0x00, 0x00, 0x01], "DE") {
+                        Ok(resp) => {
+                            answered += 1;
+                            let meaning = if resp == [0x01, 0x90, 0x00] {
+                                "busy"
+                            } else if resp == [0x68, 0xCA] {
+                                "68CA insufficient current"
+                            } else {
+                                "other"
+                            };
+                            log.line(&format!(
+                                "  hold t={:.1}s DE#{tick}: {} ({meaning})",
+                                hold_start.elapsed().as_secs_f32(),
+                                hex(&resp)
+                            ));
+                        }
+                        Err(e) => {
+                            log.line(&format!(
+                                "  hold t={:.1}s DE#{tick}: no answer ({e})",
+                                hold_start.elapsed().as_secs_f32()
+                            ));
+                        }
+                    }
+                }
+                log.line(&format!("hold done (sparse): DE answered {answered}/{tick}"));
+            }
+            HoldMode::Feed => {
+                log.line("hold mode=feed: DE keep-alive every 500 ms for 25 s — PROVEN HARMFUL on hardware, do not use (keep still)");
+                let hold_start = Instant::now();
+                let mut tick = 0u32;
+                let mut answered = 0u32;
+                let mut consecutive_fail = 0u32;
+                while hold_start.elapsed() < Duration::from_secs(25) {
+                    check_abort(&mut chip, &mut log, "hold");
+                    log.event(&format!(
+                        "phase=hold cur={} tot=25",
+                        hold_start.elapsed().as_secs()
+                    ));
+                    sleep(Duration::from_millis(500));
+                    tick += 1;
+                    match iso.apdu(&mut chip, &mut log, &[0xF0, 0xDE, 0x00, 0x00, 0x01], "DE") {
+                        Ok(resp) => {
+                            answered += 1;
+                            consecutive_fail = 0;
+                            if tick % 10 == 0 {
+                                log.line(&format!(
+                                    "  hold t={:.1}s DE#{tick}: {} (answered {answered}/{tick})",
+                                    hold_start.elapsed().as_secs_f32(),
+                                    hex(&resp)
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            consecutive_fail += 1;
+                            log.line(&format!(
+                                "  hold t={:.1}s DE#{tick}: no answer ({e}), consecutive failures {consecutive_fail}",
+                                hold_start.elapsed().as_secs_f32()
+                            ));
+                            if consecutive_fail >= 3 {
+                                log.line("  3 consecutive DE failures: link likely lost; keeping field on for the remaining hold time anyway");
+                            }
+                        }
+                    }
+                }
+                log.line(&format!("hold done (feed): DE answered {answered}/{tick}"));
+            }
+        }
+
+        if pass_abnormal {
+            log.line(&format!(
+                "RESULT: PASS_FAIL at pass {pass}/{} ({d4_note}) — stopping, no further passes",
+                args.passes
+            ));
+            break;
+        }
+    }
+
+    chip.field_off();
+    log.event("phase=done cur=1 tot=1");
+    log.line(&format!(
+        "RESULT: WRITE_DONE ({d4_note}); success is judged by the picture on the case vs the preview/expected image"
+    ));
+    log.line("field OFF, done. Please send back this whole log file and a photo of the case screen.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ats_parse_stage0() {
+        // Real ATS from 2026-12-22 stage-0 log, CRC stripped.
+        let p = parse_ats(&[0x0B, 0x78, 0x33, 0xA0, 0x02, 0x90, 0x02, 0x7D, 0x51, 0x52, 0x03]).unwrap();
+        assert_eq!(p.fsc, 256);
+        assert_eq!(p.fwi, 10);
+        assert_eq!(fwt_ms(p.fwi), 310);
+    }
+
+    #[test]
+    fn whitelist_blocks_driver_overwrite() {
+        for ins in [0xDA, 0xDB, 0xD2] {
+            assert!(!apdu_allowed(&[0xF0, ins, 0, 0]), "INS {ins:02X} must be refused");
+        }
+        for ins in [0xD1, 0xD8, 0xDE, 0xD3, 0xD4, 0x20] {
+            assert!(apdu_allowed(&[0xF0, ins, 0, 0]));
+        }
+    }
+
+    #[test]
+    fn rssi_score_and_bar() {
+        assert_eq!(rssi_score(0x00), 0);
+        assert_eq!(rssi_score(0xDD), 26); // am=13 pm=13, datasheet max
+        assert_eq!(rssi_score(0x53), 8);
+        assert_eq!(rssi_bar(0), format!("[{}]", "-".repeat(26)));
+        assert_eq!(rssi_bar(26), format!("[{}]", "#".repeat(26)));
+        assert_eq!(rssi_bar(8).matches('#').count(), 8);
+    }
+
+    #[test]
+    fn d3_packets_well_formed() {
+        let (packets, compressed) = build_d3_packets(TEST_IMAGE).unwrap();
+        assert!(compressed < TEST_IMAGE.len());
+        for p in &packets {
+            assert_eq!(&p[..2], &[0xF0, 0xD3]);
+            assert_eq!(p[4] as usize, p.len() - 5);
+            assert!(p.len() <= 257);
+        }
+        let ratio = nonwhite_ratio(TEST_IMAGE);
+        assert!(ratio < 0.34, "non-white ratio {ratio}");
+    }
+
+    #[test]
+    fn pack_codes_column_scan_msb_first() {
+        let mut codes = vec![1u8; IMAGE_W * IMAGE_H]; // all white
+        // First column, y=0..3 -> first byte, high bits first.
+        codes[0] = 3;
+        codes[IMAGE_W] = 2;
+        codes[2 * IMAGE_W] = 1;
+        codes[3 * IMAGE_W] = 0;
+        // Second column starts at stream index IMAGE_H -> byte IMAGE_H/4.
+        codes[1] = 0;
+        let raw = pack_codes(&codes);
+        assert_eq!(raw.len(), 105984);
+        assert_eq!(raw[0], 0b11_10_01_00);
+        assert_eq!(raw[IMAGE_H / 4], 0b00_01_01_01);
+        assert_eq!(unpack_codes(&raw), codes);
+        // Built-in card survives pack/unpack unchanged.
+        assert_eq!(pack_codes(&unpack_codes(TEST_IMAGE)), TEST_IMAGE);
+    }
+
+    #[test]
+    fn nearest_code_palette_exact() {
+        let pal = palette_lab();
+        for (i, rgb) in PALETTE_RGB.iter().enumerate() {
+            assert_eq!(
+                nearest_code([rgb[0] as f32, rgb[1] as f32, rgb[2] as f32], &pal),
+                i as u8
+            );
+        }
+    }
+
+    #[test]
+    fn dither_solid_colours_and_grey() {
+        let solid = |rgb: [f32; 3]| dither_atkinson(&vec![rgb; 64 * 64], 64, 64);
+        assert!(solid([255.0, 255.0, 255.0]).iter().all(|&c| c == 1));
+        assert!(solid([0.0, 0.0, 0.0]).iter().all(|&c| c == 0));
+        assert!(solid([200.0, 40.0, 35.0]).iter().all(|&c| c == 3));
+        assert!(solid([240.0, 190.0, 0.0]).iter().all(|&c| c == 2));
+        // Mid grey must halftone black/white only, roughly half non-white.
+        let grey = solid([128.0, 128.0, 128.0]);
+        assert!(grey.iter().all(|&c| c == 0 || c == 1), "grey leaked colour");
+        let counts = code_counts(&grey);
+        let frac = counts[0] as f64 / grey.len() as f64;
+        assert!((0.25..0.75).contains(&frac), "grey black fraction {frac}");
+    }
+
+    #[test]
+    fn ratio_warning_thresholds() {
+        assert!(ratio_warning(0.13).is_none());
+        assert!(ratio_warning(0.34).is_none());
+        assert!(ratio_warning(0.35).unwrap().starts_with("WARNING"));
+        assert!(ratio_warning(0.41).unwrap().starts_with("WARNING"));
+        assert!(ratio_warning(0.42).unwrap().starts_with("STRONG WARNING"));
+        assert!(ratio_warning(0.90).unwrap().starts_with("STRONG WARNING"));
+    }
+
+    #[test]
+    fn crop_rect_center_aspect() {
+        // Landscape 4000x3000 -> crop width to 3000*552/768=2156, centered.
+        assert_eq!(crop_rect(4000, 3000), (922, 0, 2156, 3000));
+        // Portrait taller than panel -> crop height.
+        let (x, y, w, h) = crop_rect(1000, 2000);
+        assert_eq!((x, w), (0, 1000));
+        assert_eq!(h, 1391);
+        assert_eq!(y, (2000 - 1391) / 2);
+        // Exact aspect -> untouched.
+        assert_eq!(crop_rect(552, 768), (0, 0, 552, 768));
+    }
+
+    #[test]
+    fn convert_synthetic_png_and_preview() {
+        // Left half white, right half palette red, 800x600 landscape.
+        let dir = std::env::temp_dir().join(format!("nova-write-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("synthetic.png");
+        let mut img = image::RgbImage::new(800, 600);
+        for y in 0..600 {
+            for x in 0..800 {
+                img.put_pixel(x, y, if x < 400 { image::Rgb([255, 255, 255]) } else { image::Rgb(PALETTE_RGB[3]) });
+            }
+        }
+        img.save_with_format(&src, image::ImageFormat::Png).unwrap();
+        let c = convert_image_file(src.to_str().unwrap(), false).unwrap();
+        assert_eq!((c.src_w, c.src_h), (800, 600));
+        assert_eq!(c.codes.len(), IMAGE_W * IMAGE_H);
+        assert_eq!(c.packed.len(), 105984);
+        // Center crop of 800x600 keeps x in [184,616): white | red split
+        // lands inside the frame, so both colours dominate, no black/yellow.
+        let counts = code_counts(&c.codes);
+        assert!(counts[1] > 100_000, "white count {}", counts[1]);
+        assert!(counts[3] > 100_000, "red count {}", counts[3]);
+        assert_eq!(counts[0] + counts[2], 0);
+        let ratio = nonwhite_ratio(&c.packed);
+        assert!((0.3..0.7).contains(&ratio), "ratio {ratio}");
+        // Packed frame decodes back to the same codes.
+        assert_eq!(unpack_codes(&c.packed), c.codes);
+        // Preview export reopens at panel size.
+        let preview = dir.join("preview.png");
+        write_preview_png(&c.codes, preview.to_str().unwrap()).unwrap();
+        let reopened = image::ImageReader::open(&preview).unwrap().decode().unwrap();
+        assert_eq!((reopened.width(), reopened.height()), (552, 768));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nearest_solid_blocks_zero_speckle() {
+        // Four solid palette blocks (incl. near-palette flats that
+        // Atkinson would speckle): every pixel in a block must be
+        // that block's single code — no halftone dots at all.
+        let (w, h) = (64usize, 64usize);
+        let blocks: [([f32; 3], u8); 4] = [
+            ([250.0, 250.0, 248.0], 1), // near-white -> white
+            ([12.0, 10.0, 10.0], 0),    // near-black -> black
+            ([238.0, 188.0, 8.0], 2),   // near palette yellow
+            ([198.0, 44.0, 38.0], 3),   // near palette red
+        ];
+        let mut pixels = vec![[0.0f32; 3]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let q = (y >= h / 2) as usize * 2 + (x >= w / 2) as usize;
+                pixels[y * w + x] = blocks[q].0;
+            }
+        }
+        let codes = map_nearest(&pixels, w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let q = (y >= h / 2) as usize * 2 + (x >= w / 2) as usize;
+                assert_eq!(codes[y * w + x], blocks[q].1, "speckle at {x},{y}");
+            }
+        }
+        assert_eq!(code_counts(&codes), [1024, 1024, 1024, 1024]);
+        // A solid intermediate colour is one flat code too, where
+        // Atkinson halftones it into a black/white mix.
+        let grey = map_nearest(&vec![[128.0, 128.0, 128.0]; w * h], w, h);
+        assert!(grey.iter().all(|&c| c == grey[0]), "nearest grey not flat");
+        let dithered = dither_atkinson(&vec![[128.0, 128.0, 128.0]; w * h], w, h);
+        assert!(dithered.iter().any(|&c| c != dithered[0]), "atkinson grey should mix");
+    }
+
+    #[test]
+    fn nearest_intermediate_colour_mapping() {
+        // CIELAB-nearest expectations for in-between colours (the
+        // Lab distances are not close calls for any of these).
+        let one = |rgb: [f32; 3]| map_nearest(&[rgb], 1, 1)[0];
+        assert_eq!(one([128.0, 128.0, 128.0]), 1); // mid grey -> white (L 53.6, nearer 100 than 0)
+        assert_eq!(one([100.0, 100.0, 100.0]), 0); // darker grey -> black
+        assert_eq!(one([200.0, 200.0, 200.0]), 1); // light grey -> white
+        assert_eq!(one([255.0, 200.0, 100.0]), 2); // pale orange -> yellow
+        assert_eq!(one([250.0, 230.0, 150.0]), 2); // cream -> yellow, not white
+        assert_eq!(one([220.0, 115.0, 18.0]), 3); // burnt orange -> red, not yellow
+        assert_eq!(one([180.0, 80.0, 80.0]), 3); // muted brick -> red
+        assert_eq!(one([120.0, 160.0, 200.0]), 1); // sky blue -> white (no blue in palette)
+        // Out-of-range inputs clamp instead of wrapping.
+        assert_eq!(one([300.0, 300.0, 300.0]), 1);
+        assert_eq!(one([-5.0, -5.0, -5.0]), 0);
+    }
+}
