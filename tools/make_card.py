@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Generate a Buzz daily card (552x768) + JSON.
+"""Generate a Woody daily card (552x768) + JSON.
 
 Usage: make_card.py [--motif NAME] YYYY-MM-DD "line1" ["line2" ...]
 A line-art motif (tools/motifs.py) is picked by keyword match on the
-text, else rotated by date; --motif overrides. Buzz avatar seal
-(white-line plush avatar + "Buzz" on red) is stamped beside the signature.
+text, else rotated by date; --motif overrides. Woody avatar seal
+(white-line plush avatar in a cowboy hat + "Woody" on red) is stamped beside the signature.
 Text should be Traditional Chinese (ChenYuluoyan handwriting font
 lacks many Simplified glyphs); missing glyphs are reported.
 Fonts are looked up in ~/workspace/fonts-src (dev machine) or
@@ -81,12 +81,12 @@ def main():
         center(line, y, chen, 50,
                (200, 30, 30) if i >= 2 else (20, 20, 20), sw=1)
         y += 78
-    sig = f"— Buzz · {date.replace('-', '.')}"
+    sig = f"— Woody · {date.replace('-', '.')}"
     sf28 = ImageFont.truetype(wenkai, 28)
     d.text((238 - d.textlength(sig, font=sf28) / 2, 690), sig,
            font=sf28, fill=(90, 90, 90))  # left of centre, seal sits right
-    # Buzz avatar seal beside the signature (motifs.draw_seal)
-    motifs.draw_seal(d, 392, 656, 84, ImageFont.truetype(wenkai, 22))
+    # Woody avatar seal beside the signature (motifs.draw_seal)
+    motifs.draw_seal(d, 392, 656, 84, ImageFont.truetype(wenkai, 20))
 
     cards = os.path.join(ROOT, "cards")
     os.makedirs(cards, exist_ok=True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Procedural line-art motifs for Buzz daily cards.
+"""Procedural line-art motifs for Woody daily cards.
 
 Each motif draws inside a ~200x150 box centred at (cx, cy).
 Black strokes (width>=5 so they survive 4-colour e-ink dithering)
@@ -214,7 +214,7 @@ def lantern(d, cx, cy):
 
 
 def bee(d, cx, cy):
-    """Buzz the bee — the house avatar."""
+    """A bee — busy, sweet (kept from the old name)."""
     d.ellipse([cx - 58, cy - 6, cx + 30, cy + 58], outline=INK, width=W)  # body
     for x in (-34, -12, 10):  # stripes
         d.arc([cx + x - 16, cy - 6, cx + x + 16, cy + 58], 270, 90,
@@ -234,51 +234,61 @@ def bee(d, cx, cy):
 
 
 def draw_seal(d, x, y, size, font):
-    """Buzz's signature seal: white-line avatar + "Buzz" on red.
+    """Woody's signature seal: white-line avatar + "Woody" on red.
 
-    Avatar = cream plush round little person (Buzz's current avatar):
+    Avatar = cream plush round little person (Woody's current avatar):
     hooded one-piece round body, pale face plate, two bean eyes, small
-    smile arc, blush dots. Strokes >=5px so it survives 4-colour
-    e-ink at seal size. `font` is a PIL font (~size*0.26) for "Buzz".
+    smile arc, blush dots — plus a cowboy hat for Woody （胡迪）.
+    Strokes >=5px so it survives 4-colour e-ink at seal size.
+    `font` is a PIL font (~size*0.24) for "Woody".
     """
     s = size / 84.0
     cx = x + size / 2
     d.rounded_rectangle([x, y, x + size, y + size], 10 * s, fill=RED)
     w = max(4, round(5 * s))
     white = (255, 255, 255)
-    # hooded round body: tall blob, wider belly
-    d.rounded_rectangle([cx - 23 * s, y + 7 * s, cx + 23 * s, y + 57 * s],
-                        21 * s, outline=white, width=w)
+    # hooded round body: tall blob, wider belly (shifted down for the hat)
+    d.rounded_rectangle([cx - 22 * s, y + 14 * s, cx + 22 * s, y + 56 * s],
+                        20 * s, outline=white, width=w)
     # little arms at the sides
-    d.arc([cx - 30 * s, y + 30 * s, cx - 14 * s, y + 52 * s],
+    d.arc([cx - 29 * s, y + 34 * s, cx - 14 * s, y + 54 * s],
           100, 260, fill=white, width=w)
-    d.arc([cx + 14 * s, y + 30 * s, cx + 30 * s, y + 52 * s],
+    d.arc([cx + 14 * s, y + 34 * s, cx + 29 * s, y + 54 * s],
           -80, 80, fill=white, width=w)
+    # cowboy hat: rounded crown + wide flat brim (ellipse, front arc)
+    d.arc([cx - 13 * s, y + 1 * s, cx + 13 * s, y + 17 * s],
+          180, 360, fill=white, width=w)                      # crown top
+    d.line([(cx - 13 * s, y + 9 * s), (cx - 13 * s, y + 13 * s)],
+           fill=white, width=w)                               # crown sides
+    d.line([(cx + 13 * s, y + 9 * s), (cx + 13 * s, y + 13 * s)],
+           fill=white, width=w)
+    d.ellipse([cx - 29 * s, y + 8 * s, cx + 29 * s, y + 20 * s],
+              outline=white, width=w)                         # brim
     # face plate
-    d.rounded_rectangle([cx - 16 * s, y + 13 * s, cx + 16 * s, y + 38 * s],
-                        10 * s, outline=white, width=w)
+    d.rounded_rectangle([cx - 15 * s, y + 20 * s, cx + 15 * s, y + 42 * s],
+                        9 * s, outline=white, width=w)
     # bean eyes
-    for dx in (-8, 8):
+    for dx in (-7.5, 7.5):
         r = 2.8 * s
-        d.ellipse([cx + dx * s - r, y + 24 * s - r,
-                   cx + dx * s + r, y + 24 * s + r], fill=white)
+        d.ellipse([cx + dx * s - r, y + 29 * s - r,
+                   cx + dx * s + r, y + 29 * s + r], fill=white)
     # smile arc
-    d.arc([cx - 6 * s, y + 22 * s, cx + 6 * s, y + 34 * s],
+    d.arc([cx - 6 * s, y + 28 * s, cx + 6 * s, y + 40 * s],
           35, 145, fill=white, width=max(3, round(3.5 * s)))
     # blush: two short dash clusters under the eyes
-    for dx in (-11.5, 11.5):
+    for dx in (-11, 11):
         r = 1.9 * s
-        d.ellipse([cx + dx * s - r, y + 30 * s - r,
-                   cx + dx * s + r, y + 30 * s + r], fill=white)
+        d.ellipse([cx + dx * s - r, y + 35 * s - r,
+                   cx + dx * s + r, y + 35 * s + r], fill=white)
     # stubby feet
-    d.line([(cx - 13 * s, y + 57 * s), (cx - 13 * s, y + 60 * s)],
+    d.line([(cx - 12 * s, y + 56 * s), (cx - 12 * s, y + 59 * s)],
            fill=white, width=w)
-    d.line([(cx + 13 * s, y + 57 * s), (cx + 13 * s, y + 60 * s)],
+    d.line([(cx + 12 * s, y + 56 * s), (cx + 12 * s, y + 59 * s)],
            fill=white, width=w)
-    # "Buzz" under the avatar
-    t = "Buzz"
+    # "Woody" under the avatar
+    t = "Woody"
     tw = d.textlength(t, font=font)
-    d.text((x + (size - tw) / 2, y + 58 * s), t, font=font,
+    d.text((x + (size - tw) / 2, y + 60 * s), t, font=font,
            fill=white, stroke_width=1, stroke_fill=white)
 
 
