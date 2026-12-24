@@ -234,42 +234,51 @@ def bee(d, cx, cy):
 
 
 def draw_seal(d, x, y, size, font):
-    """Buzz's signature seal: white-line bee （嗡嗡） + 布茲 on red.
+    """Buzz's signature seal: white-line avatar + 布茲 on red.
 
-    Bee = round striped body, two wings, antennae with knob tips;
-    strokes >=5px so the face survives 4-colour e-ink. `font` is a
-    PIL font (~size*0.24) for the two characters under the bee.
+    Avatar = cream plush round little person (Buzz's current avatar):
+    hooded one-piece round body, pale face plate, two bean eyes, small
+    smile arc, blush dots. Strokes >=5px so it survives 4-colour
+    e-ink at seal size. `font` is a PIL font (~size*0.24) for 布茲.
     """
     s = size / 84.0
-    cx, cy = x + size / 2, y + 35 * s
+    cx = x + size / 2
     d.rounded_rectangle([x, y, x + size, y + size], 10 * s, fill=RED)
     w = max(4, round(5 * s))
     white = (255, 255, 255)
-    # wings
-    d.ellipse([cx - 34 * s, cy - 26 * s, cx - 6 * s, cy - 6 * s],
-              outline=white, width=w)
-    d.ellipse([cx + 6 * s, cy - 26 * s, cx + 34 * s, cy - 6 * s],
-              outline=white, width=w)
-    # antennae with knob tips
-    d.line([(cx - 6 * s, cy - 14 * s), (cx - 12 * s, cy - 30 * s)],
+    # hooded round body: tall blob, wider belly
+    d.rounded_rectangle([cx - 23 * s, y + 7 * s, cx + 23 * s, y + 57 * s],
+                        21 * s, outline=white, width=w)
+    # little arms at the sides
+    d.arc([cx - 30 * s, y + 30 * s, cx - 14 * s, y + 52 * s],
+          100, 260, fill=white, width=w)
+    d.arc([cx + 14 * s, y + 30 * s, cx + 30 * s, y + 52 * s],
+          -80, 80, fill=white, width=w)
+    # face plate
+    d.rounded_rectangle([cx - 16 * s, y + 13 * s, cx + 16 * s, y + 38 * s],
+                        10 * s, outline=white, width=w)
+    # bean eyes
+    for dx in (-8, 8):
+        r = 2.8 * s
+        d.ellipse([cx + dx * s - r, y + 24 * s - r,
+                   cx + dx * s + r, y + 24 * s + r], fill=white)
+    # smile arc
+    d.arc([cx - 6 * s, y + 22 * s, cx + 6 * s, y + 34 * s],
+          35, 145, fill=white, width=max(3, round(3.5 * s)))
+    # blush: two short dash clusters under the eyes
+    for dx in (-11.5, 11.5):
+        r = 1.9 * s
+        d.ellipse([cx + dx * s - r, y + 30 * s - r,
+                   cx + dx * s + r, y + 30 * s + r], fill=white)
+    # stubby feet
+    d.line([(cx - 13 * s, y + 57 * s), (cx - 13 * s, y + 60 * s)],
            fill=white, width=w)
-    d.line([(cx + 6 * s, cy - 14 * s), (cx + 12 * s, cy - 30 * s)],
+    d.line([(cx + 13 * s, y + 57 * s), (cx + 13 * s, y + 60 * s)],
            fill=white, width=w)
-    for dx in (-13, 13):
-        r = 4 * s
-        d.ellipse([cx + dx * s - r, cy - 32 * s - r,
-                   cx + dx * s + r, cy - 32 * s + r], fill=white)
-    # round body + stripes
-    d.ellipse([cx - 24 * s, cy - 14 * s, cx + 24 * s, cy + 28 * s],
-              outline=white, width=w)
-    for dy in (2, 14):
-        half = math.sqrt(max(0.0, 24 ** 2 - ((dy - 7) / 0.875) ** 2)) * s * 0.9
-        d.line([(cx - half, cy + dy * s), (cx + half, cy + dy * s)],
-               fill=white, width=w)
-    # 布茲 under the bee
+    # 布茲 under the avatar
     t = "布茲"
     tw = d.textlength(t, font=font)
-    d.text((x + (size - tw) / 2, y + 55 * s), t, font=font,
+    d.text((x + (size - tw) / 2, y + 60 * s), t, font=font,
            fill=white, stroke_width=1, stroke_fill=white)
 
 
