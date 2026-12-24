@@ -3,8 +3,8 @@
 
 Usage: make_card.py [--motif NAME] YYYY-MM-DD "line1" ["line2" ...]
 A line-art motif (tools/motifs.py) is picked by keyword match on the
-text, else rotated by date; --motif overrides. A red seal （布茲）
-is stamped beside the signature.
+text, else rotated by date; --motif overrides. Buzz's bee seal
+(white-line bee + 布茲 on red) is stamped beside the signature.
 Text should be Traditional Chinese (ChenYuluoyan handwriting font
 lacks many Simplified glyphs); missing glyphs are reported.
 Fonts are looked up in ~/workspace/fonts-src (dev machine) or
@@ -83,17 +83,10 @@ def main():
         y += 78
     sig = f"— Buzz · {date.replace('-', '.')}"
     sf28 = ImageFont.truetype(wenkai, 28)
-    d.text((250 - d.textlength(sig, font=sf28) / 2, 690), sig,
+    d.text((238 - d.textlength(sig, font=sf28) / 2, 690), sig,
            font=sf28, fill=(90, 90, 90))  # left of centre, seal sits right
-    # red seal （白文印） beside the signature: 布 / 茲 stacked, white on red
-    sx, sy, ss = 404, 668, 58
-    d.rounded_rectangle([sx, sy, sx + ss, sy + ss], 7, fill=(200, 30, 30))
-    sf = ImageFont.truetype(wenkai, 24)
-    for i, ch in enumerate("布茲"):
-        w = d.textlength(ch, font=sf)
-        d.text((sx + (ss - w) / 2, sy + 3 + i * 27), ch, font=sf,
-               fill=(255, 255, 255), stroke_width=1,
-               stroke_fill=(255, 255, 255))
+    # Buzz's bee seal beside the signature (motifs.draw_seal)
+    motifs.draw_seal(d, 392, 656, 84, ImageFont.truetype(wenkai, 20))
 
     cards = os.path.join(ROOT, "cards")
     os.makedirs(cards, exist_ok=True)

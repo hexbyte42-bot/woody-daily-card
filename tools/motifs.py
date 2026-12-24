@@ -233,6 +233,46 @@ def bee(d, cx, cy):
         _dot(d, cx + x, cy + y, 4, INK)
 
 
+def draw_seal(d, x, y, size, font):
+    """Buzz's signature seal: white-line bee （嗡嗡） + 布茲 on red.
+
+    Bee = round striped body, two wings, antennae with knob tips;
+    strokes >=5px so the face survives 4-colour e-ink. `font` is a
+    PIL font (~size*0.24) for the two characters under the bee.
+    """
+    s = size / 84.0
+    cx, cy = x + size / 2, y + 35 * s
+    d.rounded_rectangle([x, y, x + size, y + size], 10 * s, fill=RED)
+    w = max(4, round(5 * s))
+    white = (255, 255, 255)
+    # wings
+    d.ellipse([cx - 34 * s, cy - 26 * s, cx - 6 * s, cy - 6 * s],
+              outline=white, width=w)
+    d.ellipse([cx + 6 * s, cy - 26 * s, cx + 34 * s, cy - 6 * s],
+              outline=white, width=w)
+    # antennae with knob tips
+    d.line([(cx - 6 * s, cy - 14 * s), (cx - 12 * s, cy - 30 * s)],
+           fill=white, width=w)
+    d.line([(cx + 6 * s, cy - 14 * s), (cx + 12 * s, cy - 30 * s)],
+           fill=white, width=w)
+    for dx in (-13, 13):
+        r = 4 * s
+        d.ellipse([cx + dx * s - r, cy - 32 * s - r,
+                   cx + dx * s + r, cy - 32 * s + r], fill=white)
+    # round body + stripes
+    d.ellipse([cx - 24 * s, cy - 14 * s, cx + 24 * s, cy + 28 * s],
+              outline=white, width=w)
+    for dy in (2, 14):
+        half = math.sqrt(max(0.0, 24 ** 2 - ((dy - 7) / 0.875) ** 2)) * s * 0.9
+        d.line([(cx - half, cy + dy * s), (cx + half, cy + dy * s)],
+               fill=white, width=w)
+    # 布茲 under the bee
+    t = "布茲"
+    tw = d.textlength(t, font=font)
+    d.text((x + (size - tw) / 2, y + 55 * s), t, font=font,
+           fill=white, stroke_width=1, stroke_fill=white)
+
+
 MOTIFS = {
     "cat": cat, "moon": moon_stars, "plane": paper_plane,
     "lighthouse": lighthouse, "whale": whale, "balloon": balloon,
