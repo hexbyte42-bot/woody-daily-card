@@ -536,28 +536,91 @@ def tangyuan(d, cx, cy):
     _star(d, cx + 84, cy - 44, 10, RED)
 
 
+def _quad_curve(p0, p1, p2, steps=10):
+    pts = []
+    for k in range(steps + 1):
+        t = k / steps
+        u = 1 - t
+        pts.append((u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+                    u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]))
+    return pts
+
+
+def _closed_bspline(ctrl, steps=8):
+    out = []
+    n = len(ctrl)
+    for i in range(n):
+        p0, p1, p2 = ctrl[(i - 1) % n], ctrl[i], ctrl[(i + 1) % n]
+        a = ((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2)
+        b = ((p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2)
+        out.extend(_quad_curve(a, p1, b, steps)[:-1])
+    return out
+
+
 def mooncake(d, cx, cy):
-    d.ellipse([cx - 62, cy - 62, cx + 62, cy + 62], outline=INK, width=W)
-    for i in range(12):  # scalloped rim
-        ang = i * math.pi / 6
-        _dot(d, cx + 62 * math.cos(ang), cy + 62 * math.sin(ang), 7, YEL)
-    d.ellipse([cx - 38, cy - 38, cx + 38, cy + 38], outline=RED, width=5)
-    _star(d, cx, cy, 22, RED)
-    _dot(d, cx, cy, 6, YEL)
-    _star(d, cx - 84, cy - 62, 11)
-    _star(d, cx + 86, cy + 40, 10, RED)
+    # 12-petal scalloped golden crust (outer black petals + inner yellow mask)
+    ring_r, r_out, r_in = 52, 18, 12
+    centers = [(cx + ring_r * math.cos(i * math.pi / 6),
+                cy + ring_r * math.sin(i * math.pi / 6)) for i in range(12)]
+    for px, py in centers:
+        _dot(d, px, py, r_out, INK)
+    _dot(d, cx, cy, 56, YEL)
+    for px, py in centers:
+        _dot(d, px, py, r_in, YEL)
+    # inner embossed medallion: white face + red traditional frame + "月"
+    d.ellipse([cx - 44, cy - 44, cx + 44, cy + 44],
+              fill=WHITE, outline=INK, width=5)
+    d.rounded_rectangle([cx - 26, cy - 26, cx + 26, cy + 26],
+                        6, outline=RED, width=4)
+    _line(d, [(cx - 10, cy - 15), (cx - 10, cy + 4), (cx - 14, cy + 15)],
+          fill=RED, w=5)
+    _line(d, [(cx - 10, cy - 15), (cx + 12, cy - 15),
+              (cx + 12, cy + 15), (cx + 6, cy + 12)], fill=RED, w=5)
+    _line(d, [(cx - 9, cy - 5), (cx + 11, cy - 5)], fill=RED, w=5)
+    _line(d, [(cx - 9, cy + 4), (cx + 11, cy + 4)], fill=RED, w=5)
+    _star(d, cx - 82, cy - 58, 11, YEL)
+    _star(d, cx + 84, cy + 42, 10, RED)
+    _dot(d, cx + 78, cy - 52, 4, INK)
 
 
 def zongzi(d, cx, cy):
-    d.polygon([(cx, cy - 72), (cx - 62, cy + 44), (cx + 62, cy + 44)],
-              outline=INK, width=W)
-    _line(d, [(cx - 40, cy + 4), (cx + 40, cy + 4)], fill=RED)
-    _line(d, [(cx - 24, cy - 30), (cx + 24, cy - 30)], fill=RED, w=5)
-    _dot(d, cx, cy + 22, 8, YEL)
-    d.arc([cx - 16, cy - 92, cx + 22, cy - 58], 200, 340,
-          fill=INK, width=5)  # leaf tip curl
-    for x in (cx - 78, cx - 26, cx + 26):
-        d.arc([x, cy + 56, x + 48, cy + 80], 180, 360, fill=INK, width=5)
+    # red hanging loop at top (tucks behind the body)
+    d.ellipse([cx - 12, cy - 82, cx + 12, cy - 50], outline=RED, width=5)
+    # protruding steamed reed-leaf tip behind the right flank
+    leaf_top = _quad_curve((cx + 24, cy + 4), (cx + 56, cy - 22),
+                           (cx + 84, cy - 20), 10)
+    leaf_bot = _quad_curve((cx + 84, cy - 20), (cx + 72, cy + 16),
+                           (cx + 46, cy + 30), 10)
+    leaf_poly = leaf_top + leaf_bot[1:]
+    d.polygon(leaf_poly, fill=YEL)
+    d.line(leaf_poly + [leaf_poly[0], leaf_poly[1]],
+           fill=INK, width=5, joint="curve")
+    _line(d, _quad_curve((cx + 38, cy + 10), (cx + 60, cy - 4),
+                         (cx + 77, cy - 15), 6), fill=INK, w=4)
+    # plump rounded-triangle body (C1 smooth closed B-spline)
+    ctrl = [(cx, cy - 74), (cx + 34, cy - 8), (cx + 78, cy + 52),
+            (cx, cy + 56), (cx - 78, cy + 52), (cx - 34, cy - 8)]
+    poly = _closed_bspline(ctrl, steps=8)
+    d.polygon(poly, fill=WHITE)
+    # diagonal leaf-overlap fold + reed veins
+    _line(d, _quad_curve(poly[46], (cx + 6, cy - 14), poly[15], 8),
+          fill=INK, w=5)
+    _line(d, [(cx - 34, cy + 18), (cx - 18, cy + 30)], fill=YEL, w=4)
+    _line(d, [(cx - 42, cy + 30), (cx - 26, cy + 42)], fill=YEL, w=4)
+    d.line(poly + [poly[0], poly[1]], fill=INK, width=W, joint="curve")
+    # criss-cross red binding twine anchored on the body edge
+    _line(d, [poly[11], poly[31]], fill=RED, w=6)
+    _line(d, [poly[45], poly[25]], fill=RED, w=6)
+    # centre knot + two dangling string ends
+    kx, ky = cx, cy + 20
+    _dot(d, kx, ky, 7, RED)
+    _line(d, _quad_curve((kx, ky), (kx - 8, ky + 10), (kx - 13, cy + 38), 6),
+          fill=RED, w=5)
+    _line(d, _quad_curve((kx, ky), (kx + 9, ky + 9), (kx + 15, cy + 36), 6),
+          fill=RED, w=5)
+    _line(d, [(cx - 56, cy + 68), (cx + 56, cy + 68)], fill=YEL, w=5)
+    _dot(d, cx - 74, cy - 42, 4, INK)
+    _star(d, cx - 78, cy + 12, 9, YEL)
 
 
 def qixi(d, cx, cy):
