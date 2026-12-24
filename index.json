@@ -9,6 +9,11 @@
     "motif": "christmas_tree",
     "weather": null,
     "festival": "平安夜",
+    "seal": {
+      "dx": 5.7,
+      "dy": 3.9,
+      "angle": -0.48
+    },
     "image": "cards/2026-12-24.png"
   },
   {

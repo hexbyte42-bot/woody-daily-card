@@ -11,8 +11,10 @@ lacks many Simplified glyphs); missing glyphs are reported.
 Fonts are looked up in ~/workspace/fonts-src (dev machine) or
 $BUZZ_FONT_DIR. Lines after the first two are rendered red.
 """
+import hashlib
 import json
 import os
+import random
 import sys
 
 from PIL import Image, ImageDraw, ImageFont
@@ -41,6 +43,30 @@ def missing_glyphs(font_file, text):
         return []
     cmap = TTFont(font_file).getBestCmap()
     return sorted({c for c in text if ord(c) not in cmap and not c.isspace()})
+
+
+def stamp_seal(motifs, wenkai, rng, angle, size=84):
+    """Render the seal on a transparent layer, rotate it a touch and
+    roughen the ink slightly, like a real hand stamp. Supersampled 3x
+    so rotation/downscale stays crisp on e-ink."""
+    ss = 3
+    layer = Image.new("RGBA", (size * ss, size * ss), (0, 0, 0, 0))
+    motifs.draw_seal(ImageDraw.Draw(layer), 0, 0, size * ss,
+                     ImageFont.truetype(wenkai, 20 * ss))
+    # uneven ink: multiply alpha by a few soft random blotches
+    alpha = layer.getchannel("A")
+    blotch = Image.new("L", layer.size, 255)
+    bd = ImageDraw.Draw(blotch)
+    for _ in range(14):
+        r = rng.uniform(18, 55) * ss
+        x, y = rng.uniform(0, size * ss), rng.uniform(0, size * ss)
+        bd.ellipse([x - r, y - r, x + r, y + r],
+                   fill=rng.randint(228, 252))
+    from PIL import ImageChops
+    layer.putalpha(ImageChops.multiply(alpha, blotch))
+    layer = layer.rotate(angle, resample=Image.BICUBIC, expand=True)
+    return layer.resize((layer.width // ss, layer.height // ss),
+                        Image.LANCZOS)
 
 
 def main():
@@ -92,16 +118,26 @@ def main():
         y += 78
     sig = f"— Woody · {date.replace('-', '.')}"
     sf28 = ImageFont.truetype(wenkai, 28)
-    d.text((238 - d.textlength(sig, font=sf28) / 2, 690), sig,
-           font=sf28, fill=(90, 90, 90))  # left of centre, seal sits right
-    # Woody avatar seal beside the signature (motifs.draw_seal)
-    motifs.draw_seal(d, 392, 656, 84, ImageFont.truetype(wenkai, 20))
+    d.text((196 - d.textlength(sig, font=sf28) / 2, 690), sig,
+           font=sf28, fill=(90, 90, 90))  # well left; seal stamped right
+    # Woody avatar seal, hand-stamped: date-seeded position jitter and
+    # slight rotation, so each day lands a little differently but
+    # regenerating the same date reproduces the same stamp.
+    rng = random.Random(int(hashlib.sha256(date.encode()).hexdigest(), 16))
+    dx, dy = rng.uniform(-10, 10), rng.uniform(-8, 8)
+    angle = rng.uniform(-3, 3)
+    seal = stamp_seal(motifs, wenkai, rng, angle)
+    cx, cy = 466 + dx, 698 + dy
+    img.paste(seal, (round(cx - seal.width / 2), round(cy - seal.height / 2)),
+              seal)
+    seal_meta = {"dx": round(dx, 1), "dy": round(dy, 1),
+                 "angle": round(angle, 2)}
 
     cards = os.path.join(ROOT, "cards")
     os.makedirs(cards, exist_ok=True)
     img.save(os.path.join(cards, f"{date}.png"))
     meta = {"date": date, "text": lines, "motif": motif_name,
-            "weather": weather, "festival": festival,
+            "weather": weather, "festival": festival, "seal": seal_meta,
             "image": f"cards/{date}.png"}
     with open(os.path.join(cards, f"{date}.json"), "w") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
