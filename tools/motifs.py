@@ -36,20 +36,25 @@ def _star(d, x, y, r, fill=YEL):
 
 
 def cat(d, cx, cy):
-    # sitting cat silhouette outline + tail
-    d.ellipse([cx - 42, cy - 8, cx + 42, cy + 62], outline=INK, width=W)  # body
-    d.ellipse([cx - 34, cy - 62, cx + 34, cy + 4], outline=INK, width=W)   # head
-    _line(d, [(cx - 30, cy - 48), (cx - 38, cy - 78), (cx - 8, cy - 60)])   # ears
-    _line(d, [(cx + 30, cy - 48), (cx + 38, cy - 78), (cx + 8, cy - 60)])
+    d.arc([cx + 30, cy + 6, cx + 92, cy + 66], 300, 130, fill=INK, width=W)
+    d.ellipse([cx - 42, cy - 8, cx + 42, cy + 62],
+              fill=WHITE, outline=INK, width=W)  # body behind head
+    # ears behind head so bases tuck cleanly
+    for s in (-1, 1):
+        ear = [(cx + s * 32, cy - 44), (cx + s * 38, cy - 78),
+               (cx + s * 6, cy - 58)]
+        d.polygon(ear, fill=WHITE)
+        _line(d, ear)
+    d.ellipse([cx - 34, cy - 62, cx + 34, cy + 4],
+              fill=WHITE, outline=INK, width=W)  # head masks overlaps
     _dot(d, cx - 14, cy - 32, 4, INK)
     _dot(d, cx + 14, cy - 32, 4, INK)
-    d.arc([cx - 10, cy - 26, cx, cy - 14], 0, 180, fill=INK, width=4)      # mouth
+    d.arc([cx - 10, cy - 26, cx, cy - 14], 0, 180, fill=INK, width=4)
     d.arc([cx, cy - 26, cx + 10, cy - 14], 0, 180, fill=INK, width=4)
-    for s in (-1, 1):                                                       # whiskers
+    for s in (-1, 1):
         _line(d, [(cx + s * 26, cy - 24), (cx + s * 52, cy - 30)], w=4)
         _line(d, [(cx + s * 26, cy - 16), (cx + s * 52, cy - 12)], w=4)
-    d.arc([cx + 30, cy + 6, cx + 92, cy + 66], 300, 130, fill=INK, width=W)  # tail
-    _dot(d, cx, cy + 2, 6, RED)                                             # collar bell
+    _dot(d, cx, cy + 4, 6, RED)  # collar bell
 
 
 def moon_stars(d, cx, cy):
@@ -88,18 +93,25 @@ def lighthouse(d, cx, cy):
 
 
 def whale(d, cx, cy):
-    d.arc([cx - 84, cy - 44, cx + 66, cy + 56], 150, 30, fill=INK, width=W)
-    _line(d, [(cx + 62, cy - 18), (cx + 92, cy - 48), (cx + 88, cy - 6),
-              (cx + 66, cy + 8)])  # tail
-    _line(d, [(cx - 80, cy + 22), (cx - 30, cy + 40), (cx + 40, cy + 34),
-              (cx + 66, cy + 8)])
-    _dot(d, cx - 52, cy - 2, 5, INK)
-    d.arc([cx - 72, cy - 2, cx - 44, cy + 22], 10, 130, fill=INK, width=4)  # smile
-    _line(d, [(cx - 6, cy + 30), (cx + 16, cy + 52), (cx + 34, cy + 30)])   # fin
-    for dx, dy in [(-30, -58), (-8, -72), (14, -58)]:                       # spout
-        _dot(d, cx + dx, cy + dy, 5, RED if dx == -8 else YEL)
+    # spout arcs + droplets
+    d.arc([cx - 38, cy - 64, cx - 12, cy - 20], 180, 270, fill=YEL, width=5)
+    d.arc([cx - 12, cy - 64, cx + 14, cy - 20], 270, 360, fill=YEL, width=5)
+    for dx, dy, col in [(-38, -60, YEL), (-12, -74, RED), (14, -60, YEL)]:
+        _dot(d, cx + dx, cy + dy, 5, col)
+    # body arc + tail + belly
+    d.arc([cx - 84, cy - 42, cx + 62, cy + 54], 160, 345, fill=INK, width=W)
+    _line(d, [(cx + 59, cy - 6), (cx + 90, cy - 36), (cx + 86, cy + 2),
+              (cx + 62, cy + 12)])
+    _line(d, [(cx - 80, cy + 22), (cx - 30, cy + 38), (cx + 34, cy + 34),
+              (cx + 62, cy + 12)])
+    _dot(d, cx - 52, cy + 2, 5, INK)
+    d.arc([cx - 70, cy + 2, cx - 44, cy + 24], 10, 135, fill=INK, width=4)
+    # pectoral fin masked over belly line, clear of waves below
+    fin = [(cx - 4, cy + 26), (cx + 12, cy + 48), (cx + 26, cy + 26)]
+    d.polygon(fin, fill=WHITE)
+    _line(d, fin)
     for x in (cx - 70, cx - 14, cx + 42):
-        d.arc([x, cy + 52, x + 46, cy + 74], 180, 360, fill=INK, width=5)
+        d.arc([x, cy + 62, x + 46, cy + 84], 180, 360, fill=INK, width=5)
 
 
 def balloon(d, cx, cy):
@@ -171,14 +183,22 @@ def firefly_jar(d, cx, cy):
 
 
 def telescope(d, cx, cy):
-    _line(d, [(cx - 70, cy + 34), (cx + 52, cy - 52)], w=16)  # tube body hint
-    d.polygon([(cx - 78, cy + 22), (cx + 40, cy - 66), (cx + 62, cy - 40),
-               (cx - 56, cy + 46)], outline=INK, width=W)
-    _line(d, [(cx + 40, cy - 66), (cx + 62, cy - 40)], fill=RED)
-    _line(d, [(cx - 78, cy + 22), (cx - 56, cy + 46)], fill=YEL)
-    _line(d, [(cx - 16, cy + 8), (cx - 44, cy + 72)])   # tripod
-    _line(d, [(cx - 16, cy + 8), (cx + 16, cy + 72)])
-    _line(d, [(cx - 16, cy + 8), (cx - 8, cy + 72)], w=4)
+    # tripod behind the tube
+    _line(d, [(cx - 10, cy + 6), (cx - 44, cy + 72)], w=5)
+    _line(d, [(cx - 10, cy + 6), (cx + 24, cy + 72)], w=5)
+    _line(d, [(cx - 10, cy + 6), (cx - 10, cy + 68)], w=4)
+    # eyepiece stub
+    _line(d, [(cx - 66, cy + 36), (cx - 78, cy + 45)], fill=INK, w=10)
+    # clean white tapered tube + color collar bands + crisp black frame
+    pts = [(cx - 73, cy + 27), (cx + 38, cy - 64),
+           (cx + 58, cy - 36), (cx - 59, cy + 45)]
+    d.polygon(pts, fill=WHITE)
+    _line(d, [(cx - 45, cy + 4), (cx - 30, cy + 25)], fill=YEL, w=6)
+    _line(d, [(cx + 18, cy - 48), (cx + 37, cy - 21)], fill=RED, w=6)
+    d.line(pts + [pts[0]], fill=INK, width=W, joint="curve")
+    for px, py in pts:
+        _dot(d, px, py, W / 2, INK)
+    _dot(d, cx - 10, cy + 8, 6, INK)  # mount clamp
     _star(d, cx + 76, cy - 66, 13)
     _star(d, cx - 74, cy - 52, 10, RED)
     _dot(d, cx + 34, cy - 78, 4, INK)
@@ -220,26 +240,23 @@ def lantern(d, cx, cy):
 
 def bee(d, cx, cy):
     """A bee — busy, sweet (kept from the old name)."""
-    _line(d, [(cx - 58, cy + 26), (cx - 82, cy + 34)])                      # sting
+    _line(d, [(cx - 58, cy + 26), (cx - 82, cy + 34)])
     d.ellipse([cx - 44, cy - 56, cx + 8, cy - 8],
-              fill=WHITE, outline=INK, width=5)                            # wings
+              fill=WHITE, outline=INK, width=5)
     d.ellipse([cx - 6, cy - 62, cx + 40, cy - 16],
               fill=WHITE, outline=INK, width=5)
-    d.ellipse([cx - 58, cy - 6, cx + 30, cy + 58],
-              fill=WHITE, outline=INK, width=W)                            # body
-    # stripes inset 4px top/bottom so the 9px stroke ends inside the
-    # silhouette instead of poking out; the third stripe sits at x=4
-    # (not 10) because at x=10 its arc escapes the body's right curve
-    for x in (-34, -12, 4):
-        d.arc([cx + x - 16, cy - 2, cx + x + 16, cy + 54], 270, 90,
+    # white body -> inset yellow stripes -> black outline on top
+    body = [cx - 58, cy - 6, cx + 30, cy + 58]
+    d.ellipse(body, fill=WHITE)
+    for x in (-34, -12, 10):
+        d.arc([cx + x - 16, cy - 1, cx + x + 16, cy + 53], 270, 90,
               fill=YEL, width=9)
-    # then redraw the black silhouette over the stripe ends
-    d.ellipse([cx - 58, cy - 6, cx + 30, cy + 58], outline=INK, width=W)
+    d.ellipse(body, outline=INK, width=W)
     d.ellipse([cx + 22, cy - 16, cx + 72, cy + 34],
-              fill=WHITE, outline=INK, width=W)                            # head
+              fill=WHITE, outline=INK, width=W)
     _dot(d, cx + 54, cy + 2, 5, INK)
     d.arc([cx + 40, cy + 6, cx + 64, cy + 26], 15, 140, fill=INK, width=4)
-    _line(d, [(cx + 44, cy - 14), (cx + 36, cy - 38)])                     # antennae
+    _line(d, [(cx + 44, cy - 14), (cx + 36, cy - 38)])
     _line(d, [(cx + 58, cy - 14), (cx + 62, cy - 38)])
     _dot(d, cx + 36, cy - 40, 6, RED)
     _dot(d, cx + 62, cy - 40, 6, RED)
@@ -376,19 +393,15 @@ def pick_motif(date_str, text):
 # ---------- weather motifs ----------
 
 def _cloud(d, cx, cy, s=1.0):
-    """Puffy cloud centred at (cx, cy), scale s. White-filled first so
-    whatever is behind it (the partly-cloudy sun) is occluded."""
-    d.ellipse([cx - 70 * s, cy - 26 * s, cx - 6 * s, cy + 38 * s], fill=WHITE)
-    d.ellipse([cx - 44 * s, cy - 52 * s, cx + 30 * s, cy + 22 * s], fill=WHITE)
-    d.ellipse([cx + 4 * s, cy - 34 * s, cx + 74 * s, cy + 36 * s], fill=WHITE)
-    d.rectangle([cx - 38 * s, cy, cx + 40 * s, cy + 38 * s], fill=WHITE)
-    d.arc([cx - 70 * s, cy - 26 * s, cx - 6 * s, cy + 38 * s],
-          90, 270, fill=INK, width=W)
-    d.arc([cx - 44 * s, cy - 52 * s, cx + 30 * s, cy + 22 * s],
-          180, 360, fill=INK, width=W)
-    d.arc([cx + 4 * s, cy - 34 * s, cx + 74 * s, cy + 36 * s],
-          270, 90, fill=INK, width=W)
-    _line(d, [(cx - 38 * s, cy + 38 * s), (cx + 40 * s, cy + 38 * s)])
+    """Seamless cloud via outer-black / inner-white mask (occludes bg)."""
+    puffs = [(-38, 8, 30), (-6, -12, 38), (34, 6, 32)]
+    for dx, dy, r in puffs:
+        _dot(d, cx + dx * s, cy + dy * s, r * s, INK)
+    d.rectangle([cx - 38 * s, cy + 6 * s, cx + 34 * s, cy + 38 * s], fill=INK)
+    for dx, dy, r in puffs:
+        _dot(d, cx + dx * s, cy + dy * s, r * s - W, WHITE)
+    d.rectangle([cx - 38 * s, cy + 8 * s, cx + 34 * s, cy + 38 * s - W],
+                fill=WHITE)
 
 
 def sunny(d, cx, cy):
@@ -444,13 +457,24 @@ def snow(d, cx, cy):
 
 
 def wind(d, cx, cy):
-    for y, x0, x1, col in [(-44, -84, 30, INK), (-8, -70, 52, RED),
-                           (28, -84, 18, INK), (60, -50, 44, YEL)]:
-        _line(d, [(cx + x0, cy + y), (cx + x1, cy + y)], fill=col, w=6)
-        d.arc([cx + x1 - 8, cy + y - 26, cx + x1 + 44, cy + y + 26],
-              270, 130, fill=col, width=6)
-    for x, y in [(-70, -70), (66, -58), (78, 44)]:
-        _dot(d, cx + x, cy + y, 5, YEL if x > 0 else RED)
+    # (y, x0, x1, radius, curl_up, color): arc meets line tangentially
+    for y, x0, x1, r, up, col in [
+        (-28, -76, 12, 20, True, INK),
+        (2, -84, 58, 22, True, RED),
+        (26, -74, 44, 20, False, INK),
+        (48, -56, -2, 16, False, YEL),
+    ]:
+        _line(d, [(cx + x0, cy + y), (cx + x1, cy + y)], fill=col, w=W)
+        if up:
+            box = [cx + x1 - r, cy + y + W / 2 - 2 * r,
+                   cx + x1 + r, cy + y + W / 2]
+            d.arc(box, 170, 90, fill=col, width=W)
+        else:
+            box = [cx + x1 - r, cy + y - W / 2,
+                   cx + x1 + r, cy + y - W / 2 + 2 * r]
+            d.arc(box, 270, 190, fill=col, width=W)
+    for x, y, col in [(-64, -56, RED), (78, -50, YEL), (76, 52, YEL)]:
+        _dot(d, cx + x, cy + y, 5, col)
 
 
 def fog(d, cx, cy):
@@ -473,17 +497,20 @@ def thunder(d, cx, cy):
 # ---------- festival motifs ----------
 
 def christmas_tree(d, cx, cy):
-    _star(d, cx, cy - 82, 15, YEL)
-    for i, (hw, top, bot) in enumerate([(34, -66, -22), (52, -38, 12),
-                                        (70, -6, 46)]):
-        d.polygon([(cx, cy + top), (cx - hw, cy + bot), (cx + hw, cy + bot)],
-                  outline=INK, width=W)
-    _line(d, [(cx - 12, cy + 46), (cx - 12, cy + 68)])
-    _line(d, [(cx + 12, cy + 46), (cx + 12, cy + 68)])
+    _line(d, [(cx - 12, cy + 44), (cx - 12, cy + 68)])
+    _line(d, [(cx + 12, cy + 44), (cx + 12, cy + 68)])
     _line(d, [(cx - 34, cy + 68), (cx + 34, cy + 68)], fill=RED)
-    for x, y, col in [(-16, -34, RED), (14, -22, YEL), (-28, 2, YEL),
-                      (26, 14, RED), (0, 28, RED), (-44, 32, RED),
-                      (46, 36, YEL)]:
+    # bottom-to-top white fill so upper tiers mask lower apexes
+    for hw, top, bot in [(70, -6, 46), (52, -38, 12), (34, -66, -22)]:
+        pts = [(cx, cy + top), (cx - hw, cy + bot), (cx + hw, cy + bot)]
+        d.polygon(pts, fill=WHITE)
+        d.line(pts + [pts[0]], fill=INK, width=W, joint="curve")
+        for px, py in pts:
+            _dot(d, px, py, W / 2, INK)
+    _star(d, cx, cy - 76, 15, YEL)
+    for x, y, col in [(-10, -34, RED), (12, -28, YEL),
+                      (-22, 0, YEL), (18, 2, RED),
+                      (-38, 32, RED), (0, 28, RED), (38, 32, YEL)]:
         _dot(d, cx + x, cy + y, 7, col)
     for x, y in [(-84, -52), (84, -64), (-78, 30), (80, 8)]:
         _dot(d, cx + x, cy + y, 4, INK)
@@ -503,34 +530,35 @@ def fireworks(d, cx, cy):
 
 
 def firecracker(d, cx, cy):
-    _line(d, [(cx, cy - 84), (cx, cy + 62)])
-    for i in range(6):
-        y = cy - 70 + i * 22
+    d.ellipse([cx - 10, cy - 84, cx + 10, cy - 64], outline=RED, width=5)
+    _line(d, [(cx, cy - 64), (cx, cy + 56)], fill=INK, w=5)
+    # 5 pairs of angled red capsules (black outer + red inner round-cap)
+    for i in range(5):
+        y = cy - 52 + i * 22
         for s in (-1, 1):
-            d.rounded_rectangle([cx + s * 34 - 15, y, cx + s * 34 + 15, y + 17],
-                                6, fill=RED, outline=INK, width=4)
-            _line(d, [(cx, y + 8), (cx + s * 20, y + 8)], w=4)
-    _star(d, cx - 78, cy - 58, 11, YEL)
-    _star(d, cx + 78, cy + 30, 10, YEL)
-    _dot(d, cx + 72, cy - 70, 5, RED)
-    _dot(d, cx - 74, cy + 52, 5, RED)
+            _line(d, [(cx, y + 3), (cx + s * 14, y)], fill=INK, w=4)
+            seg = [(cx + s * 16, y), (cx + s * 42, y + 8)]
+            _line(d, seg, fill=INK, w=16)
+            _line(d, seg, fill=RED, w=8)
+    _star(d, cx, cy + 68, 12, YEL)
+    _dot(d, cx, cy + 68, 5, RED)
+    _star(d, cx - 78, cy - 54, 11, YEL)
+    _star(d, cx + 78, cy + 26, 10, YEL)
+    _dot(d, cx + 72, cy - 66, 5, RED)
+    _dot(d, cx - 74, cy + 48, 5, RED)
 
 
 def tangyuan(d, cx, cy):
-    # bowl bottom at cy+82 (arc bbox centre stays on the cy+43 rim),
-    # so the red line at cy+84 reads as the tray under the bowl
-    # instead of a stripe cutting across inside it
-    d.arc([cx - 76, cy + 4, cx + 76, cy + 82], 0, 180, fill=INK, width=W)
-    _line(d, [(cx - 76, cy + 43), (cx + 76, cy + 43)])
-    _line(d, [(cx - 34, cy + 84), (cx + 34, cy + 84)], fill=RED)
-    for x, y in [(-40, 22), (0, 12), (40, 22)]:
-        # white fill masks the bowl rim behind each ball, so the rim
-        # line never slices through a tangyuan
-        d.ellipse([cx + x - 24, cy + y - 24, cx + x + 24, cy + y + 24],
+    d.arc([cx - 76, cy - 2, cx + 76, cy + 82], 0, 180, fill=INK, width=W)
+    _line(d, [(cx - 73, cy + 40), (cx + 73, cy + 40)])
+    _line(d, [(cx - 34, cy + 86), (cx + 34, cy + 86)], fill=RED)
+    # outer two first, center ball in front; white fill masks bowl rim
+    for x, y in [(-38, 26), (38, 26), (0, 18)]:
+        d.ellipse([cx + x - 22, cy + y - 22, cx + x + 22, cy + y + 22],
                   fill=WHITE, outline=INK, width=W)
         _dot(d, cx + x, cy + y - 4, 5, RED)
     for x in (-30, 0, 30):  # steam
-        d.arc([cx + x - 12, cy - 58, cx + x + 12, cy - 18],
+        d.arc([cx + x - 12, cy - 56, cx + x + 12, cy - 18],
               270, 90, fill=YEL, width=5)
     _star(d, cx - 84, cy - 44, 10)
     _star(d, cx + 84, cy - 44, 10, RED)
@@ -645,15 +673,18 @@ def qixi(d, cx, cy):
 
 
 def cake(d, cx, cy):
-    d.rectangle([cx - 66, cy + 6, cx + 66, cy + 58], outline=INK, width=W)
-    d.rectangle([cx - 46, cy - 34, cx + 46, cy + 6], outline=INK, width=W)
-    for x in (-66, -44, -22, 0, 22, 44):  # icing drips
-        d.arc([cx + x, cy + 2, cx + x + 22, cy + 26], 0, 180,
-              fill=RED, width=5)
-    for x in (-28, 0, 28):  # candles
+    for x in (-28, 0, 28):  # candles behind top rim
         _line(d, [(cx + x, cy - 34), (cx + x, cy - 58)], fill=YEL, w=7)
-        _dot(d, cx + x, cy - 68, 8, RED)
-    _line(d, [(cx - 82, cy + 58), (cx + 82, cy + 58)], fill=RED)
+        _dot(d, cx + x, cy - 68, 7, RED)
+    d.rectangle([cx - 66, cy + 6, cx + 66, cy + 58], fill=WHITE)
+    # icing drips tucked right under the lower tier's top black bar
+    for x in (-60, -36, -12, 12, 36):
+        d.arc([cx + x, cy - 2, cx + x + 24, cy + 22], 0, 180,
+              fill=RED, width=5)
+    d.rectangle([cx - 66, cy + 6, cx + 66, cy + 58], outline=INK, width=W)
+    d.rectangle([cx - 46, cy - 34, cx + 46, cy + 6],
+                fill=WHITE, outline=INK, width=W)
+    _line(d, [(cx - 82, cy + 60), (cx + 82, cy + 60)], fill=RED)
     _star(d, cx - 84, cy - 52, 10)
     _star(d, cx + 84, cy - 52, 10)
 

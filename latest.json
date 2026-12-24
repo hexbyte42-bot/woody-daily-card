@@ -13,11 +13,11 @@
     "dy": 3.9,
     "angle": -0.48
   },
-  "white_pct": 93.241,
-  "black_pct": 2.613,
+  "white_pct": 93.152,
+  "black_pct": 2.701,
   "red_pct": 1.705,
   "yellow_pct": 0.842,
-  "non_white_pct": 6.759,
-  "non_palette_pct": 1.599,
+  "non_white_pct": 6.848,
+  "non_palette_pct": 1.6,
   "image": "cards/2026-12-24.png"
 }
