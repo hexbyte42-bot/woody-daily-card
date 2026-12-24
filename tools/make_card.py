@@ -5,7 +5,7 @@ Usage: make_card.py [--motif NAME] [--weather W] YYYY-MM-DD "line1" [...]
 Motif priority: festival (fixed + lunar table) > --weather
 (sunny/cloudy/partly/rain/snow/wind/fog/thunder) > keyword match on
 the text > date rotation; --motif overrides everything. Woody avatar seal
-(white-line plush avatar in a cowboy hat + "Woody" on red) is stamped beside the signature.
+(white-line plush avatar in a cowboy hat + "Woody" on red) is stamped beside the date; no text signature.
 Text should be Traditional Chinese (ChenYuluoyan handwriting font
 lacks many Simplified glyphs); missing glyphs are reported.
 Fonts are looked up in ~/workspace/fonts-src (dev machine) or
@@ -116,10 +116,11 @@ def main():
         center(line, y, chen, 50,
                (200, 30, 30) if i >= 2 else (20, 20, 20), sw=1)
         y += 78
-    sig = f"— Woody · {date.replace('-', '.')}"
+    # date only, no text signature (the seal already carries "Woody");
+    # left-aligned with the yellow rule, seal stamped bottom-right
+    sig = date.replace('-', '.')
     sf28 = ImageFont.truetype(wenkai, 28)
-    d.text((196 - d.textlength(sig, font=sf28) / 2, 690), sig,
-           font=sf28, fill=(90, 90, 90))  # well left; seal stamped right
+    d.text((126, 690), sig, font=sf28, fill=(90, 90, 90))
     # Woody avatar seal, hand-stamped: date-seeded position jitter and
     # slight rotation, so each day lands a little differently but
     # regenerating the same date reproduces the same stamp.
