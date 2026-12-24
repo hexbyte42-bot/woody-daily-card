@@ -76,17 +76,42 @@ def stamp_seal(wenkai, rng, angle, size=84):
     d = ImageDraw.Draw(layer)
     motifs.draw_seal(d, 0, 0, size * ss,
                      ImageFont.truetype(wenkai, 20 * ss))
+    # keep the ageing off the face: eyes / smile / blush live inside
+    # the face plate (draw_seal: centre x, y 24..46 at the 84px
+    # baseline), so reject any speck or crack touching that box
+    # (scaled to `size`, padded a touch for the speck radius)
+    fx0, fx1 = size / 2 - 19 * size / 84, size / 2 + 19 * size / 84
+    fy0, fy1 = 22 * size / 84, 48 * size / 84
+
+    def hits_face(x, y):  # x, y in un-supersampled seal coords
+        return fx0 <= x <= fx1 and fy0 <= y <= fy1
+
     for _ in range(16):  # white specks where the ink missed
-        x = rng.uniform(5, size - 5) * ss
-        y = rng.uniform(5, size - 5) * ss
+        for _attempt in range(20):
+            x = rng.uniform(5, size - 5)
+            y = rng.uniform(5, size - 5)
+            if not hits_face(x, y):
+                break
+        else:
+            continue
         r = rng.uniform(0.6, 1.5) * ss
-        d.ellipse([x - r, y - r, x + r, y + r], fill=motifs.WHITE + (255,))
+        d.ellipse([x * ss - r, y * ss - r, x * ss + r, y * ss + r],
+                  fill=motifs.WHITE + (255,))
     for _ in range(4):  # hairline cracks
-        x = rng.uniform(8, size - 8) * ss
-        y = rng.uniform(8, size - 8) * ss
-        ang = rng.uniform(0, math.pi)
-        ln = rng.uniform(4, 9) * ss
-        d.line([(x, y), (x + ln * math.cos(ang), y + ln * math.sin(ang))],
+        for _attempt in range(20):
+            x = rng.uniform(8, size - 8)
+            y = rng.uniform(8, size - 8)
+            ang = rng.uniform(0, math.pi)
+            ln = rng.uniform(4, 9)
+            x2, y2 = x + ln * math.cos(ang), y + ln * math.sin(ang)
+            # sample along the segment so a crack can't clip a corner
+            # of the face box with both endpoints outside it
+            if not any(hits_face(x + (x2 - x) * t / 8,
+                                 y + (y2 - y) * t / 8) for t in range(9)):
+                break
+        else:
+            continue
+        d.line([(x * ss, y * ss), (x2 * ss, y2 * ss)],
                fill=motifs.WHITE + (255,), width=ss)
     layer = layer.rotate(angle, resample=Image.BICUBIC, expand=True)
     layer = layer.resize((layer.width // ss, layer.height // ss),
@@ -210,9 +235,8 @@ def main(argv=None):
             **stats, "image": f"cards/{date}.png"}
     with open(os.path.join(cards, f"{date}.json"), "w") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
-    with open(os.path.join(ROOT, "latest.json"), "w") as f:
-        json.dump(meta, f, ensure_ascii=False, indent=2)
-    # archive index for the site
+    # archive index for the site, newest date first; latest.json is
+    # always index[0], so regenerating an old date never clobbers it
     index = []
     for name in sorted(os.listdir(cards), reverse=True):
         if name.endswith(".json"):
@@ -220,6 +244,8 @@ def main(argv=None):
                 index.append(json.load(f))
     with open(os.path.join(ROOT, "index.json"), "w") as f:
         json.dump(index, f, ensure_ascii=False, indent=2)
+    with open(os.path.join(ROOT, "latest.json"), "w") as f:
+        json.dump(index[0], f, ensure_ascii=False, indent=2)
     print(f"wrote cards/{date}.png (motif={motif_name} "
           f"weather={args.weather} festival={festival}) + json, "
           f"latest.json, index.json ({len(index)} cards)")

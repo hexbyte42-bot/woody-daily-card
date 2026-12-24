@@ -1,16 +1,22 @@
 Package: nova-case
-Version: 0.12.0
+Version: 0.12.1
 Architecture: arm64
 Maintainer: Buzz <buzz@localhost>
 Section: APPLaunch
 Depends: libc6
+Recommends: curl | wget, fonts-dejavu-core
 Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
- GUI app v0.11.0 (zoom viewer V + Daily card + FXZC arrows) (unprivileged UI in /usr/bin, like zero-cellular):
- write + coupling scan modes, expert-locked params, dither preview
- with dual-dimension warnings, phase write screen with long-Esc
- abort, on-screen log with optional save. Bundles nova-write
- v0.6.2 protocol core (--events, SIGTERM field-off). Device access
- via declarative udev group rules + idempotent systemd overlay
- oneshot; no sudo/setuid. v0.8.2: packaging hardening (oneshot
- condition, postinst ordering, narrowed udev rules) + GUI
- /dev/spidev0.2 precheck (ENOENT/EACCES guidance).
+ GUI app v0.12.1 (WRITE DONE green only on D4 SW=9000, 68CA amber
+ LOW POWER, no-answer red FAILED; abort grace 2.8s + Stopping RF;
+ Preview Esc returns to origin; cap precheck spidev+gpiochip0+
+ ext_5v_out; daily nearest write + dual-source Daily fetch with
+ github.io mirror fallback; zoom viewer V, FXZC arrows)
+ (unprivileged UI in /usr/bin, like zero-cellular): write +
+ coupling scan modes, expert-locked params, dither preview with
+ dual-dimension warnings, phase write screen with long-Esc abort,
+ on-screen log with optional save. Bundles nova-write v0.6.4
+ protocol core (run()->Result so Chip/Power Drop always runs and
+ ext_5v_out turns off; WTX/Sparse/Feed abort checks; exact-size
+ image skips crop/resize; --nearest, --events, SIGTERM field-off;
+ APDU/PIN unchanged). Device access via declarative udev group
+ rules + idempotent systemd overlay oneshot; no sudo/setuid.

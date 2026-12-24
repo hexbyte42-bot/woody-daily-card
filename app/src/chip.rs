@@ -74,6 +74,10 @@ fn ms(n: u64) -> Duration {
 pub struct Chip<B: Bus> {
     pub(crate) bus: B,
     identity: u8,
+    /// Optional abort predicate polled while waiting for interrupts,
+    /// so a long WTX/FWT wait can be cut short by SIGTERM handling in
+    /// the caller instead of blocking until the full timeout.
+    abort_check: Option<fn() -> bool>,
     // Dropped after `bus`: releases the Cap power rail once the chip is closed.
     _guard: Option<Box<dyn Any + Send>>,
 }
@@ -96,12 +100,17 @@ impl<B: Bus> Chip<B> {
                 "unexpected IC identity 0x{identity:02X} (expected type bits 0x28): is the Cap CC1101 installed and powered?"
             )));
         }
-        Ok(Self { bus, identity, _guard: guard })
+        Ok(Self { bus, identity, abort_check: None, _guard: guard })
     }
 
     /// Raw value of register 0x3F: type in bits 7..3 (0x28 expected), revision in 2..0.
     pub fn ic_identity(&self) -> u8 {
         self.identity
+    }
+
+    /// Install an abort predicate checked in `wait_interrupt`.
+    pub fn set_abort_check(&mut self, f: fn() -> bool) {
+        self.abort_check = Some(f);
     }
 
     pub fn revision(&self) -> u8 {
@@ -205,6 +214,9 @@ impl<B: Bus> Chip<B> {
                 }
             }
             if Instant::now() >= deadline {
+                return seen;
+            }
+            if self.abort_check.map(|f| f()).unwrap_or(false) {
                 return seen;
             }
         }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.3 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.4 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //!
@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.3";
+const VERSION: &str = "0.6.4";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -118,6 +118,9 @@ struct IsoDep {
 }
 
 const FSC_TABLE: [usize; 9] = [16, 24, 32, 40, 48, 64, 96, 128, 256];
+/// Error string marking an abort inside apdu()/continue_chain();
+/// callers map it to exit code 130 (field already off).
+const ABORT_SENTINEL: &str = "__ABORTED__";
 
 #[derive(Debug, PartialEq)]
 struct Ats {
@@ -199,6 +202,14 @@ impl IsoDep {
         let mut timeout = self.fwt_ms.max(200) + 100;
         let mut idx = 0;
         loop {
+            if abort_requested() {
+                log.event(&format!("phase=aborted at={label}"));
+                log.line(&format!(
+                    "RESULT: ABORTED during {label} (SIGINT/SIGTERM) — turning RF field OFF"
+                ));
+                chip.field_off();
+                return Err(ABORT_SENTINEL.to_string());
+            }
             let last = idx + 1 == chunks.len();
             let mut pcb = 0x02 | self.block_num;
             if !last {
@@ -230,7 +241,7 @@ impl IsoDep {
                         let d2 = ex2.data.ok_or_else(|| {
                             format!("{label}: no answer after R(ACK) (irq {})", irq_str(ex2.irq))
                         })?;
-                        return self.continue_chain(chip, d2, response, timeout, label);
+                        return self.continue_chain(chip, log, d2, response, timeout, label);
                     }
                     if last {
                         return Ok(response);
@@ -253,7 +264,7 @@ impl IsoDep {
                     let d2 = ex2.data.ok_or_else(|| {
                         format!("{label}: no answer after WTX echo (irq {})", irq_str(ex2.irq))
                     })?;
-                    return self.continue_chain(chip, d2, response, timeout, label);
+                    return self.continue_chain(chip, log, d2, response, timeout, label);
                 }
                 _ => return Err(format!("{label}: unexpected PCB=0x{rpcb:02X}")),
             }
@@ -263,12 +274,23 @@ impl IsoDep {
     fn continue_chain<B: chip::Bus>(
         &mut self,
         chip: &mut Chip<B>,
+        log: &mut Log,
         mut frame: Vec<u8>,
         mut response: Vec<u8>,
         timeout: u64,
         label: &str,
     ) -> Result<Vec<u8>, String> {
         loop {
+            // WTX chains can spin for a long time; honour abort
+            // between frames (the transceive wait itself is also
+            // cut short via Chip::set_abort_check). The sentinel
+            // error is mapped to exit 130 by callers.
+            if abort_requested() {
+                log.event("phase=aborted at=wtx");
+                log.line("RESULT: ABORTED during WTX chain (SIGINT/SIGTERM) — turning RF field OFF");
+                chip.field_off();
+                return Err(ABORT_SENTINEL.to_string());
+            }
             if frame.is_empty() {
                 return Err(format!("{label}: empty frame in chain"));
             }
@@ -551,13 +573,19 @@ fn convert_image_file(path: &str, nearest: bool) -> Result<ConvertedImage, Strin
     if src_w == 0 || src_h == 0 {
         return Err(format!("--image {path}: empty image"));
     }
-    let (cx, cy, cw, ch) = crop_rect(src_w, src_h);
-    let cropped = img.crop_imm(cx, cy, cw, ch);
-    let resized = cropped.resize_exact(
-        IMAGE_W as u32,
-        IMAGE_H as u32,
-        image::imageops::FilterType::Lanczos3,
-    );
+    // Exact panel size: skip crop/resize entirely so a pre-rendered
+    // 552x768 card (daily card) reaches the palette mapping pixel-
+    // for-pixel instead of being Lanczos-resampled onto itself.
+    let resized = if src_w == IMAGE_W as u32 && src_h == IMAGE_H as u32 {
+        img
+    } else {
+        let (cx, cy, cw, ch) = crop_rect(src_w, src_h);
+        img.crop_imm(cx, cy, cw, ch).resize_exact(
+            IMAGE_W as u32,
+            IMAGE_H as u32,
+            image::imageops::FilterType::Lanczos3,
+        )
+    };
     let rgba = resized.to_rgba8();
     let mut pixels: Vec<[f32; 3]> = Vec::with_capacity(IMAGE_W * IMAGE_H);
     for px in rgba.pixels() {
@@ -619,7 +647,7 @@ struct Args {
     events: bool,
 }
 
-fn parse_args() -> Args {
+fn parse_args() -> Result<Args, i32> {
     let mut a = Args {
         spi: "/dev/spidev0.2".into(),
         no_power: false,
@@ -664,7 +692,7 @@ fn parse_args() -> Args {
                     Some(v) => a.image = Some(v.clone()),
                     None => {
                         eprintln!("--image needs a path (PNG/JPEG)");
-                        std::process::exit(2);
+                        return Err(2);
                     }
                 }
             }
@@ -674,7 +702,7 @@ fn parse_args() -> Args {
                     Some(v) => a.preview = Some(v.clone()),
                     None => {
                         eprintln!("--preview needs an output PNG path");
-                        std::process::exit(2);
+                        return Err(2);
                     }
                 }
             }
@@ -747,13 +775,13 @@ fn parse_args() -> Args {
                      --tx-driver writes TX_DRIVER reg 0x28 after init (default D0 = am_mod 13, d_res 0\n\
                      \x20 = minimum driver resistance = strongest carrier; experiment knob only)."
                 );
-                std::process::exit(0);
+                return Err(0);
             }
             other => eprintln!("unknown argument: {other} (try --help)"),
         }
         i += 1;
     }
-    a
+    Ok(a)
 }
 
 // ---------- coupling scan (--scan) ----------
@@ -769,8 +797,9 @@ fn parse_args() -> Args {
 /// Set by SIGINT/SIGTERM. The handler only sets the flag (async-signal
 /// safe); the main flow checks it at checkpoints (wake rounds, D3
 /// packets, 1 s ticks during precharge/hold, scan rounds) and then
-/// turns the RF field OFF before exiting, so an aborted write never
-/// leaves the carrier on (Gemini review P0, v0.6.2).
+/// turns the RF field OFF and returns Err(130) from run(), so
+/// Chip/Power Drop (ext_5v_out off) runs before main exits — an
+/// aborted/failed write never leaves carrier or 5V rail on.
 static ABORT: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_abort_signal(_sig: i32) {
     ABORT.store(true, Ordering::SeqCst);
@@ -784,8 +813,10 @@ fn install_abort_handlers() {
 fn abort_requested() -> bool {
     ABORT.load(Ordering::SeqCst)
 }
-/// Checkpoint: if abort was requested, field OFF + log + exit 130.
-fn check_abort<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log, phase: &str) {
+/// Checkpoint: if abort was requested, field OFF + log, then return
+/// Err(130). Never exits directly: returning lets Chip/Power Drop run
+/// (field off + ext_5v_out LED off + GPIO release) before main exits.
+fn check_abort<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log, phase: &str) -> Result<(), i32> {
     if abort_requested() {
         log.event(&format!("phase=aborted at={phase}"));
         log.line(&format!(
@@ -793,7 +824,27 @@ fn check_abort<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log, phase: &str) {
         ));
         chip.field_off();
         log.line("field OFF, done.");
-        std::process::exit(130);
+        return Err(130);
+    }
+    Ok(())
+}
+/// Abort-aware sleep in 200 ms steps (Sparse/Feed hold waits):
+/// returns Err(130) via check_abort as soon as abort is requested
+/// instead of sleeping through the whole interval.
+fn sleep_abortable<B: chip::Bus>(
+    chip: &mut Chip<B>,
+    log: &mut Log,
+    phase: &str,
+    dur: Duration,
+) -> Result<(), i32> {
+    let start = Instant::now();
+    loop {
+        check_abort(chip, log, phase)?;
+        let elapsed = start.elapsed();
+        if elapsed >= dur {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(200).min(dur - elapsed));
     }
 }
 /// Sleep `secs` in 200 ms ticks, emitting progress events each second
@@ -803,12 +854,12 @@ fn sleep_with_progress<B: chip::Bus>(
     log: &mut Log,
     phase: &str,
     secs: u64,
-) {
+) -> Result<(), i32> {
     let start = Instant::now();
     let total = Duration::from_secs(secs);
     let mut last_emit = u64::MAX;
     loop {
-        check_abort(chip, log, phase);
+        check_abort(chip, log, phase)?;
         let elapsed = start.elapsed();
         if elapsed >= total {
             break;
@@ -821,6 +872,7 @@ fn sleep_with_progress<B: chip::Bus>(
         sleep(Duration::from_millis(200).min(total - elapsed));
     }
     log.event(&format!("phase={phase} cur={secs} tot={secs}"));
+    Ok(())
 }
 
 /// am+pm combined score 0..=26 (each channel max 13).
@@ -931,8 +983,19 @@ fn run_scan<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log) {
 }
 
 fn main() {
+    // run() owns Chip/Power; it returns only after their Drop has
+    // run (field off, ext_5v_out off, GPIO released), so exiting
+    // here can no longer leave the Cap 5V rail on.
+    let code = match run() {
+        Ok(()) => 0,
+        Err(code) => code,
+    };
+    std::process::exit(code);
+}
+
+fn run() -> Result<(), i32> {
     install_abort_handlers();
-    let args = parse_args();
+    let args = parse_args()?;
     // --preview alone (no --write-test/--scan) is convert-only:
     // no log file, no hardware, so it works on any host pre-write.
     let preview_only = args.preview.is_some() && !args.write_test && !args.scan;
@@ -981,7 +1044,7 @@ fn main() {
             }
             Err(e) => {
                 log.line(&format!("FATAL {e}"));
-                std::process::exit(8);
+                return Err(8);
             }
         },
         None => (
@@ -996,7 +1059,7 @@ fn main() {
         Ok(v) => v,
         Err(e) => {
             log.line(&format!("FATAL image plan: {e}"));
-            std::process::exit(8);
+            return Err(8);
         }
     };
     log.line(&format!(
@@ -1030,12 +1093,12 @@ fn main() {
             )),
             Err(e) => {
                 log.line(&format!("FATAL {e}"));
-                std::process::exit(8);
+                return Err(8);
             }
         }
         if preview_only {
             log.line("RESULT: PREVIEW_OK — check the PNG, then write with: --write-test (same --image, same --nearest if used) at the best coupling spot, defaults precharge 30 s / hold sleep / 1 pass");
-            return;
+            return Ok(());
         }
     }
 
@@ -1050,7 +1113,7 @@ fn main() {
             Ok(c) => c,
             Err(e) => {
                 log.line(&format!("FATAL open: {e}"));
-                std::process::exit(1);
+                return Err(1);
             }
         }
     } else {
@@ -1059,10 +1122,11 @@ fn main() {
             Err(e) => {
                 log.line(&format!("FATAL open_cap: {} (kind={:?})", e.message, e.kind));
                 log.line("hints: Cap installed with power OFF then booted? SPI overlay loaded (sudo dtoverlay spi0-spidev2-gpio22-overlay)? run with sudo?");
-                std::process::exit(1);
+                return Err(1);
             }
         }
     };
+    chip.set_abort_check(abort_requested);
     log.line(&format!(
         "ST25R3916 identity=0x{:02X} revision={}",
         chip.ic_identity(),
@@ -1071,10 +1135,10 @@ fn main() {
     if let Err(e) = chip.init_nfc_a() {
         log.line(&format!("FATAL init_nfc_a: {}", e.message));
         log.line(&format!("regs: {}", chip.reg_dump()));
-        std::process::exit(2);
+        return Err(2);
     }
     log.line("NFC-A reader init done, field ON");
-    check_abort(&mut chip, &mut log, "init");
+    check_abort(&mut chip, &mut log, "init")?;
     // --tx-driver: write TX_DRIVER (0x28) after init. Layout (DS12484):
     // am_mod<7:4> = AM modulation index, d_res<3:0> = RFO driver
     // resistance. Init default 0xD0 = am_mod 13 (22%), d_res 0 =
@@ -1092,7 +1156,7 @@ fn main() {
     }
     if args.scan {
         run_scan(&mut chip, &mut log);
-        return;
+        return Ok(());
     }
 
     // --- phase 1: private wake scan, up to 90 s, 0x7A preferred ---
@@ -1102,7 +1166,7 @@ fn main() {
     let scan_start = Instant::now();
     let mut round = 0u32;
     while chosen.is_none() && scan_start.elapsed() < Duration::from_secs(90) {
-        check_abort(&mut chip, &mut log, "wake");
+        check_abort(&mut chip, &mut log, "wake")?;
         round += 1;
         log.event(&format!(
             "phase=wake cur={} tot=90",
@@ -1138,7 +1202,7 @@ fn main() {
             log.line("RESULT: WAKE_FAIL — nothing answered 0x7A/0x7D in 90s");
             log.line(&format!("regs: {}", chip.reg_dump()));
             chip.field_off();
-            std::process::exit(3);
+            return Err(3);
         }
     };
     log.line(&format!("RESULT: WAKE_OK chosen=0x{chosen:02X} after {round} rounds"));
@@ -1154,7 +1218,7 @@ fn main() {
             log.line(&format!("FATAL session wake 0x{chosen:02X} no answer, irq {}", irq_str(irq)));
             log.line(&format!("regs: {}", chip.reg_dump()));
             chip.field_off();
-            std::process::exit(4);
+            return Err(4);
         }
     }
     let (uid, sak) = match chip.anticollision_select() {
@@ -1163,7 +1227,7 @@ fn main() {
             log.line(&format!("FATAL anticollision/select: {e}"));
             log.line(&format!("regs: {}", chip.reg_dump()));
             chip.field_off();
-            std::process::exit(5);
+            return Err(5);
         }
     };
     log.line(&format!("selected: UID({})={} SAK=0x{sak:02X}", uid.len(), hex(&uid)));
@@ -1179,7 +1243,7 @@ fn main() {
             log.line(&format!("FATAL RATS no answer, irq {}", irq_str(ex.irq)));
             log.line(&format!("regs: {}", chip.reg_dump()));
             chip.field_off();
-            std::process::exit(6);
+            return Err(6);
         }
     };
     let parsed = parse_ats(&ats);
@@ -1214,10 +1278,12 @@ fn main() {
             match iso.apdu(&mut chip, &mut log, $apdu, $label) {
                 Ok(resp) => resp,
                 Err(e) => {
-                    log.line(&format!("FATAL {}: {e} — stopping, no retry", $label));
-                    log.line(&format!("regs: {}", chip.reg_dump()));
-                    chip.field_off();
-                    std::process::exit($code);
+                    if e != ABORT_SENTINEL {
+                        log.line(&format!("FATAL {}: {e} — stopping, no retry", $label));
+                        log.line(&format!("regs: {}", chip.reg_dump()));
+                        chip.field_off();
+                    }
+                    return Err(if e == ABORT_SENTINEL { 130 } else { $code });
                 }
             }
         };
@@ -1232,7 +1298,7 @@ fn main() {
     if sw != 0x9000 {
         log.line("RESULT: D1_FAIL — stopping before any write");
         chip.field_off();
-        std::process::exit(7);
+        return Err(7);
     }
     parse_tlv(&mut log, &resp[..resp.len() - 2]);
     log.line("RESULT: D1_OK");
@@ -1251,10 +1317,13 @@ fn main() {
         let resp = match iso.apdu(&mut chip, &mut log, &pin_apdu, "PIN") {
             Ok(r) => r,
             Err(e) => {
+                if e == ABORT_SENTINEL {
+                    return Err(130);
+                }
                 log.line(&format!("FATAL PIN: {e} — stopping, PIN not resent"));
                 log.line(&format!("regs: {}", chip.reg_dump()));
                 chip.field_off();
-                std::process::exit(9);
+                return Err(9);
             }
         };
         let sw = sw_of(&resp).unwrap_or(0);
@@ -1262,7 +1331,7 @@ fn main() {
         if sw != 0x9000 {
             log.line("RESULT: PIN_FAIL — stopping, no retry");
             chip.field_off();
-            std::process::exit(9);
+            return Err(9);
         }
         log.line("APDU D8 again after PIN");
         let resp = apdu_or_stop!(&d8_apdu, "D8-after-PIN", 9);
@@ -1271,21 +1340,21 @@ fn main() {
         if sw != 0x9000 {
             log.line("RESULT: D8_FAIL after PIN — stopping before any write");
             chip.field_off();
-            std::process::exit(9);
+            return Err(9);
         }
     } else if sw != 0x9000 {
         log.line("RESULT: D8_FAIL — stopping before any write");
         chip.field_off();
-        std::process::exit(9);
+        return Err(9);
     }
     log.line("RESULT: AUTH_OK");
-    check_abort(&mut chip, &mut log, "auth");
+    check_abort(&mut chip, &mut log, "auth")?;
 
     if !args.write_test {
         log.line("RESULT: DRY_RUN_OK — wake/D1/D8/PIN all passed; no image sent (rerun with --write-test to write)");
         chip.field_off();
         log.line("field OFF, done. Please send back this whole log file.");
-        return;
+        return Ok(());
     }
 
     // --- precharge ---
@@ -1294,7 +1363,7 @@ fn main() {
             "precharge: holding field {} s before D3 (keep the case still)",
             args.precharge_secs
         ));
-        sleep_with_progress(&mut chip, &mut log, "chg", args.precharge_secs);
+        sleep_with_progress(&mut chip, &mut log, "chg", args.precharge_secs)?;
     }
 
     // --- D3 image upload ---
@@ -1302,7 +1371,7 @@ fn main() {
     log.event(&format!("phase=send cur=0 tot={}", packets.len()));
     let d3_start = Instant::now();
     for (i, pkt) in packets.iter().enumerate() {
-        check_abort(&mut chip, &mut log, "send");
+        check_abort(&mut chip, &mut log, "send")?;
         let label = format!("D3[{}/{}]", i + 1, packets.len());
         let resp = apdu_or_stop!(pkt, &label, 10);
         let sw = sw_of(&resp).unwrap_or(0);
@@ -1314,7 +1383,7 @@ fn main() {
             ));
             log.line(&format!("regs: {}", chip.reg_dump()));
             chip.field_off();
-            std::process::exit(10);
+            return Err(10);
         }
         if (i + 1) % 20 == 0 || i + 1 == packets.len() {
             log.line(&format!(
@@ -1340,7 +1409,7 @@ fn main() {
     let d4_apdu = [0xF0, 0xD4, 0x85, args.d4_byte, 0x00];
     let mut d4_note = String::new();
     for pass in 1..=args.passes {
-        check_abort(&mut chip, &mut log, "d4");
+        check_abort(&mut chip, &mut log, "d4")?;
         log.event(&format!("phase=d4 cur={pass} tot={}", args.passes));
         log.line(&format!(
             "refresh pass {pass}/{}: APDU D4 {} (byte4=0x{:02X}); keep the case perfectly still now",
@@ -1361,6 +1430,9 @@ fn main() {
                     pass_abnormal = true;
                 }
             }
+            Err(e) if e == ABORT_SENTINEL => {
+                return Err(130);
+            }
             Err(e) => {
                 // D4 may already be executing; never resend within a pass.
                 log.line(&format!("pass {pass} D4 no answer ({e}); NOT resending, holding field anyway"));
@@ -1375,7 +1447,7 @@ fn main() {
         match args.hold {
             HoldMode::Sleep => {
                 log.line("hold mode=sleep: silent 20 s, no DE (keep still)");
-                sleep_with_progress(&mut chip, &mut log, "hold", 20);
+                sleep_with_progress(&mut chip, &mut log, "hold", 20)?;
                 log.line("hold done (sleep)");
             }
             HoldMode::Sparse => {
@@ -1391,12 +1463,12 @@ fn main() {
                 let mut tick = 0u32;
                 let mut answered = 0u32;
                 while hold_start.elapsed() < Duration::from_secs(25) {
-                    check_abort(&mut chip, &mut log, "hold");
+                    check_abort(&mut chip, &mut log, "hold")?;
                     log.event(&format!(
                         "phase=hold cur={} tot=25",
                         hold_start.elapsed().as_secs()
                     ));
-                    sleep(Duration::from_secs(2));
+                    sleep_abortable(&mut chip, &mut log, "hold", Duration::from_secs(2))?;
                     tick += 1;
                     match iso.apdu(&mut chip, &mut log, &[0xF0, 0xDE, 0x00, 0x00, 0x01], "DE") {
                         Ok(resp) => {
@@ -1414,6 +1486,7 @@ fn main() {
                                 hex(&resp)
                             ));
                         }
+                        Err(e) if e == ABORT_SENTINEL => return Err(130),
                         Err(e) => {
                             log.line(&format!(
                                 "  hold t={:.1}s DE#{tick}: no answer ({e})",
@@ -1431,12 +1504,12 @@ fn main() {
                 let mut answered = 0u32;
                 let mut consecutive_fail = 0u32;
                 while hold_start.elapsed() < Duration::from_secs(25) {
-                    check_abort(&mut chip, &mut log, "hold");
+                    check_abort(&mut chip, &mut log, "hold")?;
                     log.event(&format!(
                         "phase=hold cur={} tot=25",
-                        hold_start.elapsed().as_secs()
+                        hold_start.elapsed().as_secs().min(25)
                     ));
-                    sleep(Duration::from_millis(500));
+                    sleep_abortable(&mut chip, &mut log, "hold", Duration::from_millis(500))?;
                     tick += 1;
                     match iso.apdu(&mut chip, &mut log, &[0xF0, 0xDE, 0x00, 0x00, 0x01], "DE") {
                         Ok(resp) => {
@@ -1450,6 +1523,7 @@ fn main() {
                                 ));
                             }
                         }
+                        Err(e) if e == ABORT_SENTINEL => return Err(130),
                         Err(e) => {
                             consecutive_fail += 1;
                             log.line(&format!(
@@ -1481,6 +1555,7 @@ fn main() {
         "RESULT: WRITE_DONE ({d4_note}); success is judged by the picture on the case vs the preview/expected image"
     ));
     log.line("field OFF, done. Please send back this whole log file and a photo of the case screen.");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1629,6 +1704,23 @@ mod tests {
         write_preview_png(&c.codes, preview.to_str().unwrap()).unwrap();
         let reopened = image::ImageReader::open(&preview).unwrap().decode().unwrap();
         assert_eq!((reopened.width(), reopened.height()), (552, 768));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_exact_panel_size_skips_resample() {
+        // 552x768 with a single red pixel: nearest mapping must keep
+        // exactly one red code (Lanczos resampling would spread it).
+        let dir = std::env::temp_dir().join(format!("nova-write-exact-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("exact.png");
+        let mut img = image::RgbImage::from_pixel(552, 768, image::Rgb(PALETTE_RGB[1]));
+        img.put_pixel(100, 200, image::Rgb(PALETTE_RGB[3]));
+        img.save_with_format(&src, image::ImageFormat::Png).unwrap();
+        let c = convert_image_file(src.to_str().unwrap(), true).unwrap();
+        let counts = code_counts(&c.codes);
+        assert_eq!(counts[3], 1, "red count {}", counts[3]);
+        assert_eq!(c.codes[200 * IMAGE_W + 100], 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.12.0 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.12.1 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.3 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.4 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.12.1: Rust-review fixes — WRITE_DONE only green on D4 SW=9000
+//! (68CA = amber LOW POWER, no-answer = red FAILED), abort grace
+//! 2.8 s with Stopping RF screen, Preview Esc returns to its origin,
+//! full-log long-Esc flips to phase view, bold/regular measure split,
+//! cap precheck covers spidev+gpiochip0+ext_5v_out, temp-file cleanup,
+//! scan Write (WARN) label. Bundled nova-write v0.6.4: run()->Result
+//! so Chip/Power Drop always runs (5V off), abort checks in WTX and
+//! Sparse/Feed waits, exact-size images skip crop/resize.
 //! v0.12.0: daily card writes with nova-write --nearest (CIELAB
 //! nearest, no dither — flat artwork stays flat, Preview/zoom show
 //! the same nearest result; ordinary images keep Atkinson); Daily
@@ -48,7 +56,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.12.0";
+const VERSION: &str = "0.12.1";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -791,12 +799,26 @@ fn run_fetcher(
     let out_path = std::env::temp_dir().join(format!("nova-daily-out-{}-{stamp}", std::process::id()));
     let err_path = std::env::temp_dir().join(format!("nova-daily-err-{}-{stamp}", std::process::id()));
     let out_f = std::fs::File::create(&out_path)?;
-    let err_f = std::fs::File::create(&err_path)?;
-    let mut child = Command::new(prog)
+    let err_f = match std::fs::File::create(&err_path) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(e);
+        }
+    };
+    let mut child = match Command::new(prog)
         .args(args)
         .stdout(Stdio::from(out_f))
         .stderr(Stdio::from(err_f))
-        .spawn()?;
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            let _ = std::fs::remove_file(&err_path);
+            return Err(e);
+        }
+    };
     let status = loop {
         match child.try_wait()? {
             Some(s) => break s,
@@ -867,10 +889,7 @@ fn http_get(
     let target: &str = match dest {
         Some(d) => d,
         None => {
-            tmp = std::env::temp_dir()
-                .join(format!("nova-daily-body-{}", std::process::id()))
-                .to_string_lossy()
-                .to_string();
+            tmp = wget_temp_path();
             &tmp
         }
     };
@@ -882,11 +901,11 @@ fn http_get(
         target.into(),
         url.into(),
     ];
-    match run_fetcher("wget", &args, cancel) {
+    let result = match run_fetcher("wget", &args, cancel) {
         Ok((exit, _, stderr)) => {
             if cancel.load(Ordering::Relaxed) {
-                return Err(DailyError::Cancelled);
-            }
+                Err(DailyError::Cancelled)
+            } else {
             match exit {
                 Some(0) => {
                     if dest.is_some() {
@@ -914,9 +933,25 @@ fn http_get(
                 ))),
                 None => Err(DailyError::Io("wget killed by signal".into())),
             }
+            }
         }
         Err(e) => Err(DailyError::Io(format!("no curl/wget available: {e}"))),
+    };
+    if dest.is_none() {
+        // Memory-mode wget body temp: delete on success and error.
+        let _ = std::fs::remove_file(target);
     }
+    result
+}
+fn wget_temp_path() -> String {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    std::env::temp_dir()
+        .join(format!("nova-daily-body-{}-{stamp}", std::process::id()))
+        .to_string_lossy()
+        .to_string()
 }
 
 struct DailyOutcome {
@@ -1553,7 +1588,7 @@ fn nova_write_bin() -> String {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for name in ["nova-write", "nova-write-v0.6.3", "nova-write-v0.6.2"] {
+            for name in ["nova-write", "nova-write-v0.6.4", "nova-write-v0.6.3"] {
                 let cand = dir.join(name);
                 if cand.exists() {
                     return cand.to_string_lossy().to_string();
@@ -1730,8 +1765,20 @@ fn preview_args(image: &ImageChoice, preview_path: &str) -> Vec<String> {
     args.push("/dev/null".into());
     args
 }
+fn preview_temp_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("nova-case-preview-{}.png", std::process::id()))
+}
 fn make_preview(image: &ImageChoice) -> Result<PreviewData, String> {
-    let preview_path = std::env::temp_dir().join("nova-case-preview.png");
+    let preview_path = preview_temp_path();
+    let result = make_preview_inner(image, &preview_path);
+    // PID-scoped temp PNG is read fully inside; never leave it behind.
+    let _ = std::fs::remove_file(&preview_path);
+    result
+}
+fn make_preview_inner(
+    image: &ImageChoice,
+    preview_path: &std::path::Path,
+) -> Result<PreviewData, String> {
     let args = preview_args(image, &preview_path.to_string_lossy());
     let out = Command::new(nova_write_bin())
         .args(&args)
@@ -1740,7 +1787,7 @@ fn make_preview(image: &ImageChoice) -> Result<PreviewData, String> {
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     let stats = parse_stats(&text)
         .ok_or_else(|| text.lines().last().unwrap_or("preview failed").to_string())?;
-    let img = image::open(&preview_path)
+    let img = image::open(preview_path)
         .map_err(|e| format!("preview png: {e}"))?
         .to_rgb8();
     let (pw, ph) = letterbox_fit(
@@ -1881,7 +1928,7 @@ fn draw_zoom(fb: &mut Fb, app: &App) {
     }
     // Status pill top-right: zoom % of source + rotation.
     let label = format!("{:.0}%  {}deg", sc * 100.0, z.rot as u32 * 90);
-    let bw = text_w(&label) + 10;
+    let bw = text_w(&label, true) + 10;
     fb.round_rect(W as i32 - bw - 4, 4, bw, 15, 4, TOPBAR_BG);
     fb.round_frame(W as i32 - bw - 4, 4, bw, 15, 4, CARD_BORDER);
     fb.text_bold(W as i32 - bw + 1, 6, &label, ACCENT);
@@ -1897,8 +1944,16 @@ const BOT_Y: i32 = 148;
 const CARD_Y: i32 = 27;
 const CARD_H: i32 = 116; // bottom = 143, >=5px content padding kept
 
-fn text_w(s: &str) -> i32 {
-    measure(s, true)
+/// Measure at body size in the weight actually drawn. (Was: always
+/// bold, so regular-weight segments were over-measured and joined
+/// lines drifted right / right-aligned text sat too far left.)
+fn text_w(s: &str, bold: bool) -> i32 {
+    measure(s, bold)
+}
+/// Cumulative x offsets for the Preview D3 line segments
+/// ("D3 " regular, "103p" bold, tail regular, grade bold).
+fn d3_line_offsets(head_w: i32, pkt_w: i32, tail_w: i32) -> (i32, i32, i32) {
+    (head_w, head_w + pkt_w, head_w + pkt_w + tail_w)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1907,7 +1962,7 @@ enum NfcStatus {
     NoSpi,
     RfOn,
 }
-/// Live topbar status: spidev missing/no-access -> !SPI, RF field on
+/// Live topbar status: any cap node missing/no-access -> !CAP, RF on
 /// during scan/write -> RF ON, otherwise ready NFC. Demo override:
 /// NOVA_SPI_STATE=missing|noaccess|ready.
 fn nfc_status(rf_on: bool) -> NfcStatus {
@@ -1919,9 +1974,10 @@ fn nfc_status(rf_on: bool) -> NfcStatus {
     if std::env::var_os("NOVA_FB").is_some() {
         return if rf_on { NfcStatus::RfOn } else { NfcStatus::Ready };
     }
-    match std::fs::OpenOptions::new().read(true).write(true).open("/dev/spidev0.2") {
-        Ok(_) => if rf_on { NfcStatus::RfOn } else { NfcStatus::Ready },
-        Err(_) => NfcStatus::NoSpi,
+    // Same node list as cap_precheck: spidev + gpiochip0 + ext_5v_out.
+    match cap_precheck() {
+        CapCheck::Ok => if rf_on { NfcStatus::RfOn } else { NfcStatus::Ready },
+        _ => NfcStatus::NoSpi,
     }
 }
 
@@ -1937,30 +1993,30 @@ fn topbar_rf(fb: &mut Fb, crumb: &str, lab: bool, rf_on: bool) {
     fb.rect(0, TOP_H, W as i32, 1, DIVIDER);
     fb.text_bold(6, 5, crumb, ACCENT);
     let clk = clock_hhmm();
-    let clk_x = W as i32 - text_w(&clk) - 6;
+    let clk_x = W as i32 - text_w(&clk, true) - 6;
     fb.text_bold(clk_x, 5, &clk, TEXT_PRI);
     let mut rx = clk_x - 8;
     match nfc_status(rf_on) {
         NfcStatus::Ready => {
-            rx -= text_w("NFC");
+            rx -= text_w("NFC", true);
             fb.text_bold(rx, 5, "NFC", ACCENT);
         }
         NfcStatus::RfOn => {
-            let bw = text_w("RF ON") + 8;
+            let bw = text_w("RF ON", true) + 8;
             rx -= bw;
             fb.round_rect(rx, 3, bw, 16, 4, ACCENT);
             fb.text_bold(rx + 4, 5, "RF ON", ACCENT_DARK);
         }
         NfcStatus::NoSpi => {
-            let bw = text_w("!SPI") + 8;
+            let bw = text_w("!CAP", true) + 8;
             rx -= bw;
             fb.round_rect(rx, 3, bw, 16, 4, RED);
-            fb.text_bold(rx + 4, 5, "!SPI", WHITE);
+            fb.text_bold(rx + 4, 5, "!CAP", WHITE);
         }
     }
     if lab {
         let label = "!LAB";
-        let bw = text_w(label) + 8;
+        let bw = text_w(label, true) + 8;
         rx -= bw + 6;
         fb.round_rect(rx, 3, bw, 16, 4, AMBER);
         fb.text_bold(rx + 4, 5, label, BLACK);
@@ -1976,8 +2032,8 @@ fn bottombar_dim(fb: &mut Fb, chips: &[(&str, &str)], dim_first: bool) {
     let mut x = 4;
     for (i, (key, label)) in chips.iter().enumerate() {
         let dim = dim_first && i == 0;
-        let kw = text_w(key) + 8;
-        if x + kw + 3 + text_w(label) > W as i32 - 2 {
+        let kw = text_w(key, true) + 8;
+        if x + kw + 3 + text_w(label, false) > W as i32 - 2 {
             break;
         }
         fb.round_rect(x, BOT_Y + 4, kw, 14, 3, if dim { CARD_BG } else { CARD_SEL });
@@ -1988,7 +2044,7 @@ fn bottombar_dim(fb: &mut Fb, chips: &[(&str, &str)], dim_first: bool) {
         }
         x += kw + 3;
         fb.text(x, BOT_Y + 5, label, if dim { TEXT_DIM } else { TEXT_SEC });
-        x += text_w(label) + 8;
+        x += text_w(label, false) + 8;
     }
 }
 
@@ -2000,12 +2056,13 @@ fn section(fb: &mut Fb, x: i32, y: i32, s: &str) {
     fb.text(x, y, s, TEXT_DIM);
 }
 fn chip(fb: &mut Fb, x: i32, y: i32, s: &str, col: u16) -> i32 {
-    let w = text_w(s) + 10;
+    let w = text_w(s, false) + 10;
     fb.round_frame(x, y, w, 15, 4, col);
     fb.text(x + 5, y + 2, s, col);
     w
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Screen {
     Home,
     Images,
@@ -2023,6 +2080,8 @@ struct App {
     advanced_unlocked: bool,
     advanced_confirm: bool,
     preview: Option<PreviewData>,
+    /// Screen Preview was entered from; Esc returns there.
+    preview_from: Screen,
     zoom: ZoomView,
     preview_key: String,
     preview_err: Option<String>,
@@ -2162,7 +2221,7 @@ impl App {
                 fb.text(14, y, &fit_middle(&img.label, 196), TEXT_SEC);
             }
             let tag = format!("[{}]", trunc_end(&img.source, 10));
-            fb.text(302 - text_w(&tag), y, &tag, TEXT_DIM);
+            fb.text(302 - text_w(&tag, false), y, &tag, TEXT_DIM);
         }
         // 2px scrollbar
         let total = self.images.len().max(1);
@@ -2236,7 +2295,7 @@ impl App {
             }
         };
         fb.text_bold(135, 59, &format!("non-white {:.0}%", pd.stats.ratio * 100.0), col);
-        chip(fb, 313 - text_w(msg) - 10, 57, msg, col);
+        chip(fb, 313 - text_w(msg, false) - 10, 57, msg, col);
         // four-color proportion bar (4px) + percent with color dots
         let total: usize = pd.stats.counts.iter().sum::<usize>().max(1);
         let cols = [BLACK, WHITE, YELLOW, RED];
@@ -2263,16 +2322,21 @@ impl App {
         // Grade always shown (red/grey states used to drop it for
         // width) and the packet count itself is colored by grade, so
         // a grey-bg blow-up reads as packet count, not coverage.
-        let d3_head = format!("D3 {}p", pd.stats.packets);
         let d3_tail = format!(
             " (~{}s) ~{}s ",
             packet_eta_secs(pd.stats.packets),
             total_eta_secs(&self.params, pd.stats.packets)
         );
+        let pkt = format!("{}p", pd.stats.packets);
+        let (o1, o2, o3) = d3_line_offsets(
+            text_w("D3 ", false),
+            text_w(&pkt, true),
+            text_w(&d3_tail, false),
+        );
         fb.text(135, 115, "D3 ", TEXT_SEC);
-        fb.text_bold(135 + text_w("D3 "), 115, &format!("{}p", pd.stats.packets), gcol);
-        fb.text(135 + text_w(&d3_head), 115, &d3_tail, TEXT_SEC);
-        fb.text_bold(135 + text_w(&d3_head) + text_w(&d3_tail), 115, grade, gcol);
+        fb.text_bold(135 + o1, 115, &pkt, gcol);
+        fb.text(135 + o2, 115, &d3_tail, TEXT_SEC);
+        fb.text_bold(135 + o3, 115, grade, gcol);
         if self.confirm_stage > 0 {
             // Severity: STRONG (level 2, not grey-noise) red; WARN /
             // grey-noise amber with dark text. 1px dark separator on
@@ -2370,7 +2434,7 @@ impl App {
             } else {
                 TEXT_SEC
             };
-            fb.text(308 - text_w(&shown), y, &shown, vc);
+            fb.text(308 - text_w(&shown, false), y, &shown, vc);
         }
         if self.param_sel == 3 {
             let act = if self.advanced_unlocked {
@@ -2599,14 +2663,22 @@ fn stop_child(child: &mut Child, sig: i32) {
 /// The GUI runs unprivileged, so nova-write's dtoverlay fallback cannot
 /// work; surface the exact cause instead of a cryptic child failure.
 #[derive(Debug, PartialEq)]
-enum CapCheck { Ok, Missing, NoAccess, Other(String) }
+enum CapCheck { Ok, Missing(String), NoAccess(String), Other(String, String) }
 
-fn classify_cap_error(kind: std::io::ErrorKind) -> CapCheck {
+/// Every node nova-write needs unprivileged: SPI bus, GPIO chip
+/// (Cap power GPIO26) and the ext_5v_out LED brightness (5V rail).
+const CAP_NODES: [&str; 3] = [
+    "/dev/spidev0.2",
+    "/dev/gpiochip0",
+    "/sys/class/leds/ext_5v_out/brightness",
+];
+
+fn classify_cap_error(path: &str, kind: std::io::ErrorKind) -> CapCheck {
     use std::io::ErrorKind::*;
     match kind {
-        NotFound => CapCheck::Missing,
-        PermissionDenied => CapCheck::NoAccess,
-        k => CapCheck::Other(format!("{k:?}")),
+        NotFound => CapCheck::Missing(path.to_string()),
+        PermissionDenied => CapCheck::NoAccess(path.to_string()),
+        k => CapCheck::Other(path.to_string(), format!("{k:?}")),
     }
 }
 
@@ -2614,30 +2686,46 @@ fn cap_precheck() -> CapCheck {
     if std::env::var_os("NOVA_FB").is_some() {
         return CapCheck::Ok; // demo/host rendering
     }
-    match std::fs::OpenOptions::new().read(true).write(true).open("/dev/spidev0.2") {
-        Ok(_) => CapCheck::Ok,
-        Err(e) => classify_cap_error(e.kind()),
+    for path in CAP_NODES {
+        // LED brightness is write-only in practice; devices need rw.
+        let mut opts = std::fs::OpenOptions::new();
+        if path.contains("ext_5v_out") {
+            opts.write(true);
+        } else {
+            opts.read(true).write(true);
+        }
+        if let Err(e) = opts.open(path) {
+            return classify_cap_error(path, e.kind());
+        }
     }
+    CapCheck::Ok
 }
 
 fn cap_check_lines(check: &CapCheck) -> Vec<String> {
     match check {
         CapCheck::Ok => vec![],
-        CapCheck::Missing => vec![
-            "/dev/spidev0.2 MISSING (ENOENT)".into(),
+        CapCheck::Missing(path) if path.contains("spidev") => vec![
+            format!("{path} MISSING (ENOENT)"),
             "SPI overlay not loaded.".into(),
             "check: systemctl status".into(),
             "  nova-case-overlay.service".into(),
             "or reboot to apply.".into(),
         ],
-        CapCheck::NoAccess => vec![
-            "/dev/spidev0.2 NO ACCESS (EACCES)".into(),
-            "pi must be in spi group and".into(),
-            "udev rules must have applied.".into(),
+        CapCheck::Missing(path) => vec![
+            format!("{path} MISSING (ENOENT)"),
+            "Cap power node not present.".into(),
+            "check Cap is installed and".into(),
+            "tmpfiles/udev rules applied,".into(),
+            "or reboot to apply.".into(),
+        ],
+        CapCheck::NoAccess(path) => vec![
+            format!("{path} NO ACCESS (EACCES)"),
+            "pi must be in spi/gpio groups".into(),
+            "and udev/tmpfiles rules applied.".into(),
             "After adding groups, restart the".into(),
             "APPLaunch session for new GIDs.".into(),
         ],
-        CapCheck::Other(e) => vec![format!("/dev/spidev0.2 error: {e}")],
+        CapCheck::Other(path, e) => vec![format!("{path} error: {e}")],
     }
 }
 
@@ -2654,6 +2742,17 @@ fn cap_gate(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App, crumb: &str) -> b
     false
 }
 
+/// Scan bottom-bar write label: warning images say so up front, so
+/// Enter at a good coupling spot never surprises with a confirm
+/// that breaks the pose (chosen over a pre-scan confirm).
+fn scan_write_label(good: bool, warn: bool) -> &'static str {
+    match (good, warn) {
+        (true, true) => "Write (WARN)",
+        (true, false) => "Write Now",
+        (false, true) => "Write anyway (WARN)",
+        (false, false) => "Write anyway",
+    }
+}
 fn draw_scan_screen(
     fb: &mut Fb,
     app: &App,
@@ -2664,6 +2763,12 @@ fn draw_scan_screen(
     done: bool,
 ) {
     let good = matches!(score, Some(s) if s >= 16) && rate >= 80;
+    let warn = app.preview_key == app.cur_image().key()
+        && app
+            .preview
+            .as_ref()
+            .map(|pd| warning_level(pd.stats.ratio, pd.stats.packets).level > 0)
+            .unwrap_or(false);
     topbar_rf(fb, "SCAN", app.params.is_lab(), !done);
     card(fb, 5, CARD_Y, 310, CARD_H, false);
     section(fb, 12, 32, "SCAN COUPLING - COIL = CAMERA FRAME");
@@ -2688,16 +2793,18 @@ fn draw_scan_screen(
     }
     fb.text(12, 112, "hold still at ~18/26, then write", CYAN_SOFT);
     fb.text(252, 112, &format!("peak {peak}"), TEXT_SEC);
-    if !last.is_empty() {
+    if warn && !done {
+        fb.text_bold(12, 126, "! image WARN - Enter asks confirm", AMBER);
+    } else if !last.is_empty() {
         fb.text(12, 126, &compact_log_line(last, 296), TEXT_DIM);
     }
     if done {
         bottombar(fb, &[("Esc", "Back")]);
     } else if good {
-        bottombar(fb, &[("Enter", "Write Now"), ("Esc", "Stop")]);
+        bottombar(fb, &[("Enter", scan_write_label(true, warn)), ("Esc", "Stop")]);
     } else {
         // not at a good spot yet: dimmed Write-anyway, never misleading
-        bottombar_dim(fb, &[("Enter", "Write anyway"), ("Esc", "Stop")], true);
+        bottombar_dim(fb, &[("Enter", scan_write_label(false, warn)), ("Esc", "Stop")], true);
     }
 }
 
@@ -2797,13 +2904,46 @@ fn phase_index(phase: &str) -> usize {
 }
 
 
+/// SIGTERM grace before SIGKILL: nova-write may be inside a WTX
+/// wait / hold sleep; its abort checks now respond within ~200 ms,
+/// but field-off + Power Drop still need slack. 700 ms was too tight
+/// and risked SIGKILL leaving ext_5v_out on.
+const ABORT_GRACE_MS: u64 = 2800;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum WriteOutcome {
+    Done,
+    LowPower,
+    Failed,
+    Aborted,
+}
+/// Green only when the WRITE_DONE line itself carries D4 SW=9000
+/// (and exit was clean). 68CA = amber LOW POWER; D4 no-answer or
+/// any other SW / missing WRITE_DONE = red FAILED. (Previously any
+/// WRITE_DONE was green, so 68CA/no-answer misreported success.)
+fn classify_write_outcome(lines: &[String], exit_ok: bool, aborted: bool) -> WriteOutcome {
+    if aborted {
+        return WriteOutcome::Aborted;
+    }
+    let Some(line) = lines.iter().rev().find(|l| l.contains("WRITE_DONE")) else {
+        return WriteOutcome::Failed;
+    };
+    if line.contains("SW=9000") && exit_ok {
+        WriteOutcome::Done
+    } else if line.contains("68CA") {
+        WriteOutcome::LowPower
+    } else {
+        WriteOutcome::Failed
+    }
+}
+
 struct WriteView<'a> {
     phase: &'a str,
     cur: u64,
     tot: u64,
     done: bool,
-    success: bool,
-    aborted: bool,
+    outcome: WriteOutcome,
+    stopping: bool,
     lines: &'a [String],
     esc_frac: Option<f32>, // long-Esc abort fill 0..1
     packets: usize,
@@ -2817,14 +2957,14 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
     let pi = phase_index(v.phase);
     for (i, name) in PHASES.iter().enumerate() {
         let x = 12 + i as i32 * 60;
-        let (bg, fg, frame) = if v.done && v.success {
+        let (bg, fg, frame) = if v.done && v.outcome == WriteOutcome::Done {
             (PHASE_DONE_BG, ACCENT, Some(ACCENT))
         } else if i < pi || (v.done && i < pi) {
             (PHASE_DONE_BG, ACCENT, Some(ACCENT))
         } else if i == pi && !v.done {
             (ACCENT, ACCENT_DARK, Some(ACCENT))
         } else if i == pi && v.done {
-            (CARD_BG, if v.aborted { AMBER } else { RED }, Some(if v.aborted { AMBER } else { RED }))
+            (CARD_BG, if v.outcome == WriteOutcome::Failed { RED } else { AMBER }, Some(if v.outcome == WriteOutcome::Failed { RED } else { AMBER }))
         } else {
             (CARD_BG, TEXT_DIM, None)
         };
@@ -2832,15 +2972,16 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
         if let Some(fc) = frame {
             fb.round_frame(x, 33, 54, 16, 4, fc);
         }
-        fb.text_bold(x + (54 - text_w(name)) / 2, 35, name, fg);
+        fb.text_bold(x + (54 - text_w(name, true)) / 2, 35, name, fg);
     }
-    let big = if v.done {
-        if v.aborted {
-            "ABORTED".to_string()
-        } else if v.success {
-            "WRITE DONE".to_string()
-        } else {
-            "FAILED".to_string()
+    let big = if v.stopping && !v.done {
+        "Stopping RF...".to_string()
+    } else if v.done {
+        match v.outcome {
+            WriteOutcome::Aborted => "ABORTED".to_string(),
+            WriteOutcome::Done => "WRITE DONE".to_string(),
+            WriteOutcome::LowPower => "LOW POWER (68CA)".to_string(),
+            WriteOutcome::Failed => "FAILED".to_string(),
         }
     } else {
         match v.phase {
@@ -2851,8 +2992,14 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
             _ => format!("WAKE {}s", v.cur),
         }
     };
-    let big_col = if v.done {
-        if v.success { GREEN } else if v.aborted { AMBER } else { RED }
+    let big_col = if v.stopping && !v.done {
+        AMBER
+    } else if v.done {
+        match v.outcome {
+            WriteOutcome::Done => GREEN,
+            WriteOutcome::Failed => RED,
+            _ => AMBER,
+        }
     } else {
         TEXT_PRI
     };
@@ -2864,7 +3011,11 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
         } else {
             format!("Safe to remove case | {}s", v.elapsed_secs)
         };
-        fb.text_bold(12, 84, &summary, if v.success { GREEN } else { AMBER });
+        fb.text_bold(12, 84, &summary, match v.outcome {
+            WriteOutcome::Done => GREEN,
+            WriteOutcome::Failed => RED,
+            _ => AMBER,
+        });
     } else if v.tot > 0 {
         fb.round_frame(12, 82, 296, 10, 4, CARD_BORDER);
         let filled = (296 * v.cur.min(v.tot) / v.tot) as i32;
@@ -2884,6 +3035,8 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
     }
     if v.done {
         bottombar(fb, &[("L", "Full log"), ("Esc", "Back")]);
+    } else if v.stopping {
+        bottombar(fb, &[("...", "Waiting for field off")]);
     } else if let Some(frac) = v.esc_frac {
         fb.rect(0, BOT_Y, W as i32, H as i32 - BOT_Y, BAR_BG);
         fb.rect(0, BOT_Y, (W as f32 * frac.min(1.0)) as i32, H as i32 - BOT_Y, RED);
@@ -2949,7 +3102,7 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
     let mut phase = "wake".to_string();
     let (mut cur, mut tot) = (0u64, 0u64);
     let mut done = false;
-    let mut success = false;
+    let mut outcome = WriteOutcome::Failed;
     let mut aborted = false;
     let mut aborting_since: Option<Instant> = None;
     let mut esc_since: Option<Instant> = None;
@@ -2983,10 +3136,10 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
                         lines.push(line);
                     }
                 }
-                success = status.success() && lines.iter().any(|l| l.contains("WRITE_DONE"));
                 if status.code() == Some(130) {
                     aborted = true;
                 }
+                outcome = classify_write_outcome(&lines, status.success(), aborted);
                 lines.push(format!("nova-write exited: {status}"));
                 done = true;
                 // Freeze on nova-write's log clock so the summary
@@ -2996,9 +3149,19 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
                     chown_to_home_owner(p);
                 }
             } else if let Some(t) = aborting_since {
-                if t.elapsed() > Duration::from_millis(700) {
+                if t.elapsed() > Duration::from_millis(ABORT_GRACE_MS) {
                     stop_child(&mut child, libc::SIGKILL);
                     aborting_since = None;
+                }
+            }
+        }
+        // Full-log long-Esc: holding Esc >200 ms flips back to the
+        // phase view, where the abort fill bar is visible while the
+        // 1.5 s hold continues (chosen over drawing a bar on the log).
+        if full_log && !done {
+            if let Some(t) = esc_since {
+                if t.elapsed() > Duration::from_millis(200) {
+                    full_log = false;
                 }
             }
         }
@@ -3032,8 +3195,8 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
                     cur,
                     tot,
                     done,
-                    success,
-                    aborted,
+                    outcome,
+                    stopping: aborting_since.is_some(),
                     lines: &lines,
                     esc_frac: esc_since.map(|t| t.elapsed().as_secs_f32() / 1.5),
                     packets,
@@ -3141,6 +3304,7 @@ fn demo_app() -> App {
         advanced_unlocked: false,
         advanced_confirm: false,
         preview: None,
+        preview_from: Screen::Home,
         preview_key: String::new(),
         preview_err: None,
         zoom: ZoomView::new(),
@@ -3354,6 +3518,11 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
             ),
         ),
         "scan" => draw_scan_screen(fb, &app, Some(18), 100, 18, "", false),
+        "scan-warn" => {
+            app.preview = Some(demo_preview(0.38, 180));
+            app.preview_key = app.cur_image().key();
+            draw_scan_screen(fb, &app, Some(18), 100, 18, "", false);
+        }
         "scan-low" => draw_scan_screen(
             fb,
             &app,
@@ -3364,37 +3533,47 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
             false,
         ),
         "write-send" => draw_write_screen(fb, &app, &WriteView {
-            phase: "send", cur: 64, tot: 103, done: false, success: false,
-            aborted: false, lines: &write_lines[..6], esc_frac: None,
+            phase: "send", cur: 64, tot: 103, done: false, outcome: WriteOutcome::Failed, stopping: false, lines: &write_lines[..6], esc_frac: None,
             packets: 103, elapsed_secs: 32,
         }),
         "write-hold" => draw_write_screen(fb, &app, &WriteView {
-            phase: "hold", cur: 12, tot: 20, done: false, success: false,
-            aborted: false, lines: &write_lines, esc_frac: None,
+            phase: "hold", cur: 12, tot: 20, done: false, outcome: WriteOutcome::Failed, stopping: false, lines: &write_lines, esc_frac: None,
             packets: 103, elapsed_secs: 48,
         }),
         "write-done" => {
             let mut l = write_lines.clone();
             l.push("[ 63.716s] RESULT: WRITE_DONE (pass 1 D4 SW=9000)".into());
             draw_write_screen(fb, &app, &WriteView {
-                phase: "done", cur: 20, tot: 20, done: true, success: true,
-                aborted: false, lines: &l, esc_frac: None,
+                phase: "done", cur: 20, tot: 20, done: true, outcome: WriteOutcome::Done, stopping: false, lines: &l, esc_frac: None,
                 packets: 103, elapsed_secs: 63,
             });
         }
         "write-fail" => {
             let mut l = write_lines.clone();
-            l.push("[ 41.479s] RESULT: D4_FAIL SW=68CA insufficient current".into());
+            l.push("[ 41.479s] RESULT: WRITE_DONE (pass 1 D4 no answer)".into());
             l.push("nova-write exited: exit status: 1".into());
             draw_write_screen(fb, &app, &WriteView {
-                phase: "d4", cur: 0, tot: 0, done: true, success: false,
-                aborted: false, lines: &l, esc_frac: None,
+                phase: "d4", cur: 0, tot: 0, done: true, outcome: WriteOutcome::Failed, stopping: false, lines: &l, esc_frac: None,
                 packets: 103, elapsed_secs: 41,
             });
         }
+        "write-lowpower" => {
+            let mut l = write_lines.clone();
+            l.push("[ 63.716s] RESULT: WRITE_DONE (pass 1 D4 SW=68CA)".into());
+            draw_write_screen(fb, &app, &WriteView {
+                phase: "done", cur: 20, tot: 20, done: true,
+                outcome: WriteOutcome::LowPower, stopping: false,
+                lines: &l, esc_frac: None, packets: 103, elapsed_secs: 63,
+            });
+        }
+        "write-stopping" => draw_write_screen(fb, &app, &WriteView {
+            phase: "hold", cur: 8, tot: 20, done: false,
+            outcome: WriteOutcome::Aborted, stopping: true,
+            lines: &write_lines, esc_frac: None,
+            packets: 103, elapsed_secs: 44,
+        }),
         "write-abort" => draw_write_screen(fb, &app, &WriteView {
-            phase: "hold", cur: 8, tot: 20, done: false, success: false,
-            aborted: false, lines: &write_lines, esc_frac: Some(0.62),
+            phase: "hold", cur: 8, tot: 20, done: false, outcome: WriteOutcome::Failed, stopping: false, lines: &write_lines, esc_frac: Some(0.62),
             packets: 103, elapsed_secs: 44,
         }),
         "write-log" | "write-log-saved" => {
@@ -3410,8 +3589,7 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
             draw_log_screen(fb, "WRITE > LOG", false, &l, foot, usize::MAX);
         }
         "write-abort-early" => draw_write_screen(fb, &app, &WriteView {
-            phase: "send", cur: 20, tot: 103, done: false, success: false,
-            aborted: false, lines: &write_lines[..6], esc_frac: Some(0.12),
+            phase: "send", cur: 20, tot: 103, done: false, outcome: WriteOutcome::Failed, stopping: false, lines: &write_lines[..6], esc_frac: Some(0.12),
             packets: 103, elapsed_secs: 33,
         }),
         _ => {
@@ -3425,7 +3603,16 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
 }
 
 // ---------- main ----------
-fn goto_preview(app: &mut App) -> Screen {
+/// Where Preview Esc goes: back to its origin screen (Home for
+/// Daily/write entries, Images for the picker), never Preview itself.
+fn preview_back_target(from: Screen) -> Screen {
+    match from {
+        Screen::Preview | Screen::Zoom => Screen::Images,
+        other => other,
+    }
+}
+fn goto_preview(app: &mut App, from: Screen) -> Screen {
+    app.preview_from = from;
     app.confirm_stage = 0;
     if app.preview_key == app.cur_image().key() && app.preview.is_some() {
         app.preview_err = None;
@@ -3495,17 +3682,15 @@ fn main() {
         run_demo(&mut fb, &keys, &demo);
         return;
     }
-    if std::env::var_os("NOVA_FB").is_none()
-        && !std::path::Path::new("/dev/spidev0.2").exists()
-    {
+    let cap_check = cap_precheck();
+    if std::env::var_os("NOVA_FB").is_none() && cap_check != CapCheck::Ok {
         topbar(&mut fb, "CAP NOT READY", false);
         card(&mut fb, 5, CARD_Y, 310, CARD_H, false);
-        section(&mut fb, 12, 32, "/dev/spidev0.2 MISSING");
-        fb.text(12, 50, "SPI overlay not loaded.", RED);
-        fb.text(12, 66, "check: systemctl status", TEXT_SEC);
-        fb.text(12, 80, "  nova-case-overlay.service", TEXT_SEC);
-        fb.text(12, 98, "UI runs unprivileged (pi);", TEXT_SEC);
-        fb.text(12, 112, "needs groups spi gpio video input", TEXT_SEC);
+        section(&mut fb, 12, 32, "CAP NODE CHECK FAILED");
+        for (i, l) in cap_check_lines(&cap_check).iter().take(5).enumerate() {
+            fb.text(12, 50 + i as i32 * 14, &fit_end(l, 296), if i == 0 { RED } else { TEXT_SEC });
+        }
+        fb.text(12, 126, "needs groups spi gpio video input", TEXT_SEC);
         bottombar(&mut fb, &[("Enter", "Continue anyway"), ("Esc", "Exit")]);
         fb.flush();
         loop {
@@ -3526,6 +3711,7 @@ fn main() {
         advanced_unlocked: false,
         advanced_confirm: false,
         preview: None,
+        preview_from: Screen::Home,
         preview_key: String::new(),
         preview_err: None,
         zoom: ZoomView::new(),
@@ -3574,20 +3760,20 @@ fn main() {
                 // 'd' was unbound everywhere (FXZC arrows, W/S/I/P/L/Q)
                 Key::Char('d') => {
                     if run_daily_ui(&mut fb, &keys, &mut app, false) {
-                        screen = goto_preview(&mut app);
+                        screen = goto_preview(&mut app, Screen::Home);
                     }
                 }
                 // 'r' unbound on Home (Images=rescan, Zoom=rotate):
                 // force re-download today's daily card past the cache.
                 Key::Char('r') => {
                     if run_daily_ui(&mut fb, &keys, &mut app, true) {
-                        screen = goto_preview(&mut app);
+                        screen = goto_preview(&mut app, Screen::Home);
                     }
                 }
-                Key::Char('w') => screen = goto_preview(&mut app),
+                Key::Char('w') => screen = goto_preview(&mut app, Screen::Home),
                 Key::Char('s') => {
                     if let ScanOutcome::WriteNow = run_scan_ui(&mut fb, &keys, &app) {
-                        screen = goto_preview(&mut app);
+                        screen = goto_preview(&mut app, Screen::Home);
                         maybe_write(&mut fb, &keys, &mut app, &mut screen);
                     }
                 }
@@ -3598,16 +3784,16 @@ fn main() {
                 Key::Char('p') => screen = Screen::Params,
                 Key::Char('l') => app.params.save_log = !app.params.save_log,
                 Key::Enter => match app.menu_sel {
-                    0 => screen = goto_preview(&mut app),
+                    0 => screen = goto_preview(&mut app, Screen::Home),
                     1 => {
                         if let ScanOutcome::WriteNow = run_scan_ui(&mut fb, &keys, &app) {
-                            screen = goto_preview(&mut app);
+                            screen = goto_preview(&mut app, Screen::Home);
                             maybe_write(&mut fb, &keys, &mut app, &mut screen);
                         }
                     }
                     2 => {
                         if run_daily_ui(&mut fb, &keys, &mut app, false) {
-                            screen = goto_preview(&mut app);
+                            screen = goto_preview(&mut app, Screen::Home);
                         }
                     }
                     3 => {
@@ -3626,14 +3812,14 @@ fn main() {
                 }
                 Key::Down | Key::Char('j') => app.img_sel = (app.img_sel + 1) % app.images.len(),
                 Key::Char('r') => app.start_image_scan(),
-                Key::Enter => screen = goto_preview(&mut app),
+                Key::Enter => screen = goto_preview(&mut app, Screen::Images),
                 Key::Esc | Key::Char('q') => screen = Screen::Home,
                 _ => {}
             },
             Screen::Preview => match key {
                 Key::Esc | Key::Char('q') => {
                     app.confirm_stage = 0;
-                    screen = Screen::Images;
+                    screen = preview_back_target(app.preview_from);
                 }
                 Key::Char('s') => {
                     if let ScanOutcome::WriteNow = run_scan_ui(&mut fb, &keys, &app) {
@@ -3645,7 +3831,8 @@ fn main() {
                     // other images ignore R here.
                     let is_daily = is_daily_path(app.cur_image().path.as_deref());
                     if is_daily && run_daily_ui(&mut fb, &keys, &mut app, true) {
-                        screen = goto_preview(&mut app);
+                        let from = app.preview_from;
+                        screen = goto_preview(&mut app, from);
                     }
                 }
                 Key::Char('v') => {
@@ -3753,16 +3940,107 @@ mod tests {
     #[test]
     fn cap_precheck_classification() {
         use std::io::ErrorKind::*;
-        assert_eq!(classify_cap_error(NotFound), CapCheck::Missing);
-        assert_eq!(classify_cap_error(PermissionDenied), CapCheck::NoAccess);
-        assert!(matches!(classify_cap_error(Other), CapCheck::Other(_)));
-        assert!(cap_check_lines(&CapCheck::Missing)
+        assert_eq!(
+            classify_cap_error("/dev/spidev0.2", NotFound),
+            CapCheck::Missing("/dev/spidev0.2".into())
+        );
+        assert_eq!(
+            classify_cap_error("/dev/gpiochip0", PermissionDenied),
+            CapCheck::NoAccess("/dev/gpiochip0".into())
+        );
+        assert!(matches!(
+            classify_cap_error("/dev/spidev0.2", Other),
+            CapCheck::Other(_, _)
+        ));
+        assert!(cap_check_lines(&CapCheck::Missing("/dev/spidev0.2".into()))
             .iter()
             .any(|l| l.contains("nova-case-overlay.service")));
-        assert!(cap_check_lines(&CapCheck::NoAccess)
+        assert!(cap_check_lines(&CapCheck::NoAccess("/dev/gpiochip0".into()))
             .iter()
-            .any(|l| l.contains("spi group")));
+            .any(|l| l.contains("gpiochip0")));
+        // Node list covers SPI + GPIO + 5V rail.
+        assert_eq!(CAP_NODES.len(), 3);
+        assert!(CAP_NODES.contains(&"/dev/spidev0.2"));
+        assert!(CAP_NODES.contains(&"/dev/gpiochip0"));
+        assert!(CAP_NODES.iter().any(|p| p.contains("ext_5v_out")));
+        assert!(cap_check_lines(&CapCheck::Missing(
+            "/sys/class/leds/ext_5v_out/brightness".into()
+        ))
+        .iter()
+        .any(|l| l.contains("ext_5v_out")));
         assert!(cap_check_lines(&CapCheck::Ok).is_empty());
+    }
+
+    #[test]
+    fn write_done_outcome_classification() {
+        let v = |l: &str| vec![l.to_string()];
+        assert_eq!(
+            classify_write_outcome(&v("[63s] RESULT: WRITE_DONE (pass 1 D4 SW=9000)"), true, false),
+            WriteOutcome::Done
+        );
+        // 68CA / no-answer WRITE_DONE must not read as success.
+        assert_eq!(
+            classify_write_outcome(&v("RESULT: WRITE_DONE (pass 1 D4 SW=68CA)"), true, false),
+            WriteOutcome::LowPower
+        );
+        assert_eq!(
+            classify_write_outcome(&v("RESULT: WRITE_DONE (pass 1 D4 no answer)"), true, false),
+            WriteOutcome::Failed
+        );
+        assert_eq!(
+            classify_write_outcome(&v("RESULT: WRITE_DONE (pass 2 D4 SW=6F00)"), true, false),
+            WriteOutcome::Failed
+        );
+        // SW=9000 but dirty exit, and missing WRITE_DONE: failed.
+        assert_eq!(
+            classify_write_outcome(&v("RESULT: WRITE_DONE (pass 1 D4 SW=9000)"), false, false),
+            WriteOutcome::Failed
+        );
+        assert_eq!(
+            classify_write_outcome(&v("RESULT: D3_FAIL"), true, false),
+            WriteOutcome::Failed
+        );
+        assert_eq!(
+            classify_write_outcome(&v("RESULT: ABORTED"), false, true),
+            WriteOutcome::Aborted
+        );
+        // Last WRITE_DONE wins (multi-pass).
+        let lines = vec![
+            "RESULT: WRITE_DONE (pass 1 D4 SW=9000)".to_string(),
+            "RESULT: WRITE_DONE (pass 2 D4 SW=68CA)".to_string(),
+        ];
+        assert_eq!(classify_write_outcome(&lines, true, false), WriteOutcome::LowPower);
+        assert!((2500..=3000).contains(&ABORT_GRACE_MS));
+    }
+
+    #[test]
+    fn preview_esc_returns_to_origin() {
+        assert_eq!(preview_back_target(Screen::Home), Screen::Home);
+        assert_eq!(preview_back_target(Screen::Images), Screen::Images);
+        assert_eq!(preview_back_target(Screen::Params), Screen::Params);
+        assert_eq!(preview_back_target(Screen::Preview), Screen::Images);
+        assert_eq!(preview_back_target(Screen::Zoom), Screen::Images);
+    }
+
+    #[test]
+    fn text_w_weight_and_d3_offsets() {
+        assert_eq!(text_w("", false), 0);
+        assert_eq!(text_w("", true), 0);
+        // Regular never wider than bold for same string (host may
+        // lack fonts, then both are 0 and this still holds).
+        assert!(text_w("Write anyway (WARN)", false) <= text_w("Write anyway (WARN)", true));
+        assert_eq!(d3_line_offsets(20, 30, 70), (20, 50, 120));
+    }
+
+    #[test]
+    fn temp_paths_carry_pid_and_scan_warn_label() {
+        let pid = std::process::id().to_string();
+        assert!(preview_temp_path().to_string_lossy().contains(&pid));
+        assert!(wget_temp_path().contains(&pid));
+        assert_eq!(scan_write_label(true, false), "Write Now");
+        assert_eq!(scan_write_label(true, true), "Write (WARN)");
+        assert_eq!(scan_write_label(false, true), "Write anyway (WARN)");
+        assert_eq!(scan_write_label(false, false), "Write anyway");
     }
 
     #[test]

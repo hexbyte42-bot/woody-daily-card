@@ -227,9 +227,14 @@ def bee(d, cx, cy):
               fill=WHITE, outline=INK, width=5)
     d.ellipse([cx - 58, cy - 6, cx + 30, cy + 58],
               fill=WHITE, outline=INK, width=W)                            # body
-    for x in (-34, -12, 10):  # stripes
-        d.arc([cx + x - 16, cy - 6, cx + x + 16, cy + 58], 270, 90,
+    # stripes inset 4px top/bottom so the 9px stroke ends inside the
+    # silhouette instead of poking out; the third stripe sits at x=4
+    # (not 10) because at x=10 its arc escapes the body's right curve
+    for x in (-34, -12, 4):
+        d.arc([cx + x - 16, cy - 2, cx + x + 16, cy + 54], 270, 90,
               fill=YEL, width=9)
+    # then redraw the black silhouette over the stripe ends
+    d.ellipse([cx - 58, cy - 6, cx + 30, cy + 58], outline=INK, width=W)
     d.ellipse([cx + 22, cy - 16, cx + 72, cy + 34],
               fill=WHITE, outline=INK, width=W)                            # head
     _dot(d, cx + 54, cy + 2, 5, INK)
@@ -512,7 +517,10 @@ def firecracker(d, cx, cy):
 
 
 def tangyuan(d, cx, cy):
-    d.arc([cx - 76, cy - 6, cx + 76, cy + 92], 0, 180, fill=INK, width=W)
+    # bowl bottom at cy+82 (arc bbox centre stays on the cy+43 rim),
+    # so the red line at cy+84 reads as the tray under the bowl
+    # instead of a stripe cutting across inside it
+    d.arc([cx - 76, cy + 4, cx + 76, cy + 82], 0, 180, fill=INK, width=W)
     _line(d, [(cx - 76, cy + 43), (cx + 76, cy + 43)])
     _line(d, [(cx - 34, cy + 84), (cx + 34, cy + 84)], fill=RED)
     for x, y in [(-40, 22), (0, 12), (40, 22)]:
