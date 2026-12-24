@@ -1,11 +1,18 @@
-# NovaCase v0.12.2 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.12.3 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
 bundled `nova-write v0.6.5` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.12.2 (review round-3 boundary fixes):
+isolated from GUI risk. v0.12.3 (review round-4 fixes): after
+try_wait() reaps nova-write, its output pipe is drained with a
+500 ms recv_timeout (reader threads EOF and drop tx, so this
+normally returns in ~1 ms) so the final RESULT/@EVT lines cannot
+be lost to a scheduling race and a successful write misjudged as
+FAILED; the Stopping RF... title is keyed on the latched aborted
+flag (no 1-frame flash back to HOLD STILL after SIGKILL).
+v0.12.2 (review round-3 boundary fixes):
 LOW POWER (68CA) / FAILED terminal screen marks the D4 phase pill
 amber/red instead of all-mint; Stopping RF... no longer shows the
 do-not-move hint; topbar NFC status short-circuits while RF is on
@@ -42,7 +49,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.12.2_arm64.deb
+sudo dpkg -i nova-case-app-v0.12.3_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```
@@ -188,14 +195,15 @@ device), nearest-mode write on the real case, plus earlier items:
 APPLaunch fb0/evdev grab behaviour, udev group access + overlay
 oneshot + tmpfiles LED permission on real hardware, SIGTERM
 field-off timing mid-write, scan Write-Now handoff, GUI end-to-end
-write. Host-verified: unit tests — app 40 (incl. terminal D4 phase-pill colour, WRITE_DONE outcome, preview-origin, text-weight, cap-node and temp-path cases; plus latest.json parse,
+write. Host-verified: unit tests — app 42 (incl. late-final-line pipe drain + backstop
+timeout, terminal D4 phase-pill colour, WRITE_DONE outcome, preview-origin, text-weight, cap-node and temp-path cases; plus latest.json parse,
 image URL join, daily_url/daily_mirror config, mirror fallback
 order/cancel/both-fail, daily nearest write+preview args, cache
 filename, curl error classes), nova-write 20 (incl. abort-vs-no-answer sentinel, exact-size no-resample, nearest
 solid-block zero-speckle + intermediate-colour mapping), probe 7;
 both default daily sources answered HTTP 200 from the host
 (latest.json + mirror PNG, same 48,786-byte card); demo renders of
-the v0.12.2 screens (screens-v0.12.2.png: WRITE DONE green /
+the v0.12.3 screens (screens-v0.12.3.png: WRITE DONE green /
 LOW POWER (68CA) amber with amber D4 pill / FAILED red /
 Stopping RF without do-not-move / scan Write (WARN) / Preview
 D3 line);

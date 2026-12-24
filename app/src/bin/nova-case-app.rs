@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.12.2 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.12.3 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
 //! via evdev EVIOCGRAB, and runs nova-write v0.6.5 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.12.3: review round-4 fixes — after try_wait() reaps
+//! nova-write, drain its pipe with a 500 ms recv_timeout (reader
+//! threads EOF + drop tx, so this normally returns in ~1 ms) so
+//! the final RESULT/@EVT lines cannot be lost to a scheduling race
+//! and misjudged as FAILED; Stopping RF title keyed on
+//! aborted && !done (no 1-frame flash back after SIGKILL).
 //! v0.12.2: review round-3 boundary fixes — LOW POWER/FAILED
 //! terminal phase bar marks D4 amber/red (not all-green), Stopping
 //! RF drops the do-not-move hint, nfc_status short-circuits while
@@ -63,7 +69,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.12.2";
+const VERSION: &str = "0.12.3";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -3106,6 +3112,47 @@ fn save_memory_log(lines: &[String]) -> std::io::Result<String> {
     Ok(path)
 }
 
+/// Blocking drain of nova-write's output channel after try_wait()
+/// has reaped the child. spawn_nova keeps no tx copy, so once the
+/// child exits and closes the pipe write ends, both reader threads
+/// hit EOF and drop their tx, disconnecting rx. A non-blocking
+/// try_recv() drain can race ahead of the reader threads on a
+/// loaded/low-power board and lose the final RESULT/@EVT lines,
+/// misjudging a successful write as FAILED; recv_timeout waits for
+/// disconnect instead (normally ~1 ms), with `timeout` as a backstop
+/// so a wedged reader can never hang the UI.
+fn drain_child_output(
+    rx: &Receiver<String>,
+    lines: &mut Vec<String>,
+    phase: &mut String,
+    cur: &mut u64,
+    tot: &mut u64,
+    aborted: &mut bool,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(rem) {
+            Ok(line) => match parse_event(&line) {
+                Some(Evt::Phase { phase: p, cur: c, tot: t }) => {
+                    *phase = p;
+                    *cur = c;
+                    *tot = t;
+                }
+                Some(Evt::Aborted { .. }) => *aborted = true,
+                Some(Evt::Scan { .. }) => {}
+                None => lines.push(line),
+            },
+            // Reader threads all EOF (Disconnected), or backstop timeout.
+            Err(_) => break,
+        }
+    }
+}
+
 /// Write mode: big phase/countdown on top, last log lines below,
 /// long-press Esc (1.5 s) aborts via SIGTERM -> SIGKILL.
 fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
@@ -3168,11 +3215,17 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
         }
         if !done {
             if let Ok(Some(status)) = child.try_wait() {
-                while let Ok(line) = rx.try_recv() {
-                    if parse_event(&line).is_none() {
-                        lines.push(line);
-                    }
-                }
+                // Blocking drain (see drain_child_output): the last
+                // RESULT/@EVT lines must land before classifying.
+                drain_child_output(
+                    &rx,
+                    &mut lines,
+                    &mut phase,
+                    &mut cur,
+                    &mut tot,
+                    &mut aborted,
+                    Duration::from_millis(500),
+                );
                 if status.code() == Some(130) {
                     aborted = true;
                 }
@@ -3233,7 +3286,11 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
                     tot,
                     done,
                     outcome,
-                    stopping: aborting_since.is_some(),
+                    // Keyed on aborted (latched), not aborting_since:
+                    // that resets to None when SIGKILL is sent, which
+                    // flashed the title back to HOLD STILL for a frame
+                    // before try_wait() reaped the child.
+                    stopping: aborted && !done,
                     lines: &lines,
                     esc_frac: esc_since.map(|t| t.elapsed().as_secs_f32() / 1.5),
                     packets,
@@ -4021,6 +4078,62 @@ mod tests {
         assert_eq!(phase_cell(3, 5, true, WriteOutcome::Done).1, ACCENT);
         // In-progress D4 stays the current (mint fill) pill.
         assert_eq!(phase_cell(3, 3, false, WriteOutcome::Failed).0, ACCENT);
+    }
+
+    #[test]
+    fn drain_waits_for_late_final_lines() {
+        // Simulate the race: child already reaped, reader thread
+        // delivers RESULT/@EVT a few ms later, then EOF (tx drop).
+        let (tx, rx) = channel::<String>();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let _ = tx.send("[63s] RESULT: WRITE_DONE (pass 1 D4 SW=9000)".into());
+            let _ = tx.send("@EVT phase=done cur=20 tot=20".into());
+        });
+        let mut lines: Vec<String> = Vec::new();
+        let (mut phase, mut cur, mut tot, mut aborted) =
+            ("hold".to_string(), 0u64, 0u64, false);
+        drain_child_output(
+            &rx,
+            &mut lines,
+            &mut phase,
+            &mut cur,
+            &mut tot,
+            &mut aborted,
+            Duration::from_millis(500),
+        );
+        assert_eq!(phase, "done");
+        assert_eq!((cur, tot), (20, 20));
+        assert!(!aborted);
+        assert_eq!(
+            classify_write_outcome(&lines, true, aborted),
+            WriteOutcome::Done
+        );
+    }
+
+    #[test]
+    fn drain_backstop_timeout_and_aborted_event() {
+        // Aborted event is latched; a sender that never disconnects
+        // is cut off by the backstop timeout instead of hanging.
+        let (tx, rx) = channel::<String>();
+        tx.send("@EVT phase=aborted at=d4".into()).unwrap();
+        let mut lines: Vec<String> = Vec::new();
+        let (mut phase, mut cur, mut tot, mut aborted) =
+            ("d4".to_string(), 0u64, 0u64, false);
+        let t0 = Instant::now();
+        drain_child_output(
+            &rx,
+            &mut lines,
+            &mut phase,
+            &mut cur,
+            &mut tot,
+            &mut aborted,
+            Duration::from_millis(60),
+        );
+        assert!(aborted);
+        assert!(lines.is_empty());
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        drop(tx);
     }
 
     #[test]

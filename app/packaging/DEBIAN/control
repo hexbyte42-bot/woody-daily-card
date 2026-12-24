@@ -1,12 +1,14 @@
 Package: nova-case
-Version: 0.12.2
+Version: 0.12.3
 Architecture: arm64
 Maintainer: Buzz <buzz@localhost>
 Section: APPLaunch
 Depends: libc6
 Recommends: curl | wget, fonts-dejavu-core
 Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
- GUI app v0.12.2 (LOW POWER/FAILED terminal D4 pill amber/red;
+ GUI app v0.12.3 (blocking 500ms pipe drain after child exit so
+ final RESULT/@EVT cannot be lost to a race; Stopping RF title
+ latched, no post-SIGKILL flash; LOW POWER/FAILED D4 pill;
  Stopping RF without do-not-move; NFC status short-circuit while
  RF on; abort triggers once; WRITE DONE green only on D4
  SW=9000, 68CA amber LOW POWER, no-answer red FAILED; abort grace
