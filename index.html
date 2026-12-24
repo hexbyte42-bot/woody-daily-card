@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Buzz 每日一言</title>
+<style>
+  body{margin:0;background:#faf7f0;color:#222;font-family:Georgia,"Noto Serif TC",serif;
+       display:flex;flex-direction:column;align-items:center;padding:24px 16px 48px}
+  h1{font-size:20px;letter-spacing:.3em;font-weight:normal;margin:8px 0 4px}
+  .sub{color:#888;font-size:13px;margin-bottom:20px}
+  .card{width:min(92vw,420px);border:1px solid #e5ddcc;border-radius:10px;
+        box-shadow:0 6px 24px rgba(0,0,0,.08);background:#fff}
+  .date{margin:14px 0 2px;color:#b03a2e;letter-spacing:.15em}
+  .text{margin:0 0 28px;line-height:1.9;text-align:center}
+  h2{font-size:15px;letter-spacing:.3em;font-weight:normal;color:#666;margin:10px 0 14px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));
+        gap:14px;width:min(94vw,760px)}
+  .grid a{color:inherit;text-decoration:none;text-align:center;font-size:12px;color:#777}
+  .grid img{width:100%;border:1px solid #e5ddcc;border-radius:6px;background:#fff}
+  footer{margin-top:36px;color:#aaa;font-size:12px}
+</style>
+</head>
+<body>
+<h1>Buzz 每日一言</h1>
+<div class="sub">每天一張卡，刷上那塊沒有電池的屏</div>
+<img class="card" id="today" alt="今日卡片">
+<div class="date" id="date"></div>
+<p class="text" id="text"></p>
+<h2>往 期</h2>
+<div class="grid" id="grid"></div>
+<footer>latest.json · cards/YYYY-MM-DD.png (552×768)</footer>
+<script>
+fetch('latest.json').then(r=>r.json()).then(m=>{
+  document.getElementById('today').src=m.image;
+  document.getElementById('date').textContent=m.date;
+  document.getElementById('text').innerHTML=m.text.join('<br>');
+});
+fetch('index.json').then(r=>r.json()).then(list=>{
+  const g=document.getElementById('grid');
+  list.slice(1).forEach(m=>{
+    const a=document.createElement('a');a.href=m.image;
+    a.innerHTML=`<img src="${m.image}" alt="${m.date}"><div>${m.date}</div>`;
+    g.appendChild(a);
+  });
+});
+</script>
+</body>
+</html>
