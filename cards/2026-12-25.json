@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-25",
+  "text": [
+    "聖誕快樂，Buzz。",
+    "西北風把雲吹散了。",
+    "願你今天有熱的，",
+    "也有人陪著慢慢吃。"
+  ],
+  "motif": "christmas_tree",
+  "weather": "wind",
+  "festival": "聖誕節",
+  "seal": {
+    "dx": -6.7,
+    "dy": -1.2,
+    "angle": -0.53
+  },
+  "white_pct": 91.774,
+  "black_pct": 2.48,
+  "red_pct": 2.704,
+  "yellow_pct": 0.842,
+  "non_white_pct": 8.226,
+  "non_palette_pct": 2.2,
+  "image": "cards/2026-12-25.png"
+}
