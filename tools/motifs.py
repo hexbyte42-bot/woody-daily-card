@@ -264,6 +264,69 @@ def bee(d, cx, cy):
         _dot(d, cx + x, cy + y, 4, INK)
 
 
+def puppy(d, cx, cy):
+    """Christmas-cup puppy, abstracted to the 4-colour palette: long
+    yellow body (no brown/green on this panel), red Santa hat with a
+    white pompom, black polka-dot scarf, bow on the tail."""
+    # tail curving up behind the body: black under-stroke, yellow core
+    tail = _quad_curve((cx - 62, cy + 14), (cx - 88, cy + 2),
+                       (cx - 84, cy - 30), 8)
+    _line(d, tail, fill=INK, w=16)
+    _line(d, tail, fill=YEL, w=8)
+    # short legs behind the body (body masks their tops)
+    for x in (-52, 6):
+        d.rounded_rectangle([cx + x, cy + 32, cx + x + 20, cy + 72],
+                            9, fill=YEL, outline=INK, width=5)
+    # long body + white belly patch
+    d.rounded_rectangle([cx - 70, cy - 4, cx + 42, cy + 50], 26,
+                        fill=YEL, outline=INK, width=W)
+    d.ellipse([cx - 48, cy + 30, cx + 20, cy + 58], fill=WHITE)
+    d.rounded_rectangle([cx - 70, cy - 4, cx + 42, cy + 50], 26,
+                        outline=INK, width=W)
+    # head overlapping the body's right end, white snout in front
+    d.ellipse([cx + 22, cy - 44, cx + 80, cy + 14],
+              fill=YEL, outline=INK, width=W)
+    d.ellipse([cx + 56, cy - 18, cx + 94, cy + 12],
+              fill=WHITE, outline=INK, width=5)
+    _dot(d, cx + 88, cy - 6, 6, INK)            # nose
+    _dot(d, cx + 62, cy - 22, 5, INK)           # eye
+    d.arc([cx + 62, cy - 6, cx + 84, cy + 10], 20, 130,
+          fill=INK, width=4)                    # smile
+    # Santa hat flopping left: red cone, white brim band, white pompom
+    d.polygon([(cx + 30, cy - 38), (cx + 72, cy - 40), (cx + 16, cy - 74)],
+              fill=RED)
+    _line(d, [(cx + 30, cy - 38), (cx + 16, cy - 74)], fill=INK, w=5)
+    _line(d, [(cx + 72, cy - 40), (cx + 16, cy - 74)], fill=INK, w=5)
+    _line(d, [(cx + 26, cy - 36), (cx + 76, cy - 38)], fill=INK, w=17)
+    _line(d, [(cx + 26, cy - 36), (cx + 76, cy - 38)], fill=WHITE, w=10)
+    _dot(d, cx + 14, cy - 74, 11, INK)
+    _dot(d, cx + 14, cy - 74, 8, WHITE)         # pompom
+    # black polka-dot scarf: neck band + hanging tail over the chest
+    _line(d, [(cx + 34, cy - 2), (cx + 40, cy + 34)], fill=INK, w=20)
+    d.polygon([(cx + 30, cy + 26), (cx + 52, cy + 26),
+               (cx + 48, cy + 62), (cx + 28, cy + 56)], fill=INK)
+    for x, y in [(36, 8), (40, 24), (38, 40), (42, 52)]:
+        _dot(d, cx + x, cy + y, 3, WHITE)
+    # floppy ear in front of the scarf's top, white so it reads against
+    # both the yellow head and the black scarf
+    ear = (_quad_curve((cx + 40, cy - 36), (cx + 26, cy - 4),
+                       (cx + 36, cy + 20), 8)
+           + _quad_curve((cx + 36, cy + 20), (cx + 50, cy + 2),
+                         (cx + 52, cy - 30), 8)[1:])
+    d.polygon(ear, fill=WHITE)
+    d.line(ear + [ear[0], ear[1]], fill=INK, width=5, joint="curve")
+    # red bow tied at the tail base
+    for s in (-1, 1):
+        d.polygon([(cx - 66, cy + 2), (cx - 66 + s * 18, cy - 10),
+                   (cx - 66 + s * 18, cy + 14)], fill=RED, outline=INK,
+                  width=4)
+    _dot(d, cx - 66, cy + 2, 5, RED)
+    # ground + accents
+    _line(d, [(cx - 62, cy + 80), (cx + 62, cy + 80)], fill=YEL, w=5)
+    _star(d, cx - 80, cy - 58, 10, YEL)
+    _dot(d, cx + 84, cy - 62, 4, INK)
+
+
 def draw_seal(d, x, y, size, font):
     """Woody's signature seal: white-line avatar + "Woody" on red.
 
@@ -336,13 +399,17 @@ MOTIFS = {
     "lighthouse": lighthouse, "whale": whale, "balloon": balloon,
     "tree": tree, "umbrella": umbrella, "sailboat": sailboat,
     "firefly": firefly_jar, "telescope": telescope, "sun": sleepy_sun,
-    "lantern": lantern, "bee": bee,
+    "lantern": lantern, "bee": bee, "puppy": puppy,
 }
 
 # keyword phrases -> motif, checked in order against the day's text.
 # Phrases, not single characters: a lone 大/小/平/安 must not trigger a
 # motif. Specific festival words come first so e.g. 平安夜 beats 燈火.
 KEYWORDS = [
+    # puppy first: 聖誕狗 / 小狗 must beat the generic 聖誕 below
+    # (festival priority in pick_motif2 still wins on the day itself)
+    ("puppy", ("小狗", "狗狗", "聖誕狗", "臘腸狗", "柴犬",
+               "puppy", "Puppy")),
     ("christmas_tree", ("聖誕", "平安夜")),
     ("cake", ("生日", "蛋糕")),
     ("qixi", ("七夕", "鵲橋", "情人節")),
@@ -753,7 +820,7 @@ LUNAR_FESTIVALS = {
 # date-rotation pool: the original everyday motifs only
 ROTATION = ["cat", "moon", "plane", "lighthouse", "whale", "balloon",
             "tree", "umbrella", "sailboat", "firefly", "telescope",
-            "sun", "lantern", "bee"]
+            "sun", "lantern", "bee", "puppy"]
 
 
 def festival_for(date_str):

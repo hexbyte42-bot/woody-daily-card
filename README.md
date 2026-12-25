@@ -12,16 +12,16 @@
   全部颜色对齐 nova-write 四色调色盘黑/白/黄(240,190,0)/红(200,40,35)，
   生成时打印并写入 JSON 非白/红/黄/非调色盘色占比；正文在 y∈[315,640]
   安全区按行数动态居中、行末标点悬挂、单行超 480px 自动缩字号并告警）
-- 简笔画：`tools/motifs.py` 程序化线条小画 31 种，黑线+红/黄点缀，
-  线宽 ≥5px 保证四色墨水屏不碎。日常 14 种（cat 猫、moon 月亮、plane 纸飞机、
+- 简笔画：`tools/motifs.py` 程序化线条小画 32 种，黑线+红/黄点缀，
+  线宽 ≥5px 保证四色墨水屏不碎。日常 15 种（cat 猫、moon 月亮、plane 纸飞机、
   lighthouse 灯塔、whale 鲸鱼、balloon 热气球、tree 小树、umbrella 雨伞、
   sailboat 帆船、firefly 萤火虫罐、telescope 望远镜、sun 睡太阳、
-  lantern 灯笼、bee 蜜蜂）；天气 8 种（sunny 晴、cloudy 阴、partly 多云、
+  lantern 灯笼、bee 蜜蜂、puppy 圣诞小狗）；天气 8 种（sunny 晴、cloudy 阴、partly 多云、
   rain 雨、snow 雪、wind 风、fog 雾、thunder 雷阵雨）；节日 9 种
   （christmas_tree 圣诞树、fireworks 烟花、firecracker 鞭炮、tangyuan 汤圆、
   mooncake 月饼、zongzi 粽子、qixi 七夕双心鹊桥、cake 生日蛋糕、
   pumpkin 南瓜灯）。
-  选图优先级：节日 > 天气 > 文字关键词 > 日期轮换（日常 14 种）。
+  选图优先级：节日 > 天气 > 文字关键词 > 日期轮换（日常 15 种）。
   节日表：公历固定（元旦/情人节/儿童节/国庆/万圣节/平安夜/圣诞/跨年）
   + 农历 2026–2027 日期表（除夕/春节/元宵/端午/七夕/中秋，需逐年续表）。
   用法：`make_card.py --weather rain 日期 "行"...` 传当天天气；
