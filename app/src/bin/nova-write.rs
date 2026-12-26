@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.5 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.6 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //!
@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.5";
+const VERSION: &str = "0.6.6";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -667,6 +667,7 @@ struct Args {
     precharge_secs: u64,
     d4_byte: u8,
     hold: HoldMode,
+    hold_secs: u64, // sleep hold duration, default 20 (compat)
     passes: u32,
     scan: bool,
     tx_driver: Option<u8>,
@@ -688,6 +689,7 @@ fn parse_args() -> Result<Args, i32> {
         precharge_secs: 30,
         d4_byte: 0x80,
         hold: HoldMode::Sleep,
+        hold_secs: 20,
         passes: 1,
         scan: false,
         tx_driver: None,
@@ -766,6 +768,16 @@ fn parse_args() -> Result<Args, i32> {
                     other => eprintln!("unknown --hold value: {other:?} (feed|sleep|sparse)"),
                 }
             }
+            "--hold-seconds" => {
+                i += 1;
+                match argv.get(i).and_then(|v| v.parse::<u64>().ok()) {
+                    Some(v) if (10..=60).contains(&v) => a.hold_secs = v,
+                    other => {
+                        eprintln!("bad --hold-seconds value: {other:?} (integer 10-60, default 20)");
+                        return Err(2);
+                    }
+                }
+            }
             "--passes" => {
                 i += 1;
                 if let Some(v) = argv.get(i) {
@@ -776,7 +788,7 @@ fn parse_args() -> Result<Args, i32> {
                 println!(
                     "nova-write v{VERSION} — write an image to the Huawei Nova e-ink case via Cap ST25R3916\n\
                      usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--nearest] [--preview OUT.png]\n\
-                     \x20      [--precharge-seconds 30] [--hold sleep|feed|sparse] [--passes 1]\n\
+                     \x20      [--precharge-seconds 30] [--hold sleep|feed|sparse] [--hold-seconds 20] [--passes 1]\n\
                      \x20      [--d4-byte 80] [--tx-driver D0] [--spi /dev/spidev0.2] [--no-power] [--log PATH] [--events]\n\
                      \n\
                      settled recipe (hardware-verified 2026-12-22): best coupling spot (--scan score ~18/26),\n\
@@ -795,7 +807,9 @@ fn parse_args() -> Result<Args, i32> {
                      \x20 this only converts and exits (no hardware touched) — check before writing.\n\
                      default mode is DRY-RUN (wake/D1/D8/PIN only, no image sent);\n\
                      --write-test sends the current image (--image if given, else built-in card) and refreshes.\n\
-                     --hold sleep (DEFAULT): silent 20 s after D4. feed (DE every 500 ms) and sparse\n\
+                     --hold sleep (DEFAULT): silent hold after D4, --hold-seconds N (10-60,
+                     \x20 default 20) sets its length. Longer (35-40 s) helps when the picture
+                     \x20 comes out faded / top-half ghosting (cold panel, weak refresh energy). feed (DE every 500 ms) and sparse\n\
                      \x20 (DE every 2 s) are PROVEN HARMFUL on hardware — DE during the refresh current\n\
                      \x20 peak (~8 s after D4) breaks the waveform (68CA, dark-grey reversal). Do not use.\n\
                      --passes N: repeat D4+hold N times without re-sending D3/PIN (default 1).\n\
@@ -1475,8 +1489,11 @@ fn run() -> Result<(), i32> {
         // --- field hold during refresh ---
         match args.hold {
             HoldMode::Sleep => {
-                log.line("hold mode=sleep: silent 20 s, no DE (keep still)");
-                sleep_with_progress(&mut chip, &mut log, "hold", 20)?;
+                log.line(&format!(
+                    "hold mode=sleep: silent {} s, no DE (keep still)",
+                    args.hold_secs
+                ));
+                sleep_with_progress(&mut chip, &mut log, "hold", args.hold_secs)?;
                 log.line("hold done (sleep)");
             }
             HoldMode::Sparse => {

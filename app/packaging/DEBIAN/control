@@ -1,12 +1,14 @@
 Package: nova-case
-Version: 0.12.3
+Version: 0.12.4
 Architecture: arm64
 Maintainer: Buzz <buzz@localhost>
 Section: APPLaunch
 Depends: libc6
 Recommends: curl | wget, fonts-dejavu-core
 Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
- GUI app v0.12.3 (blocking 500ms pipe drain after child exit so
+ GUI app v0.12.4 (Hold time param 20/30/35/40/50s default 35
+ persisted in config.toml for faded/top-ghost writes; blocking
+ 500ms pipe drain after child exit so
  final RESULT/@EVT cannot be lost to a race; Stopping RF title
  latched, no post-SIGKILL flash; LOW POWER/FAILED D4 pill;
  Stopping RF without do-not-move; NFC status short-circuit while
@@ -17,8 +19,9 @@ Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
  (unprivileged UI in /usr/bin, like zero-cellular): write +
  coupling scan modes, expert-locked params, dither preview with
  dual-dimension warnings, phase write screen with long-Esc abort,
- on-screen log with optional save. Bundles nova-write v0.6.5
- protocol core (abort-cut transceive returns abort sentinel /
+ on-screen log with optional save. Bundles nova-write v0.6.6
+ protocol core (--hold-seconds sleep-hold length; abort-cut
+ transceive returns abort sentinel /
  exit 130, not no-answer; run()->Result so Chip/Power Drop always
  runs and ext_5v_out turns off; WTX/Sparse/Feed abort checks;
  exact-size

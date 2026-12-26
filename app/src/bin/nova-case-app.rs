@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.12.3 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.12.4 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.5 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.6 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.12.4: Hold time param (20/30/35/40/50 s, default 35, persisted
+//! as hold_seconds in config.toml) passed to nova-write
+//! --hold-seconds; faded/top-ghost writes (2026-12-25/26, protocol
+//! perfect, score 18/26) point at refresh energy/waveform time, so
+//! the silent sleep hold defaults longer than the old fixed 20 s.
 //! v0.12.3: review round-4 fixes — after try_wait() reaps
 //! nova-write, drain its pipe with a 500 ms recv_timeout (reader
 //! threads EOF + drop tx, so this normally returns in ~1 ms) so
@@ -69,7 +74,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.12.3";
+const VERSION: &str = "0.12.4";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -577,6 +582,79 @@ fn config_daily_sources() -> Vec<String> {
     let path = format!("{}/.config/nova-case/config.toml", home_dir());
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     daily_sources_from_config(&text)
+}
+
+/// Hold-time choices shown in Params (v0.12.4). 35 is the default:
+/// the old fixed 20 s sleep hold left faded/top-ghost pictures on
+/// 2026-12-25/26 despite perfect protocol logs.
+const HOLD_TIME_OPTS: [u64; 5] = [20, 30, 35, 40, 50];
+const DEFAULT_HOLD_SECS: u64 = 35;
+/// Minimal config parse: `hold_seconds = 35` (10..=60 accepted,
+/// snapped to the nearest offered choice on load).
+fn parse_config_hold_seconds(text: &str) -> Option<u64> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("hold_seconds") {
+            if !rest.starts_with([' ', '\t', '=']) {
+                continue;
+            }
+            let v: u64 = rest
+                .trim_start_matches([' ', '\t', '='])
+                .trim()
+                .trim_matches('"')
+                .parse()
+                .ok()?;
+            if (10..=60).contains(&v) {
+                return Some(
+                    *HOLD_TIME_OPTS
+                        .iter()
+                        .min_by_key(|o| o.abs_diff(v))
+                        .unwrap(),
+                );
+            }
+            return None;
+        }
+    }
+    None
+}
+fn config_hold_seconds() -> u64 {
+    let path = format!("{}/.config/nova-case/config.toml", home_dir());
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    parse_config_hold_seconds(&text).unwrap_or(DEFAULT_HOLD_SECS)
+}
+/// Merge `hold_seconds = N` into existing config text, preserving
+/// every other line (pure, unit-tested).
+fn merge_config_hold_seconds(text: &str, secs: u64) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut done = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if !done
+            && !t.starts_with('#')
+            && t.strip_prefix("hold_seconds")
+                .is_some_and(|r| r.starts_with([' ', '\t', '=']))
+        {
+            out.push(format!("hold_seconds = {secs}"));
+            done = true;
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    if !done {
+        out.push(format!("hold_seconds = {secs}"));
+    }
+    out.join("\n") + "\n"
+}
+fn save_hold_seconds(secs: u64) {
+    let dir = format!("{}/.config/nova-case", home_dir());
+    let path = format!("{dir}/config.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(&path, merge_config_hold_seconds(&text, secs));
+    }
 }
 /// Short label for the fetching screen: primary host (+mirror).
 fn daily_sources_label(sources: &[String]) -> String {
@@ -1163,6 +1241,7 @@ impl Hold {
 struct Params {
     precharge: u64, // 15..=60, default 30 (settled recipe)
     passes: u32,    // default 1
+    hold_secs: u64, // HOLD_TIME_OPTS, default 35 (v0.12.4)
     save_log: bool, // default false: log on screen only
     // expert layer (session-only, reset on every app start):
     hold: Hold,
@@ -1174,6 +1253,7 @@ impl Default for Params {
         Params {
             precharge: 30,
             passes: 1,
+            hold_secs: DEFAULT_HOLD_SECS,
             save_log: false,
             hold: Hold::Sleep,
             d4_byte: 0x80,
@@ -1190,19 +1270,28 @@ impl Params {
         self.d4_byte = 0x80;
         self.tx_driver = None;
     }
-    /// Visible param rows: 0 precharge, 1 passes, 2 save log,
-    /// 3 Advanced header, then (unlocked) 4 hold, 5 d4, 6 tx.
+    /// Visible param rows: 0 precharge, 1 passes, 2 hold time,
+    /// 3 save log, 4 Advanced header, then (unlocked) 5 hold mode,
+    /// 6 d4, 7 tx.
     fn row_count(unlocked: bool) -> usize {
-        if unlocked { 7 } else { 4 }
+        if unlocked { 8 } else { 5 }
     }
     fn adjust(&mut self, idx: usize, dir: i32, unlocked: bool) {
         match idx {
             0 => self.precharge = (self.precharge as i32 + dir * 5).clamp(15, 60) as u64,
             1 => self.passes = (self.passes as i32 + dir).clamp(1, 5) as u32,
-            2 => self.save_log = !self.save_log,
-            4 if unlocked => self.hold = self.hold.cycle(dir),
-            5 if unlocked => self.d4_byte = if self.d4_byte == 0x80 { 0x00 } else { 0x80 },
-            6 if unlocked => {
+            2 => {
+                let i = HOLD_TIME_OPTS
+                    .iter()
+                    .position(|o| *o == self.hold_secs)
+                    .unwrap_or(2) as i32;
+                let n = HOLD_TIME_OPTS.len() as i32;
+                self.hold_secs = HOLD_TIME_OPTS[(i + dir).rem_euclid(n) as usize];
+            }
+            3 => self.save_log = !self.save_log,
+            5 if unlocked => self.hold = self.hold.cycle(dir),
+            6 if unlocked => self.d4_byte = if self.d4_byte == 0x80 { 0x00 } else { 0x80 },
+            7 if unlocked => {
                 let opts: [Option<u8>; 4] = [None, Some(0xD0), Some(0xD8), Some(0xE0)];
                 let i = opts.iter().position(|o| *o == self.tx_driver).unwrap() as i32;
                 self.tx_driver = opts[(i + dir).rem_euclid(4) as usize];
@@ -1493,12 +1582,12 @@ fn s_save_allowed(log_saved: bool) -> bool {
 fn packet_eta_secs(packets: usize) -> u64 {
     ((packets as f64 * 0.028).ceil() as u64).max(1)
 }
-/// Whole-write estimate: precharge + D3 + D4 (~2.2 s) + 20 s hold/pass.
+/// Whole-write estimate: precharge + D3 + D4 (~2.2 s) + hold/pass.
 fn total_eta_secs(params: &Params, packets: usize) -> u64 {
     let t = params.precharge as f64
         + packet_eta_secs(packets) as f64
         + 2.2
-        + 20.0 * params.passes as f64;
+        + params.hold_secs as f64 * params.passes as f64;
     t.round() as u64
 }
 /// Mini-log line: compress "[ 30.726s] msg" to "[30s] msg" and
@@ -1601,7 +1690,7 @@ fn nova_write_bin() -> String {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for name in ["nova-write", "nova-write-v0.6.5", "nova-write-v0.6.4"] {
+            for name in ["nova-write", "nova-write-v0.6.6", "nova-write-v0.6.5"] {
                 let cand = dir.join(name);
                 if cand.exists() {
                     return cand.to_string_lossy().to_string();
@@ -1720,6 +1809,8 @@ fn write_args(params: &Params, image: &ImageChoice, log_path: &Option<String>) -
         params.precharge.to_string(),
         "--hold".into(),
         params.hold.arg().into(),
+        "--hold-seconds".into(),
+        params.hold_secs.to_string(),
         "--passes".into(),
         params.passes.to_string(),
         "--d4-byte".into(),
@@ -2206,7 +2297,7 @@ impl App {
         fb.text(205, 47, &format!("pre {}s", p.precharge), TEXT_PRI);
         fb.text(205, 61, &format!("pass {} d4 {:02X}", p.passes, p.d4_byte), TEXT_PRI);
         let hold_col = if p.hold == Hold::Sleep { ACCENT } else { RED };
-        chip(fb, 205, 76, &format!("hold {}", p.hold.arg()), hold_col);
+        chip(fb, 205, 76, &format!("hold {} {}s", p.hold.arg(), p.hold_secs), hold_col);
         match self.precheck_summary() {
             Some(s) => {
                 let col = if s.contains("STRONG") {
@@ -2411,6 +2502,12 @@ impl App {
             ("Precharge".into(), format!("{} s", p.precharge), false, p.precharge != d.precharge),
             ("Passes".into(), format!("{}", p.passes), false, p.passes != d.passes),
             (
+                "Hold time".into(),
+                format!("{} s", p.hold_secs),
+                false,
+                p.hold_secs != d.hold_secs,
+            ),
+            (
                 "Save log".into(),
                 if p.save_log { "ON (file)".into() } else { "OFF (screen)".into() },
                 false,
@@ -2452,7 +2549,7 @@ impl App {
                 fb.round_frame(9, y - 2, 302, 13, 4, ACCENT);
             }
             fb.text(14, y, label, if selected { TEXT_PRI } else { TEXT_SEC });
-            let shown = if selected && i != 3 {
+            let shown = if selected && i != 4 {
                 format!("< {value} >")
             } else {
                 value.clone()
@@ -2468,7 +2565,7 @@ impl App {
             };
             fb.text(308 - text_w(&shown, false), y, &shown, vc);
         }
-        if self.param_sel == 3 {
+        if self.param_sel == 4 {
             let act = if self.advanced_unlocked {
                 "Lock"
             } else if self.advanced_confirm {
@@ -3165,9 +3262,10 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
     let mut lines: Vec<String> = vec![
         format!("writing: {}", image.label),
         format!(
-            "pre {}s hold {} pass {} d4 {:02X} log {}",
+            "pre {}s hold {} {}s pass {} d4 {:02X} log {}",
             app.params.precharge,
             app.params.hold.arg(),
+            app.params.hold_secs,
             app.params.passes,
             app.params.d4_byte,
             if app.params.save_log { "file" } else { "screen" }
@@ -3462,13 +3560,13 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
     let mut app = demo_app();
     let write_lines: Vec<String> = vec![
         "writing: [built-in] Buzz card".into(),
-        "pre 30s hold sleep pass 1 d4 80 log screen".into(),
+        "pre 30s hold sleep 35s pass 1 d4 80 log screen".into(),
         "[  0.413s] RESULT: WAKE_OK chosen=0x7A after 1 rounds".into(),
         "[  0.725s] RESULT: AUTH_OK".into(),
         "[  0.726s] precharge: holding field 30 s before D3 (keep the case still)".into(),
         "[ 30.726s] phase D3: sending 103 packets".into(),
         "[ 33.744s] RESULT: D3_OK (103 packets in 3.0s)".into(),
-        "[ 35.984s] hold mode=sleep: silent 20 s, no DE (keep still)".into(),
+        "[ 35.984s] hold mode=sleep: silent 35 s, no DE (keep still)".into(),
     ];
     match name {
         "font" => {
@@ -3548,10 +3646,10 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
         }
         "params" | "params-confirm" | "params-unlocked" => {
             if name == "params-confirm" {
-                app.param_sel = 3;
+                app.param_sel = 4;
                 app.advanced_confirm = true;
             } else if name == "params-unlocked" {
-                app.param_sel = 4;
+                app.param_sel = 5;
                 app.advanced_unlocked = true;
                 app.params.hold = Hold::Feed;
             }
@@ -3800,7 +3898,10 @@ fn main() {
         }
     }
     let mut app = App {
-        params: Params::default(), // expert layer always starts locked/default
+        params: Params {
+            hold_secs: config_hold_seconds(),
+            ..Params::default()
+        }, // expert layer always starts locked/default
         images: vec![ImageChoice::builtin()],
         img_sel: 0,
         menu_sel: 0,
@@ -3976,16 +4077,22 @@ fn main() {
                     app.advanced_confirm = false;
                 }
                 Key::Left | Key::Char('h') => {
-                    app.params.adjust(app.param_sel, -1, app.advanced_unlocked)
+                    app.params.adjust(app.param_sel, -1, app.advanced_unlocked);
+                    if app.param_sel == 2 {
+                        save_hold_seconds(app.params.hold_secs);
+                    }
                 }
                 Key::Right | Key::Char('l') => {
-                    app.params.adjust(app.param_sel, 1, app.advanced_unlocked)
+                    app.params.adjust(app.param_sel, 1, app.advanced_unlocked);
+                    if app.param_sel == 2 {
+                        save_hold_seconds(app.params.hold_secs);
+                    }
                 }
                 Key::Enter => {
-                    if app.param_sel == 3 {
+                    if app.param_sel == 4 {
                         if app.advanced_unlocked {
                             app.advanced_unlocked = false;
-                            app.param_sel = 3;
+                            app.param_sel = 4;
                         } else if app.advanced_confirm {
                             app.advanced_unlocked = true;
                             app.advanced_confirm = false;
@@ -3994,6 +4101,9 @@ fn main() {
                         }
                     } else {
                         app.params.adjust(app.param_sel, 1, app.advanced_unlocked);
+                        if app.param_sel == 2 {
+                            save_hold_seconds(app.params.hold_secs);
+                        }
                     }
                 }
                 Key::Esc | Key::Char('q') => {
@@ -4001,7 +4111,7 @@ fn main() {
                     // this run only; restart restores defaults).
                     app.advanced_unlocked = false;
                     app.advanced_confirm = false;
-                    app.param_sel = app.param_sel.min(3);
+                    app.param_sel = app.param_sel.min(4);
                     screen = Screen::Home;
                 }
                 _ => {}
@@ -4271,6 +4381,13 @@ mod tests {
         assert_eq!(p.precharge, 30);
         assert_eq!(p.hold, Hold::Sleep);
         assert_eq!(p.passes, 1);
+        assert_eq!(p.hold_secs, 35);
+        // hold time cycles the offered choices
+        p.adjust(2, 1, false);
+        assert_eq!(p.hold_secs, 40);
+        p.adjust(2, -1, false);
+        p.adjust(2, -1, false);
+        assert_eq!(p.hold_secs, 30);
         assert_eq!(p.d4_byte, 0x80);
         assert!(!p.save_log);
         assert!(!p.is_lab());
@@ -4280,19 +4397,19 @@ mod tests {
         }
         assert_eq!(p.precharge, 15);
         // expert rows inert while locked
-        p.adjust(4, 1, false);
-        assert_eq!(p.hold, Hold::Sleep);
         p.adjust(5, 1, false);
+        assert_eq!(p.hold, Hold::Sleep);
+        p.adjust(6, 1, false);
         assert_eq!(p.d4_byte, 0x80);
         // unlocked expert changes + lab flag + reset
-        p.adjust(4, 1, true);
+        p.adjust(5, 1, true);
         assert_eq!(p.hold, Hold::Feed);
         assert!(p.is_lab());
         p.reset_expert();
         assert_eq!(p.hold, Hold::Sleep);
         assert!(!p.is_lab());
-        assert_eq!(Params::row_count(false), 4);
-        assert_eq!(Params::row_count(true), 7);
+        assert_eq!(Params::row_count(false), 5);
+        assert_eq!(Params::row_count(true), 8);
     }
 
     #[test]
@@ -4310,6 +4427,7 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--hold", "sleep"]));
         assert!(a.windows(2).any(|w| w == ["--precharge-seconds", "30"]));
         assert!(a.windows(2).any(|w| w == ["--passes", "1"]));
+        assert!(a.windows(2).any(|w| w == ["--hold-seconds", "35"]));
         assert!(a.windows(2).any(|w| w == ["--log", "/dev/null"]));
         // ordinary image: Atkinson (no --nearest) in write+preview
         assert!(!a.iter().any(|s| s == "--nearest"));
@@ -4331,6 +4449,27 @@ mod tests {
         assert!(a.starts_with("[UTF#") && a.ends_with("]_v2.png"), "{a}");
         assert_ne!(a, b);
         assert_eq!(sanitize_name("plain.jpg"), "plain.jpg");
+    }
+
+    #[test]
+    fn config_hold_seconds_parse_and_merge() {
+        assert_eq!(parse_config_hold_seconds("hold_seconds = 40\n"), Some(40));
+        assert_eq!(parse_config_hold_seconds("hold_seconds=20\n"), Some(20));
+        // off-menu values snap to the nearest offered choice
+        assert_eq!(parse_config_hold_seconds("hold_seconds = 33\n"), Some(35));
+        assert_eq!(parse_config_hold_seconds("# hold_seconds = 40\n"), None);
+        assert_eq!(parse_config_hold_seconds("hold_seconds_extra = 40\n"), None);
+        assert_eq!(parse_config_hold_seconds("hold_seconds = 5\n"), None);
+        assert_eq!(parse_config_hold_seconds("hold_seconds = 90\n"), None);
+        let merged = merge_config_hold_seconds(
+            "daily_url = \"https://x/l.json\"\nhold_seconds = 20\n",
+            40,
+        );
+        assert!(merged.contains("daily_url"), "{merged}");
+        assert!(merged.contains("hold_seconds = 40"), "{merged}");
+        assert!(!merged.contains("hold_seconds = 20"), "{merged}");
+        let added = merge_config_hold_seconds("", 35);
+        assert_eq!(added, "hold_seconds = 35\n");
     }
 
     #[test]
@@ -4382,10 +4521,10 @@ mod tests {
 
     #[test]
     fn total_eta_includes_precharge_and_hold() {
-        let p = Params::default(); // 30 + 3 + 2.2 + 20 = 55
-        assert_eq!(total_eta_secs(&p, 103), 55);
+        let p = Params::default(); // 30 + 3 + 2.2 + 35 = 70
+        assert_eq!(total_eta_secs(&p, 103), 70);
         let p2 = Params { passes: 2, ..Params::default() };
-        assert_eq!(total_eta_secs(&p2, 103), 75);
+        assert_eq!(total_eta_secs(&p2, 103), 105);
     }
 
     #[test]

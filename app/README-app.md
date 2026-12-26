@@ -1,11 +1,20 @@
-# NovaCase v0.12.3 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.12.4 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.5` as a subprocess with `--events`
+bundled `nova-write v0.6.6` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.12.3 (review round-4 fixes): after
+isolated from GUI risk. v0.12.4 (faded-write fix): new **Hold
+time** param (20/30/35/40/50 s, default 35, persisted as
+`hold_seconds` in `~/.config/nova-case/config.toml`) passed to
+nova-write `--hold-seconds`. On 2026-12-25/26 two writes with
+perfect protocol logs (1-round wake, 101 D3 packets all 9000,
+D4 SW=9000, scan 18/26 at 100%) still came out faded with a
+ghosted top half — refresh energy / waveform time, not coupling
+or data. The silent sleep hold therefore defaults to 35 s
+instead of the old fixed 20 s. **If a write looks faded, first
+try Hold time 35-40 s, then Passes 2.** v0.12.3 (review round-4 fixes): after
 try_wait() reaps nova-write, its output pipe is drained with a
 500 ms recv_timeout (reader threads EOF and drop tx, so this
 normally returns in ~1 ms) so the final RESULT/@EVT lines cannot
@@ -49,7 +58,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.12.3_arm64.deb
+sudo dpkg -i nova-case-app-v0.12.4_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```
@@ -142,7 +151,9 @@ badge when expert params deviate from the settled recipe.
   SIGTERM lets nova-write turn the RF field OFF, then SIGKILL after
   2.8 s if needed. L toggles full log; result banner at the end.
 - **Params**: regular = Precharge (15–60 s, default 30), Passes
-  (1–5), Save log. Hold mode / D4 byte4 / TX driver live under
+  (1–5), Hold time (20/30/35/40/50 s, default 35; persisted in
+  config.toml — faded picture: try 35-40 s, then Passes 2),
+  Save log. Hold mode / D4 byte4 / TX driver live under
   **Advanced [Locked]** (Enter twice to unlock; feed/sparse marked
   !HARMFUL). Expert values are session-only — restart restores the
   settled recipe. Selected value shows `< >`, non-defaults amber.
@@ -152,7 +163,17 @@ badge when expert params deviate from the settled recipe.
   (version/extension preserved), non-ASCII names shown as
   `[UTF#xxxx]`, detail line with size/date.
 
-## nova-write v0.6.5 changes (only these)
+## nova-write v0.6.6 changes (only these)
+
+New `--hold-seconds N` (integer 10-60, default 20 for CLI
+compatibility; invalid values exit 2): length of the silent
+sleep field hold after D4. The app passes its Hold time param
+(default 35). Feed/sparse holds are unchanged (still proven
+harmful). Version bumped 0.6.5 -> 0.6.6; the app looks for
+`nova-write-v0.6.6` after plain `nova-write`. Protocol core /
+APDU whitelist / PIN unchanged.
+
+## nova-write v0.6.5 changes
 
 `IsoDep::apdu` / `continue_chain`: when a transceive returns no
 data because the interrupt wait was cut short by an abort request,
@@ -195,7 +216,7 @@ device), nearest-mode write on the real case, plus earlier items:
 APPLaunch fb0/evdev grab behaviour, udev group access + overlay
 oneshot + tmpfiles LED permission on real hardware, SIGTERM
 field-off timing mid-write, scan Write-Now handoff, GUI end-to-end
-write. Host-verified: unit tests — app 42 (incl. late-final-line pipe drain + backstop
+write. Host-verified: unit tests — app 43 (incl. late-final-line pipe drain + backstop
 timeout, terminal D4 phase-pill colour, WRITE_DONE outcome, preview-origin, text-weight, cap-node and temp-path cases; plus latest.json parse,
 image URL join, daily_url/daily_mirror config, mirror fallback
 order/cancel/both-fail, daily nearest write+preview args, cache
@@ -203,7 +224,7 @@ filename, curl error classes), nova-write 20 (incl. abort-vs-no-answer sentinel,
 solid-block zero-speckle + intermediate-colour mapping), probe 7;
 both default daily sources answered HTTP 200 from the host
 (latest.json + mirror PNG, same 48,786-byte card); demo renders of
-the v0.12.3 screens (screens-v0.12.3.png: WRITE DONE green /
+the v0.12.4 screens (screens-v0.12.4.png: WRITE DONE green /
 LOW POWER (68CA) amber with amber D4 pill / FAILED red /
 Stopping RF without do-not-move / scan Write (WARN) / Preview
 D3 line);
