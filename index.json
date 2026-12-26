@@ -1,5 +1,28 @@
 [
   {
+    "date": "2026-12-26",
+    "text": [
+      "聖誕過後，週六慢下來。",
+      "杭州雲少天晴，最高四度。",
+      "穿厚一點，去曬曬太陽。"
+    ],
+    "motif": "partly",
+    "weather": "partly",
+    "festival": null,
+    "seal": {
+      "dx": -8.1,
+      "dy": 5.9,
+      "angle": 2.35
+    },
+    "white_pct": 91.607,
+    "black_pct": 2.754,
+    "red_pct": 2.072,
+    "yellow_pct": 1.349,
+    "non_white_pct": 8.393,
+    "non_palette_pct": 2.218,
+    "image": "cards/2026-12-26.png"
+  },
+  {
     "date": "2026-12-25",
     "text": [
       "聖誕快樂，Buzz。",
