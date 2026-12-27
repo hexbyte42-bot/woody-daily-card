@@ -1,0 +1,23 @@
+{
+  "date": "2026-12-27",
+  "text": [
+    "週日放晴，最高八度。",
+    "昨天捂熱的殼，",
+    "今天也先曬曬太陽。"
+  ],
+  "motif": "sunny",
+  "weather": "sunny",
+  "festival": null,
+  "seal": {
+    "dx": -6.0,
+    "dy": -1.0,
+    "angle": -1.53
+  },
+  "white_pct": 91.847,
+  "black_pct": 2.029,
+  "red_pct": 2.222,
+  "yellow_pct": 2.091,
+  "non_white_pct": 8.153,
+  "non_palette_pct": 1.811,
+  "image": "cards/2026-12-27.png"
+}
