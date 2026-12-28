@@ -1,18 +1,25 @@
-# NovaCase v0.13.0 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.13.1 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.6` as a subprocess with `--events`
+bundled `nova-write v0.6.7` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.13.0: **Web upload mode** (Home >
+isolated from GUI risk. v0.13.1: web crop page style presets
+(original / texture / ink; texture = LOMO gain-bias 1.7x-73.1
+with 0.1 cross-channel crosstalk, gain slider 1.0-1.7; ink =
+BT.601 luma; parameters borrowed from qpoll-lite conclusions,
+no code copied), stepwise-halving downscale approximating area
+average, palette yellow(245,205,0)/red(200,0,0) synced JS+Rust,
+non-white warning tiers relaxed (>41% yellow note, >70% red;
+level-1 no longer gates write behind confirm). v0.13.0: **Web upload mode** (Home >
 Web upload, or U) — embedded std-only HTTP server on LAN
 port 8080 (falls back 8081-8084), screen shows IP:port + a
 4-digit pairing code. Phone browser (same Wi-Fi) opens the
 page, picks a photo, crops on canvas (drag pan, pinch/slider
 zoom, 90-degree rotate, fixed 552:768 frame) with live
 four-colour Atkinson dither preview (JS, same CIELAB palette
-math as nova-write; non-white ratio with 34/41% warnings),
+math as nova-write; non-white ratio with relaxed warning tiers (>41% note, >70% strong)),
 then submits the finished 552x768 PNG. Saved to
 `~/nova-images/web-<unix>.png`, opened in Preview and written
 with `--nearest` (already dithered — no second dither).

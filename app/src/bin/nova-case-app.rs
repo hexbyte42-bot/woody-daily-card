@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.13.0 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.13.1 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.6 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.7 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.13.1: web style presets (orig/texture LOMO/ink BT.601) +
+//! texture gain slider, stepwise-halving downscale, relaxed
+//! non-white warning tiers (>41% note, >70% strong; level-1 no
+//! longer needs write confirm), palette yellow(245,205,0)/
+//! red(200,0,0) synced JS+Rust (nova-write v0.6.7).
 //! v0.13.0: Web upload mode (Home item / U key) — embedded std-only
 //! HTTP server on LAN :8080 with a 4-digit pairing code shown on
 //! device; phone browser crops (pan/pinch/slider zoom/rotate,
@@ -82,7 +87,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.13.0";
+const VERSION: &str = "0.13.1";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -1562,11 +1567,15 @@ struct Warn {
     high_noise: bool,
 }
 fn warning_level(ratio: f64, packets: usize) -> Warn {
-    let ratio_lvl = if ratio > 0.41 { 2 } else if ratio > 0.34 { 1 } else { 0 };
+    // v0.13.1 relaxed tiers (qpoll-lite conclusions): Atkinson
+    // photos over the old 41% line usually refresh; fit and
+    // temperature dominate. >41% = note (level 1, no confirm
+    // gate), >70% = strong (level 2). Packet dimension unchanged.
+    let ratio_lvl = if ratio > 0.70 { 2 } else if ratio > 0.41 { 1 } else { 0 };
     let pkt_lvl = if packets > 300 { 2 } else if packets > 220 { 1 } else { 0 };
     Warn {
         level: ratio_lvl.max(pkt_lvl),
-        high_noise: ratio <= 0.34 && packets > 220,
+        high_noise: ratio <= 0.41 && packets > 220,
     }
 }
 fn packet_grade(packets: usize) -> (&'static str, u16) {
@@ -1708,7 +1717,7 @@ fn nova_write_bin() -> String {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for name in ["nova-write", "nova-write-v0.6.6", "nova-write-v0.6.5"] {
+            for name in ["nova-write", "nova-write-v0.6.7", "nova-write-v0.6.6"] {
                 let cand = dir.join(name);
                 if cand.exists() {
                     return cand.to_string_lossy().to_string();
@@ -2490,7 +2499,7 @@ impl App {
         let is_daily = is_daily_path(self.cur_image().path.as_deref());
         // Daily adds an R Re-dl chip; shorten Write to "Y" there so
         // Esc Back still fits the 320px bottom bar (Enter also works).
-        let mut chips: Vec<(&str, &str)> = vec![if warn.level > 0 {
+        let mut chips: Vec<(&str, &str)> = vec![if warn.level >= 2 {
             ("Y", "Write(confirm)")
         } else if is_daily {
             ("Y", "Write")
@@ -2941,7 +2950,7 @@ fn draw_scan_screen(
     fb.text(12, 112, "hold still at ~18/26, then write", CYAN_SOFT);
     fb.text(252, 112, &format!("peak {peak}"), TEXT_SEC);
     if warn && !done {
-        fb.text_bold(12, 126, "! image WARN - Enter asks confirm", AMBER);
+        fb.text_bold(12, 126, "! image WARN - check Preview", AMBER);
     } else if !last.is_empty() {
         fb.text(12, 126, &compact_log_line(last, 296), TEXT_DIM);
     }
@@ -3939,14 +3948,15 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
         }
         "preview" | "preview-orange" | "preview-red" | "preview-grey" => {
             let (ratio, packets) = match name {
-                "preview-orange" => (0.38, 180),
-                "preview-red" => (0.634, 420),
+                "preview-orange" => (0.55, 180), // v0.13.1 level-1 note
+                "preview-red" => (0.75, 420), // v0.13.1 level-2 strong
                 "preview-grey" => (0.17, 360),
                 _ => (0.13, 103),
             };
             app.preview = Some(demo_preview(ratio, packets));
             app.preview_key = app.cur_image().key();
-            if name != "preview" {
+            // level-1 note (orange) has no confirm banner (v0.13.1)
+            if name == "preview-red" || name == "preview-grey" {
                 app.confirm_stage = 1;
             }
             app.draw_preview(fb);
@@ -4446,7 +4456,9 @@ fn maybe_write(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App, screen: &m
     if app.preview.is_none() {
         return;
     }
-    if lvl > 0 && app.confirm_stage == 0 {
+    // Only strong warnings (level 2) gate behind a confirm press;
+    // level-1 is a hint, never an intercept (v0.13.1).
+    if lvl >= 2 && app.confirm_stage == 0 {
         app.confirm_stage = 1;
         *screen = Screen::Preview;
         return;
@@ -4503,7 +4515,7 @@ mod tests {
         assert!(write_args(&Params::default(), &img, &None).iter().any(|s| s == "--nearest"));
         assert!(preview_args(&img, "/tmp/p.png").iter().any(|s| s == "--nearest"));
         // page carries the same palette as nova-write
-        assert!(WEB_HTML.contains("[240,190,0]") && WEB_HTML.contains("[200,40,35]"));
+        assert!(WEB_HTML.contains("[245,205,0]") && WEB_HTML.contains("[200,0,0]"));
         assert!(WEB_HTML.contains("552") && WEB_HTML.contains("/upload?code="));
     }
 
@@ -4684,10 +4696,11 @@ mod tests {
     #[test]
     fn warning_dual_dimension() {
         assert_eq!(warning_level(0.13, 103).level, 0);
-        assert_eq!(warning_level(0.34, 220).level, 0);
-        assert_eq!(warning_level(0.35, 100).level, 1);
-        assert_eq!(warning_level(0.41, 100).level, 1);
-        assert_eq!(warning_level(0.634, 100).level, 2);
+        assert_eq!(warning_level(0.41, 220).level, 0);
+        assert_eq!(warning_level(0.42, 100).level, 1);
+        assert_eq!(warning_level(0.682, 100).level, 1);
+        assert_eq!(warning_level(0.70, 100).level, 1);
+        assert_eq!(warning_level(0.71, 100).level, 2);
         // grey-bg failure case: low ratio, 360 packets
         let w = warning_level(0.17, 360);
         assert_eq!(w.level, 2);

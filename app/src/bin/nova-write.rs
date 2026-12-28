@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.6 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.7 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //!
@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.6";
+const VERSION: &str = "0.6.7";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -408,14 +408,16 @@ fn nonwhite_ratio(raw: &[u8]) -> f64 {
     nonwhite as f64 / (IMAGE_W * IMAGE_H) as f64
 }
 
-/// Non-white ratio power-risk warning (qpoll-lite dual-device
-/// measurements: <34% stable, >41% prone to current-starvation 68CA
-/// during refresh). Warning only, never a hard refusal.
+/// Non-white ratio power-risk warning. Thresholds relaxed in
+/// v0.6.7 per qpoll-lite conclusions: Atkinson-dithered photos
+/// above the old 41% line usually still refresh; coupling fit and
+/// panel temperature matter more. >70% stays a strong warning.
+/// Warning only, never a hard refusal.
 fn ratio_warning(ratio: f64) -> Option<&'static str> {
-    if ratio > 0.41 {
-        Some("STRONG WARNING: non-white ratio >41% — refresh current peak will very likely starve (68CA) and corrupt the waveform; strongly consider a brighter image")
-    } else if ratio > 0.34 {
-        Some("WARNING: non-white ratio >34% — above the measured stable band, refresh may starve (68CA); best coupling spot + full precharge essential")
+    if ratio > 0.70 {
+        Some("STRONG WARNING: non-white ratio >70% — refresh current peak will very likely starve (68CA) and corrupt the waveform; strongly consider a brighter image")
+    } else if ratio > 0.41 {
+        Some("WARNING: non-white ratio >41% — high coverage, but Atkinson-dithered images usually refresh; coupling fit and panel temperature matter more (warm the case, best spot, full precharge)")
     } else {
         None
     }
@@ -426,7 +428,7 @@ fn ratio_warning(ratio: f64) -> Option<&'static str> {
 // perceived BWRY e-ink colours rather than saturated primaries, so
 // error diffusion mixes toward what the panel actually shows:
 //   black (0,0,0), white (255,255,255),
-//   yellow (240,190,0), red (200,40,35).
+//   yellow (245,205,0), red (200,0,0) (v0.6.7 tweak, qpoll-lite).
 // Nearest-colour matching is done in CIELAB (D65); Atkinson error
 // diffusion runs in RGB and spreads only 6/8 of the error, which
 // keeps flip density (and thus refresh current) down vs
@@ -435,7 +437,7 @@ fn ratio_warning(ratio: f64) -> Option<&'static str> {
 // its CIELAB-nearest palette colour, so flat-colour artwork (the
 // daily card) stays flat — no halftone speckle in solid areas and
 // typically fewer D3 packets — at the cost of banding on photos.
-const PALETTE_RGB: [[u8; 3]; 4] = [[0, 0, 0], [255, 255, 255], [240, 190, 0], [200, 40, 35]];
+const PALETTE_RGB: [[u8; 3]; 4] = [[0, 0, 0], [255, 255, 255], [245, 205, 0], [200, 0, 0]];
 
 fn srgb_to_lab(r: f32, g: f32, b: f32) -> [f32; 3] {
     fn lin(c: f32) -> f32 {
@@ -796,13 +798,13 @@ fn parse_args() -> Result<Args, i32> {
                      \x20   sudo ./nova-write-v{VERSION} --write-test --image photo.jpg\n\
                      \n\
                      --image PATH: PNG/JPEG, center-cropped to 552x768 aspect, Atkinson-dithered to\n\
-                     \x20 black(0,0,0)/white(255,255,255)/yellow(240,190,0)/red(200,40,35) (CIELAB nearest).\n\
+                     \x20 black(0,0,0)/white(255,255,255)/yellow(245,205,0)/red(200,0,0) (CIELAB nearest).\n\
                      --nearest: no dithering — each pixel maps to its CIELAB-nearest palette colour.\n\
                      \x20 For flat-colour artwork (daily card): solid areas stay solid, no speckle,\n\
                      \x20 typically fewer D3 packets. Photos band; default Atkinson stays better there.\n\
                      \x20 Applies to --image conversion, so --preview shows exactly what is written.\n\
                      \x20 Without --image the built-in Buzz card is sent. Non-white ratio is printed:\n\
-                     \x20 >34% power-risk warning, >41% strong warning (refresh may starve, 68CA).\n\
+                     \x20 >41% coverage note, >70% strong warning (refresh may starve, 68CA).\n\
                      --preview OUT.png: export the converted result as PNG. Without --write-test/--scan\n\
                      \x20 this only converts and exits (no hardware touched) — check before writing.\n\
                      default mode is DRY-RUN (wake/D1/D8/PIN only, no image sent);\n\
@@ -1701,8 +1703,8 @@ mod tests {
         let solid = |rgb: [f32; 3]| dither_atkinson(&vec![rgb; 64 * 64], 64, 64);
         assert!(solid([255.0, 255.0, 255.0]).iter().all(|&c| c == 1));
         assert!(solid([0.0, 0.0, 0.0]).iter().all(|&c| c == 0));
-        assert!(solid([200.0, 40.0, 35.0]).iter().all(|&c| c == 3));
-        assert!(solid([240.0, 190.0, 0.0]).iter().all(|&c| c == 2));
+        assert!(solid([200.0, 0.0, 0.0]).iter().all(|&c| c == 3));
+        assert!(solid([245.0, 205.0, 0.0]).iter().all(|&c| c == 2));
         // Mid grey must halftone black/white only, roughly half non-white.
         let grey = solid([128.0, 128.0, 128.0]);
         assert!(grey.iter().all(|&c| c == 0 || c == 1), "grey leaked colour");
@@ -1714,10 +1716,10 @@ mod tests {
     #[test]
     fn ratio_warning_thresholds() {
         assert!(ratio_warning(0.13).is_none());
-        assert!(ratio_warning(0.34).is_none());
-        assert!(ratio_warning(0.35).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.41).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.42).unwrap().starts_with("STRONG WARNING"));
+        assert!(ratio_warning(0.41).is_none());
+        assert!(ratio_warning(0.42).unwrap().starts_with("WARNING"));
+        assert!(ratio_warning(0.70).unwrap().starts_with("WARNING"));
+        assert!(ratio_warning(0.71).unwrap().starts_with("STRONG WARNING"));
         assert!(ratio_warning(0.90).unwrap().starts_with("STRONG WARNING"));
     }
 
@@ -1830,7 +1832,7 @@ mod tests {
         assert_eq!(one([100.0, 100.0, 100.0]), 0); // darker grey -> black
         assert_eq!(one([200.0, 200.0, 200.0]), 1); // light grey -> white
         assert_eq!(one([255.0, 200.0, 100.0]), 2); // pale orange -> yellow
-        assert_eq!(one([250.0, 230.0, 150.0]), 2); // cream -> yellow, not white
+        assert_eq!(one([250.0, 230.0, 150.0]), 1); // cream -> white (v0.6.7 brighter yellow 245,205,0 tips it)
         assert_eq!(one([220.0, 115.0, 18.0]), 3); // burnt orange -> red, not yellow
         assert_eq!(one([180.0, 80.0, 80.0]), 3); // muted brick -> red
         assert_eq!(one([120.0, 160.0, 200.0]), 1); // sky blue -> white (no blue in palette)
