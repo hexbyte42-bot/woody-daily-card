@@ -1,11 +1,21 @@
-# NovaCase v0.14.0 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.1 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
 bundled `nova-write v0.6.10` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.14.0 (Neno review): **low-saturation
+isolated from GUI risk. v0.14.1: defaults pinned to the
+Daily recipe (precharge 30 s, hold 35 s, passes 1, pre-flush
+ON, D4 byte4 0x80); existing config.toml hold_seconds /
+pre_flush values are kept, not overwritten. D4 byte4 0x00 in
+Advanced is labelled `diag:68CA` — diagnostic only, since on
+the Cap antenna it always reports 68CA (verified 2026-12-28
+even for the daily card at 7.2% non-white). Photo conclusion:
+Cap power cannot fully refresh photo-grade images (stripes
+persist at vAdj 7.2% + 40.6% non-white); clustered dither
+vAdj<8% + non-white<45% is the best-effort ceiling, daily /
+line-art cards write solid. v0.14.0 (Neno review): **low-saturation
 lock** in colour matching (max-min<28 matches black/white only,
 JS+Rust — neutral grey sat nearer yellow than B/W under redmean
 and fed the yellow stripes); new default web dither **clustered
@@ -153,7 +163,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.14.0_arm64.deb
+sudo dpkg -i nova-case-app-v0.14.1_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```

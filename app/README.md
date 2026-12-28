@@ -6,8 +6,31 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.0**, nova-write **v0.6.10**.
+Current versions: nova-case-app **v0.14.1**, nova-write **v0.6.10**.
 Detailed per-version notes: see `README-app.md`.
+
+## Default (Daily) configuration — v0.14.1
+
+New-install defaults are pinned to the Daily-card recipe:
+**precharge 30 s, hold 35 s, passes 1, pre-flush ON,
+D4 byte4 0x80**. Existing `~/.config/nova-case/config.toml`
+values (`hold_seconds`, `pre_flush`) are **not** overwritten —
+they still win over these defaults.
+
+D4 byte4 `0x00` (Params > Advanced) is diagnostic only: it is
+the board's real power-check mode, and on the Cap's small
+antenna it **always reports 68CA** — verified 2026-12-28 even
+for the daily card itself (7.2% non-white, score 18/26). It
+proves power headroom is tight but cannot judge a write;
+everyday writes use `0x80`.
+
+Photo conclusion (2026-12-28): Cap power cannot fully refresh
+photo-grade images — yellow vertical stripes / fading persist
+even at clustered-dither vAdj 7.2% + 40.6% non-white with
+perfect protocol. Clustered steady dither with **vAdj<8% and
+non-white<45%** is the best-effort ceiling for photos;
+line-art / daily cards write solid. Photo-grade results need
+a bigger-antenna writer (dock) or a teardown direct-drive.
 
 ## Layout
 

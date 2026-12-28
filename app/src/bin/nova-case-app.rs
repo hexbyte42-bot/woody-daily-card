@@ -1,10 +1,24 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.0 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.1 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
 //! via evdev EVIOCGRAB, and runs nova-write v0.6.10 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.1: defaults pinned to the Daily-card recipe
+//! (precharge 30 s, hold 35 s, passes 1, pre-flush ON,
+//! D4 byte4 0x80). Existing config.toml values
+//! (hold_seconds / pre_flush) still win over the new-install
+//! defaults. D4 byte4 0x00 stays in Advanced as a diagnostic
+//! only: on the Cap's small antenna it always reports 68CA
+//! (verified 2026-12-28 even for the daily card, 7.2%
+//! non-white), so it proves tight power headroom but cannot
+//! judge a write; daily writes use 0x80. Photo conclusion
+//! 2026-12-28: Cap power cannot fully refresh photo-grade
+//! images (yellow stripes/fading persist at vAdj 7.2% +
+//! 40.6% non-white, score 18/26, perfect protocol);
+//! clustered dither with vAdj<8% + non-white<45% is the
+//! best-effort ceiling, line-art/daily cards write solid.
 //! v0.14.0 (Neno review): web low-saturation lock (max-min<28
 //! matches B/W only, JS+Rust; neutral grey was yellow under
 //! redmean); new default clustered steady dither (2x2 macro
@@ -127,7 +141,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.0";
+const VERSION: &str = "0.14.1";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -2710,7 +2724,7 @@ impl App {
             rows.push(("Hold mode".into(), p.hold.name().into(), p.hold != Hold::Sleep, p.hold != d.hold));
             rows.push((
                 "D4 byte4".into(),
-                format!("0x{:02X}{}", p.d4_byte, if p.d4_byte == 0 { " pwr-check" } else { "" }),
+                format!("0x{:02X}{}", p.d4_byte, if p.d4_byte == 0 { " diag:68CA" } else { "" }),
                 false,
                 p.d4_byte != d.d4_byte,
             ));
@@ -5566,6 +5580,20 @@ pre_flush = true
         z.rotate(552, 768);
         assert_eq!(z.rot, 0);
         assert!((z.cx - cx0).abs() < 1e-6 && (z.cy - cy0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn daily_default_params() {
+        // v0.14.1: new-install defaults = Daily recipe; existing
+        // config.toml values are parsed over these, not replaced.
+        let p = Params::default();
+        assert_eq!(p.precharge, 30);
+        assert_eq!(p.hold_secs, 35);
+        assert_eq!(p.passes, 1);
+        assert!(p.pre_flush);
+        assert_eq!(p.d4_byte, 0x80);
+        assert_eq!(parse_config_hold_seconds("hold_seconds = 20"), Some(20));
+        assert_eq!(parse_config_pre_flush("pre_flush = false"), Some(false));
     }
 
     #[test]
