@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.13.5 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.13.6 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
 //! via evdev EVIOCGRAB, and runs nova-write v0.6.9 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.13.6: web Bayer perturbation amplitude slider 0-32
+//! (default 16; fixed +-32 left portraits at adj 19.8% with
+//! checkerboard speckle; synthetic portrait amp32 adj 4.6% ->
+//! amp16 2.7%); adj>15% warning now mode-aware (in Bayer:
+//! lower amplitude/saturation or raise white-field; Atkinson:
+//! switch to Bayer).
 //! v0.13.5: web crop page dither-mode buttons (Bayer steady
 //! default / Atkinson) + adjacent-colour-change rate in the
 //! stat line (>15% stripe-risk warning). Offline 2026-12-28:
@@ -111,7 +117,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.13.5";
+const VERSION: &str = "0.13.6";
 const W: usize = 320;
 const H: usize = 170;
 

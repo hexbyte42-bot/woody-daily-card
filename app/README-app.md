@@ -1,11 +1,18 @@
-# NovaCase v0.13.5 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.13.6 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
 bundled `nova-write v0.6.9` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.13.5: web crop page gains
+isolated from GUI risk. v0.13.6: web Bayer perturbation
+amplitude slider 0-32 (default 16; fixed +-32 left a portrait
+at adjacent-colour-change 19.8% with checkerboard speckle on
+2026-12-28; synthetic portrait test amp32 adj 4.6% -> amp16
+2.7%, amp0 = plain quantize flat blocks). Adj>15% warning is
+mode-aware: in Bayer it suggests lowering amplitude/saturation
+or raising white-field, in Atkinson switching to Bayer.
+Reset restores amplitude 16. v0.13.5: web crop page gains
 dither-mode buttons — **Bayer steady** (default; 8x8 ordered,
 +-32 threshold perturbation, redmean nearest) / Atkinson —
 and the stat line shows adjacent-colour-change rate next to
