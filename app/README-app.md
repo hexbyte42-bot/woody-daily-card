@@ -1,13 +1,14 @@
-# NovaCase v0.14.1 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.2 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
 bundled `nova-write v0.6.10` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.14.1: defaults pinned to the
-Daily recipe (precharge 30 s, hold 35 s, passes 1, pre-flush
-ON, D4 byte4 0x80); existing config.toml hold_seconds /
+isolated from GUI risk. v0.14.2: pre-flush default OFF
+(Daily does not need it; Params can turn it on). v0.14.1:
+defaults pinned to the Daily recipe (precharge 30 s, hold
+35 s, passes 1, D4 byte4 0x80); existing config.toml hold_seconds /
 pre_flush values are kept, not overwritten. D4 byte4 0x00 in
 Advanced is labelled `diag:68CA` — diagnostic only, since on
 the Cap antenna it always reports 68CA (verified 2026-12-28
@@ -163,7 +164,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.14.1_arm64.deb
+sudo dpkg -i nova-case-app-v0.14.2_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```

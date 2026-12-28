@@ -6,13 +6,14 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.1**, nova-write **v0.6.10**.
+Current versions: nova-case-app **v0.14.2**, nova-write **v0.6.10**.
 Detailed per-version notes: see `README-app.md`.
 
-## Default (Daily) configuration — v0.14.1
+## Default (Daily) configuration — v0.14.2
 
 New-install defaults are pinned to the Daily-card recipe:
-**precharge 30 s, hold 35 s, passes 1, pre-flush ON,
+**precharge 30 s, hold 35 s, passes 1, pre-flush OFF
+(v0.14.2; Daily does not need it — Params can turn it on),
 D4 byte4 0x80**. Existing `~/.config/nova-case/config.toml`
 values (`hold_seconds`, `pre_flush`) are **not** overwritten —
 they still win over these defaults.

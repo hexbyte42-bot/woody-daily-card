@@ -1,12 +1,12 @@
 Package: nova-case
-Version: 0.14.1
+Version: 0.14.2
 Architecture: arm64
 Maintainer: Buzz <buzz@localhost>
 Section: APPLaunch
 Depends: libc6
 Recommends: curl | wget, fonts-dejavu-core
 Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
- GUI app v0.14.1 (Daily-recipe defaults: precharge30/hold35/passes1/pre-flush ON/D4 0x80, existing config kept, D4 0x00 diag-only always 68CA on Cap; v0.14.0 Neno review: low-saturation B/W lock JS+Rust, clustered steady web dither default, vAdj/hAdj stat with vAdj<8% target, Float32 web preprocess; v0.13.6 Bayer amplitude slider; v0.13.5 Bayer steady + adj rate; v0.13.4 pre-flush; colour distance CIELAB->redmean weighted RGB JS+Rust, web saturation default 85%, ink style B/W-only palette; v0.13.2 web saturation 0-150% + white-field 0-60 sliders; v0.13.1 web style presets orig/texture-LOMO/ink + gain slider, stepwise-halving downscale, palette yellow245,205,0/red200,0,0, relaxed non-white tiers >41 note/>70 strong; v0.13.0 Web upload mode: embedded LAN HTTP server :8080, pairing code, phone-browser crop + Atkinson dither preview, web-*.png saved and written --nearest, device-confirmed; Hold time param 20/30/35/40/50s default 35
+ GUI app v0.14.2 (pre-flush default OFF, Daily does not need it, Params toggle kept; Daily-recipe defaults: precharge30/hold35/passes1/D4 0x80, existing config kept, D4 0x00 diag-only always 68CA on Cap; v0.14.0 Neno review: low-saturation B/W lock JS+Rust, clustered steady web dither default, vAdj/hAdj stat with vAdj<8% target, Float32 web preprocess; v0.13.6 Bayer amplitude slider; v0.13.5 Bayer steady + adj rate; v0.13.4 pre-flush; colour distance CIELAB->redmean weighted RGB JS+Rust, web saturation default 85%, ink style B/W-only palette; v0.13.2 web saturation 0-150% + white-field 0-60 sliders; v0.13.1 web style presets orig/texture-LOMO/ink + gain slider, stepwise-halving downscale, palette yellow245,205,0/red200,0,0, relaxed non-white tiers >41 note/>70 strong; v0.13.0 Web upload mode: embedded LAN HTTP server :8080, pairing code, phone-browser crop + Atkinson dither preview, web-*.png saved and written --nearest, device-confirmed; Hold time param 20/30/35/40/50s default 35
  persisted in config.toml for faded/top-ghost writes; blocking
  500ms pipe drain after child exit so
  final RESULT/@EVT cannot be lost to a race; Stopping RF title

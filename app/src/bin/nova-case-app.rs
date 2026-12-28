@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.1 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.2 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
 //! via evdev EVIOCGRAB, and runs nova-write v0.6.10 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.2: pre-flush default OFF (user: Daily does not need
+//! it, it was off before v0.13.4; still toggleable in Params).
 //! v0.14.1: defaults pinned to the Daily-card recipe
-//! (precharge 30 s, hold 35 s, passes 1, pre-flush ON,
+//! (precharge 30 s, hold 35 s, passes 1, pre-flush ON then,
 //! D4 byte4 0x80). Existing config.toml values
 //! (hold_seconds / pre_flush) still win over the new-install
 //! defaults. D4 byte4 0x00 stays in Advanced as a diagnostic
@@ -141,7 +143,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.1";
+const VERSION: &str = "0.14.2";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -723,11 +725,11 @@ fn save_hold_seconds(secs: u64) {
         let _ = std::fs::write(&path, merge_config_hold_seconds(&text, secs));
     }
 }
-/// Pre-flush default ON (v0.13.4): ghosting/yellow stripes
-/// persisted at score 18/26 with perfect protocol, so reset
-/// particles to white before every target image unless the
-/// user turns it off in Params.
-const DEFAULT_PRE_FLUSH: bool = true;
+/// Pre-flush default OFF (v0.14.2): Daily line-art does not
+/// need the all-white reset pass (it was off before v0.13.4
+/// and Daily wrote solid); Params can still turn it on for
+/// ghosting-prone images.
+const DEFAULT_PRE_FLUSH: bool = false;
 /// D3 packets in the all-white flush frame (53 blocks, one
 /// packet each; nova-write v0.6.9 unit-tested), for ETA.
 const PRE_FLUSH_PACKETS: usize = 53;
@@ -1390,7 +1392,7 @@ struct Params {
     precharge: u64, // 15..=60, default 30 (settled recipe)
     passes: u32,    // default 1
     hold_secs: u64, // HOLD_TIME_OPTS, default 35 (v0.12.4)
-    pre_flush: bool, // default ON (v0.13.4), persisted pre_flush
+    pre_flush: bool, // default OFF (v0.14.2), persisted pre_flush
     save_log: bool, // default false: log on screen only
     // expert layer (session-only, reset on every app start):
     hold: Hold,
@@ -4996,10 +4998,10 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--precharge-seconds", "30"]));
         assert!(a.windows(2).any(|w| w == ["--passes", "1"]));
         assert!(a.windows(2).any(|w| w == ["--hold-seconds", "35"]));
-        // pre-flush default ON (v0.13.4); absent when turned off
-        assert!(a.iter().any(|s| s == "--pre-flush"));
-        let p_off = Params { pre_flush: false, ..Params::default() };
-        assert!(!write_args(&p_off, &img, &None).iter().any(|s| s == "--pre-flush"));
+        // pre-flush default OFF (v0.14.2); present only when on
+        assert!(!a.iter().any(|s| s == "--pre-flush"));
+        let p_on = Params { pre_flush: true, ..Params::default() };
+        assert!(write_args(&p_on, &img, &None).iter().any(|s| s == "--pre-flush"));
         assert!(a.windows(2).any(|w| w == ["--log", "/dev/null"]));
         // ordinary image: Atkinson (no --nearest) in write+preview
         assert!(!a.iter().any(|s| s == "--nearest"));
@@ -5093,21 +5095,20 @@ mod tests {
 
     #[test]
     fn total_eta_includes_precharge_and_hold() {
-        // Default pre-flush ON: 30 + 3 + 2.2 + 35 target
-        // + 2 (53 flush pkts) + 2.2 + 35 flush hold = 109.
+        // Default pre-flush OFF (v0.14.2): 30 + 3 + 2.2 + 35 = 70.
         let p = Params::default();
-        assert!(p.pre_flush);
-        assert_eq!(total_eta_secs(&p, 103), 109);
+        assert!(!p.pre_flush);
+        assert_eq!(total_eta_secs(&p, 103), 70);
         let p2 = Params { passes: 2, ..Params::default() };
-        // passes=2 counts D4+hold per pass: 30+3+2*37.2 + 2+37.2 = 147.
-        assert_eq!(total_eta_secs(&p2, 103), 147);
-        // Flush off restores the pre-v0.13.4 estimate.
-        let p3 = Params { pre_flush: false, ..Params::default() };
-        assert_eq!(total_eta_secs(&p3, 103), 70);
+        // passes=2 counts D4+hold per pass: 30+3+2*37.2 = 107.
+        assert_eq!(total_eta_secs(&p2, 103), 107);
+        // Flush on adds 2 (53 pkts) + 2.2 + 35 hold = 109 total.
+        let p3 = Params { pre_flush: true, ..Params::default() };
+        assert_eq!(total_eta_secs(&p3, 103), 109);
         // D4 byte4=0x00: ~18 s blocking power-check + 5 s hold
-        // per pass/flush instead of 2.2 + 35: 30+3+23 + 2+23 = 81.
+        // per pass instead of 2.2 + 35: 30+3+23 = 56.
         let p4 = Params { d4_byte: 0x00, ..Params::default() };
-        assert_eq!(total_eta_secs(&p4, 103), 81);
+        assert_eq!(total_eta_secs(&p4, 103), 56);
     }
 
     #[test]
@@ -5124,7 +5125,7 @@ mod tests {
 "), None);
         assert_eq!(parse_config_pre_flush("pre_flush = maybe
 "), None);
-        assert_eq!(parse_config_pre_flush(""), None); // caller defaults ON
+        assert_eq!(parse_config_pre_flush(""), None); // caller defaults OFF
         let merged = merge_config_pre_flush(
             "hold_seconds = 40
 pre_flush = true
@@ -5138,9 +5139,9 @@ pre_flush = true
         // Params toggle at row 3.
         let mut p = Params::default();
         p.adjust(3, 1, false);
-        assert!(!p.pre_flush);
-        p.adjust(3, -1, false);
         assert!(p.pre_flush);
+        p.adjust(3, -1, false);
+        assert!(!p.pre_flush);
     }
 
     #[test]
@@ -5584,13 +5585,13 @@ pre_flush = true
 
     #[test]
     fn daily_default_params() {
-        // v0.14.1: new-install defaults = Daily recipe; existing
+        // v0.14.2: Daily recipe, pre-flush OFF; existing
         // config.toml values are parsed over these, not replaced.
         let p = Params::default();
         assert_eq!(p.precharge, 30);
         assert_eq!(p.hold_secs, 35);
         assert_eq!(p.passes, 1);
-        assert!(p.pre_flush);
+        assert!(!p.pre_flush);
         assert_eq!(p.d4_byte, 0x80);
         assert_eq!(parse_config_hold_seconds("hold_seconds = 20"), Some(20));
         assert_eq!(parse_config_pre_flush("pre_flush = false"), Some(false));
