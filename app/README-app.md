@@ -1,11 +1,37 @@
-# NovaCase v0.13.6 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.0 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.9` as a subprocess with `--events`
+bundled `nova-write v0.6.10` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.13.6: web Bayer perturbation
+isolated from GUI risk. v0.14.0 (Neno review): **low-saturation
+lock** in colour matching (max-min<28 matches black/white only,
+JS+Rust — neutral grey sat nearer yellow than B/W under redmean
+and fed the yellow stripes); new default web dither **clustered
+steady** (2x2 macro-blocks share one Bayer threshold, +-20
+perturbation; Bayer/Atkinson retained); web stat line splits
+**vAdj/hAdj** (vertical/horizontal adjacent-colour-change;
+steady target vAdj<8%, >8% yellow stripe warning); web
+preprocess merged into one Float32 loop with a single final
+clamp (no triple Uint8Clamped truncation); nova-write v0.6.10:
+blocking D4 byte4=0x00 emits 1/s WTX @EVT heartbeats
+(phase=d4 cur=<s> tot=18) and hold shrinks to 5 s after success;
+pre-flush events split flush-send (packets) / flush-hold
+(seconds) with distinct write-screen labels; nova_write_bin
+scans `nova-write-v*` siblings newest-first. Diagnostic test
+images (552x768, in the deliverable algo-test/): horizontal 1px
+stripes (vAdj=100%), vertical 1px stripes (vAdj=0), all-yellow,
+all-red, all-black. To write them unmodified, copy to
+`~/nova-images/` keeping the `web-` filename prefix
+(`web-diag-*.png`) so the app uses `--nearest`, then pick from
+the image list — ordinary names would go through device-side
+Atkinson and change the pattern. CLI equivalent:
+`nova-write --write-test --image web-diag-hstripes-1px.png --nearest`.
+Suggested order: sunset Bayer/cluster image first, then the
+striped Atkinson image with Params > Advanced > D4 byte4 =
+0x00 (watch for 68CA), then h-stripes vs v-stripes.
+v0.13.6: web Bayer perturbation
 amplitude slider 0-32 (default 16; fixed +-32 left a portrait
 at adjacent-colour-change 19.8% with checkerboard speckle on
 2026-12-28; synthetic portrait test amp32 adj 4.6% -> amp16
@@ -127,7 +153,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.12.4_arm64.deb
+sudo dpkg -i nova-case-app-v0.14.0_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```
@@ -232,6 +258,17 @@ badge when expert params deviate from the settled recipe.
 - Image list: 2px scrollbar, source tag, middle-truncated names
   (version/extension preserved), non-ASCII names shown as
   `[UTF#xxxx]`, detail line with size/date.
+
+## nova-write v0.6.10 changes
+
+Low-saturation lock in `nearest_code` (max-min<28 -> B/W only;
+mid grey 128 now maps white, was yellow). Blocking D4
+(byte4=0x00, real power check ~18 s): S(WTX) heartbeats
+`@EVT phase=d4 cur=<elapsed> tot=18` once per second
+(pre-flush: phase=flush-hold); after a successful 0x00 D4 the
+silent hold shrinks to 5 s (waveform already finished; 68CA /
+no-answer keep the full hold). Pre-flush @EVT phases split into
+flush-send / flush-hold. APDU whitelist / PIN unchanged.
 
 ## nova-write v0.6.9 changes
 

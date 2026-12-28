@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.9 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.10 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
+//! v0.6.10 (Neno review): low-saturation lock in nearest_code
+//! (max-min<28 matches B/W only; neutral grey was yellow under
+//! redmean and fed yellow stripes); blocking D4 byte4=0x00 gets
+//! 1/s WTX @EVT heartbeats and hold shrinks to 5 s after success
+//! (waveform already done); pre-flush events split flush-send /
+//! flush-hold so the GUI can label packets vs seconds.
 //!
 //! Flow: 90 s private wake scan (0x7A preferred) -> select -> RATS ->
 //! D1 -> D8 -> one known-PIN verify if 6985 -> D8 again ->
@@ -46,7 +52,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.9";
+const VERSION: &str = "0.6.10";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -118,6 +124,12 @@ struct IsoDep {
     block_num: u8,
     fsc: usize,
     fwt_ms: u64,
+    /// @EVT phase for S(WTX) heartbeats during a blocking D4
+    /// (byte4=0x00 power-check, ~18 s of WTX): "d4" for target
+    /// passes, "flush-hold" for the pre-flush frame; None = silent.
+    wtx_phase: Option<&'static str>,
+    wtx_start: Option<Instant>,
+    wtx_last_emit: u64,
 }
 
 const FSC_TABLE: [usize; 9] = [16, 24, 32, 40, 48, 64, 96, 128, 256];
@@ -183,6 +195,20 @@ fn sw_of(resp: &[u8]) -> Option<u16> {
 }
 
 impl IsoDep {
+    /// Throttled (1/s) @EVT heartbeat while a blocking D4
+    /// (byte4=0x00) sits in S(WTX) for ~18 s, so the GUI progress
+    /// bar moves instead of looking frozen (Neno review v0.14.0).
+    /// tot=18 is the nominal waveform/power-check duration.
+    fn wtx_heartbeat(&mut self, log: &mut Log) {
+        let Some(phase) = self.wtx_phase else { return };
+        let start = *self.wtx_start.get_or_insert_with(Instant::now);
+        let cur = start.elapsed().as_secs();
+        if cur != self.wtx_last_emit {
+            self.wtx_last_emit = cur;
+            log.event(&format!("phase={phase} cur={cur} tot=18"));
+        }
+    }
+
     /// Error for a transceive that returned no data. If the wait was
     /// cut short by an abort request (Chip::wait_interrupt returns
     /// early, data=None), this is an abort, not a comms timeout:
@@ -288,6 +314,7 @@ impl IsoDep {
                 0xE2 => { // S(WTX): PCB 0xF2 masked with 0xE2
                     let wtxm = data.get(1).copied().unwrap_or(1).max(1);
                     timeout = (self.fwt_ms.max(200) * wtxm as u64) + 100;
+                    self.wtx_heartbeat(log);
                     log.line(&format!("  {label}: S(WTX) WTXM={wtxm}, timeout now {timeout} ms; echoing"));
                     let ex2 = chip.transceive(&[0xF2, wtxm], timeout);
                     let irq2 = ex2.irq;
@@ -326,6 +353,7 @@ impl IsoDep {
             }
             let rpcb = frame[0];
             if rpcb & 0xE2 == 0xE2 {
+                self.wtx_heartbeat(log);
                 let wtxm = frame.get(1).copied().unwrap_or(1).max(1);
                 let ex = chip.transceive(&[0xF2, wtxm], timeout * wtxm as u64);
                 let irq = ex.irq;
@@ -444,9 +472,12 @@ fn ratio_warning(ratio: f64) -> Option<&'static str> {
 // as red, filling portraits with red speckle and raising flip
 // density (2026-12-28 portrait, score 18/26, protocol perfect,
 // passes 2, still faded/striped; red was 42747 px). Redmean moves
-// that energy to yellow/white. Trade-off: mid greys sit nearer
-// yellow/red than black/white under redmean, so grey areas can
-// pick up colour speckle (the web ink style restricts to B/W).
+// that energy to yellow/white. Low-saturation lock (v0.6.10, Neno review): under redmean a
+// neutral grey (128,128,128) sits nearer yellow than black/white,
+// so grey sky/cloud/shadow areas filled with yellow speckle and
+// fed the yellow vertical stripes. Pixels with max-min < 28 now
+// compare only black/white; yellow/red need real chroma. Same
+// rule in web.html nearest().
 // Atkinson error diffusion runs in RGB and spreads only 6/8 of
 // the error, which keeps flip density (and thus refresh current)
 // down vs Floyd-Steinberg — a power requirement, not just quality.
@@ -467,9 +498,13 @@ fn redmean_dist(rgb: [f32; 3], pal: [u8; 3]) -> f32 {
 }
 
 fn nearest_code(rgb: [f32; 3]) -> u8 {
+    let hi = rgb[0].max(rgb[1]).max(rgb[2]);
+    let lo = rgb[0].min(rgb[1]).min(rgb[2]);
+    // Low-saturation lock: near-neutral pixels only match B/W.
+    let n = if hi - lo < 28.0 { 2 } else { 4 };
     let mut best = 0u8;
     let mut best_d = f32::INFINITY;
-    for (i, p) in PALETTE_RGB.iter().enumerate() {
+    for (i, p) in PALETTE_RGB.iter().enumerate().take(n) {
         let d = redmean_dist(rgb, *p);
         if d < best_d {
             best_d = d;
@@ -1119,14 +1154,14 @@ fn field_hold<B: chip::Bus>(
     log: &mut Log,
     args: &Args,
     event_phase: &str,
+    hold_secs: u64,
 ) -> Result<(), i32> {
     match args.hold {
         HoldMode::Sleep => {
             log.line(&format!(
-                "hold mode=sleep: silent {} s, no DE (keep still)",
-                args.hold_secs
+                "hold mode=sleep: silent {hold_secs} s, no DE (keep still)"
             ));
-            sleep_with_progress(chip, log, event_phase, args.hold_secs)?;
+            sleep_with_progress(chip, log, event_phase, hold_secs)?;
             log.line("hold done (sleep)");
         }
         HoldMode::Sparse => {
@@ -1230,6 +1265,17 @@ fn d4_and_hold<B: chip::Bus>(
     event_phase: &str,
 ) -> Result<(String, bool), i32> {
     check_abort(chip, log, event_phase)?;
+    // Blocking power-check D4 (byte4=0x00) sits in S(WTX) ~18 s:
+    // heartbeat @EVT so the GUI bar moves (target: phase=d4,
+    // pre-flush: phase=flush-hold). 0x80 returns in ~2.2 s, no
+    // heartbeat needed.
+    iso.wtx_phase = if args.d4_byte == 0x00 {
+        Some(if event_phase == "flush-hold" { "flush-hold" } else { "d4" })
+    } else {
+        None
+    };
+    iso.wtx_start = None;
+    iso.wtx_last_emit = u64::MAX;
     let d4_apdu = [0xF0, 0xD4, 0x85, args.d4_byte, 0x00];
     log.line(&format!(
         "{label}: APDU D4 {} (byte4=0x{:02X}); keep the case perfectly still now",
@@ -1252,7 +1298,18 @@ fn d4_and_hold<B: chip::Bus>(
             (format!("{label} D4 no answer"), false)
         }
     };
-    field_hold(chip, iso, log, args, event_phase)?;
+    iso.wtx_phase = None;
+    // byte4=0x00 only returns after the waveform finished (real
+    // power check), so a full silent hold after success is wasted
+    // time: shrink to 5 s. On 68CA/no-answer keep the full hold —
+    // the refresh may still be executing underpowered.
+    let hold_secs = if args.d4_byte == 0x00 && ok {
+        log.line("D4 byte4=0x00 returned after waveform: hold shrunk to 5 s");
+        5
+    } else {
+        args.hold_secs
+    };
+    field_hold(chip, iso, log, args, event_phase, hold_secs)?;
     Ok((note, ok))
 }
 
@@ -1563,7 +1620,14 @@ fn run() -> Result<(), i32> {
             sleep(Duration::from_millis(sfgt_ms));
         }
     }
-    let mut iso = IsoDep { block_num: 0, fsc, fwt_ms: fwt };
+    let mut iso = IsoDep {
+        block_num: 0,
+        fsc,
+        fwt_ms: fwt,
+        wtx_phase: None,
+        wtx_start: None,
+        wtx_last_emit: u64::MAX,
+    };
 
     // Helper closures cannot borrow chip/log mutably twice; use a macro.
     macro_rules! apdu_or_stop {
@@ -1667,14 +1731,14 @@ fn run() -> Result<(), i32> {
     // case. D3 failure stops the run like any D3 failure.
     if args.pre_flush {
         log.line("pre-flush pass: clearing previous picture to white before target image");
-        send_d3(&mut chip, &mut iso, &mut log, &flush_packets, "pre-flush ", "flush")?;
+        send_d3(&mut chip, &mut iso, &mut log, &flush_packets, "pre-flush ", "flush-send")?;
         log.event(&format!(
-            "phase=flush cur={} tot={}",
+            "phase=flush-send cur={} tot={}",
             flush_packets.len(),
             flush_packets.len()
         ));
         let (note, ok) =
-            d4_and_hold(&mut chip, &mut iso, &mut log, &args, "pre-flush", "flush")?;
+            d4_and_hold(&mut chip, &mut iso, &mut log, &args, "pre-flush", "flush-hold")?;
         log.line(&format!(
             "RESULT: PRE_FLUSH_DONE ({note}); {}",
             if ok {
@@ -1834,14 +1898,12 @@ mod tests {
         assert!(solid([0.0, 0.0, 0.0]).iter().all(|&c| c == 0));
         assert!(solid([200.0, 0.0, 0.0]).iter().all(|&c| c == 3));
         assert!(solid([245.0, 205.0, 0.0]).iter().all(|&c| c == 2));
-        // Mid grey halftones mostly black/white; under redmean
-        // (v0.6.8) grey 128 sits nearer yellow than white, so some
-        // yellow/red speckle is expected (known trade-off; the web
-        // ink style restricts its palette to B/W to avoid it).
+        // Mid grey halftones pure black/white: low-saturation
+        // lock (v0.6.10) keeps neutral greys out of yellow/red
+        // (redmean alone judged grey 128 nearer yellow).
         let grey = solid([128.0, 128.0, 128.0]);
         let counts = code_counts(&grey);
-        let bw = (counts[0] + counts[1]) as f64 / grey.len() as f64;
-        assert!(bw > 0.75, "grey B/W fraction {bw}");
+        assert_eq!(counts[2] + counts[3], 0, "grey colour speckle {counts:?}");
         let frac = counts[0] as f64 / grey.len() as f64;
         assert!((0.25..0.75).contains(&frac), "grey black fraction {frac}");
     }
@@ -1963,7 +2025,11 @@ mod tests {
         // Redmean-nearest expectations for in-between colours
         // (v0.6.8; distances are not close calls for any of these).
         let one = |rgb: [f32; 3]| map_nearest(&[rgb], 1, 1)[0];
-        assert_eq!(one([128.0, 128.0, 128.0]), 2); // mid grey -> yellow under redmean (was white under Lab)
+        assert_eq!(one([128.0, 128.0, 128.0]), 1); // mid grey -> white (low-sat lock; redmean alone said yellow)
+        // Low-saturation lock boundary (max-min < 28 -> B/W only):
+        assert_eq!(one([140.0, 128.0, 118.0]), 1); // warm grey, spread 22 -> white, not yellow
+        assert_eq!(one([150.0, 128.0, 110.0]), 2); // spread 40 -> yellow unlocked
+        assert_eq!(one([128.0, 120.0, 120.0]), 0); // faint pink grey -> black, not red
         assert_eq!(one([100.0, 100.0, 100.0]), 0); // darker grey -> black
         assert_eq!(one([200.0, 200.0, 200.0]), 1); // light grey -> white
         assert_eq!(one([255.0, 200.0, 100.0]), 2); // pale orange -> yellow

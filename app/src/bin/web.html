@@ -21,7 +21,7 @@ button:active{background:#1a5748}button.on{background:#0f5c46;color:#fff;border-
 <canvas id="view" width="552" height="768"></canvas>
 <div class="row"><span>缩放</span><input type="range" id="zoom" min="1" max="4" step="0.01" value="1">
 <button id="rot">旋转 90°</button><button id="reset">重置</button></div>
-<div class="row"><span>抖动</span><button id="dt-bayer" class="on">Bayer稳刷</button><button id="dt-atk">Atkinson</button></div>
+<div class="row"><span>抖动</span><button id="dt-cluster" class="on">聚簇稳刷</button><button id="dt-bayer">Bayer稳刷</button><button id="dt-atk">Atkinson</button></div>
 <div class="row" id="bayerrow"><span>Bayer幅度</span><input type="range" id="bamp" min="0" max="32" step="1" value="16"><span id="bampval">16</span></div>
 <div class="row"><span>风格</span><button id="st-orig">原图</button><button id="st-tex" class="on">质感</button><button id="st-ink">水墨</button></div>
 <div class="row" id="texrow"><span>质感强度</span><input type="range" id="texgain" min="1" max="1.7" step="0.01" value="1.7"><span id="texval">1.70</span></div>
@@ -40,19 +40,22 @@ const W=552,H=768,PAL=[[0,0,0],[255,255,255],[245,205,0],[200,0,0]];
 const view=document.getElementById('view'),vctx=view.getContext('2d');
 const work=document.createElement('canvas');work.width=W;work.height=H;
 const wctx=work.getContext('2d',{willReadFrequently:true});
-let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,style='tex',dmode='bayer',bamp=16,texGain=1.7,sat=0.85,whiteK=0,scaledCache=[];
+let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,style='tex',dmode='cluster',bamp=16,texGain=1.7,sat=0.85,whiteK=0,scaledCache=[];
 // Redmean weighted-RGB distance, identical to nova-write
 // redmean_dist (v0.13.3: CIELAB judged light skin as red speckle).
-// Ink style restricts to black/white: mid greys sit nearer
-// yellow/red than B/W under redmean and would speckle colour.
-function nearest(r,g,b){let bi=0,bd=1e18;const n=style==='ink'?2:4;
+// Low-saturation lock (v0.14.0, Neno review): neutral grey sits
+// nearer yellow than B/W under redmean, so grey sky/cloud/shadow
+// filled with yellow speckle and fed the yellow stripes; pixels
+// with max-min<28 compare black/white only (ink style always B/W).
+// Inputs are clamped to 0..255 by callers before this.
+function nearest(r,g,b){let bi=0,bd=1e18;
+ const n=(style==='ink'||Math.max(r,g,b)-Math.min(r,g,b)<28)?2:4;
  for(let i=0;i<n;i++){const p=PAL[i],rm=(r+p[0])/2,dr=r-p[0],dg=g-p[1],db=b-p[2];
   const d=(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db;
   if(d<bd){bd=d;bi=i;}}return bi;}
 // Atkinson, identical math to nova-write dither_atkinson (redmean
 // nearest, error/8 to 6 neighbours, clamp before quantize).
-function dither(src){const buf=new Float32Array(W*H*3);
- for(let i=0;i<W*H;i++){buf[i*3]=src.data[i*4];buf[i*3+1]=src.data[i*4+1];buf[i*3+2]=src.data[i*4+2];}
+function dither(src){const buf=new Float32Array(src);
  const out=new ImageData(W,H);let nonwhite=0;const codes=new Uint8Array(W*H);
  const K=[[1,0],[2,0],[-1,1],[0,1],[1,1],[0,2]];
  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
@@ -62,18 +65,19 @@ function dither(src){const buf=new Float32Array(W*H*3);
   const er=(r-p[0])/8,eg=(g-p[1])/8,eb=(b-p[2])/8;
   for(const[dx,dy]of K){const nx=x+dx,ny=y+dy;if(nx<0||nx>=W||ny<0||ny>=H)continue;
    const n=(ny*W+nx)*3;buf[n]+=er;buf[n+1]+=eg;buf[n+2]+=eb;}}
- return{image:out,nonwhite:nonwhite/(W*H),adj:adjRate(codes)};}
-// Adjacent-colour-change rate: fraction of right/down neighbour
-// pairs with different palette codes. Offline measurement
-// 2026-12-28: daily card 1.68% writes solid; photo Atkinson
-// 23.8% stripes (adjacent pixels flip against each other and
-// the NFC-powered waveform sags); Bayer 8x8 drops it to ~7%.
-// >15% = stripe risk warning in the stat line.
-function adjRate(codes){let diff=0,total=0;
+ return{image:out,nonwhite:nonwhite/(W*H),...adjRate(codes)};}
+// Adjacent-colour-change rates, split by direction (v0.14.0):
+// vAdj = vertical neighbour pairs (y,y+1) with different codes,
+// hAdj = horizontal pairs. Source lines run vertically, so vAdj
+// is what loads the charge pump each gate row (Neno review);
+// daily card total adj 1.68% writes solid, photo Atkinson 23.8%
+// stripes, Bayer 8x8 ~7%. Steady-write target: vAdj < 8%.
+function adjRate(codes){let vd=0,hd=0;
  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const i=y*W+x;
-  if(x+1<W){total++;if(codes[i]!==codes[i+1])diff++;}
-  if(y+1<H){total++;if(codes[i]!==codes[i+W])diff++;}}
- return diff/total;}
+  if(x+1<W&&codes[i]!==codes[i+1])hd++;
+  if(y+1<H&&codes[i]!==codes[i+W])vd++;}
+ const vAdj=vd/(W*(H-1)),hAdj=hd/((W-1)*H);
+ return{adj:(vd+hd)/(W*(H-1)+(W-1)*H),vAdj,hAdj};}
 // Bayer 8x8 ordered dither (default since v0.13.5, "steady
 // write"): threshold perturbation (matrix/64-0.5)*2*bamp added
 // to every channel, then redmean nearest. Amplitude slider
@@ -87,42 +91,59 @@ const BAYER8=[[0,32,8,40,2,34,10,42],[48,16,56,24,50,18,58,26],
 [12,44,4,36,14,46,6,38],[60,28,52,20,62,30,54,22],
 [3,35,11,43,1,33,9,41],[51,19,59,27,49,17,57,25],
 [15,47,7,39,13,45,5,37],[63,31,55,23,61,29,53,21]];
+const clamp255=v=>Math.max(0,Math.min(255,v));
 function ditherBayer(src){const out=new ImageData(W,H);let nonwhite=0;
  const codes=new Uint8Array(W*H);
  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
   const t=(BAYER8[y&7][x&7]/64-0.5)*2*bamp;
-  const r=src.data[idx*4]+t,g=src.data[idx*4+1]+t,b=src.data[idx*4+2]+t;
+  const r=clamp255(src[idx*3]+t),g=clamp255(src[idx*3+1]+t),b=clamp255(src[idx*3+2]+t);
   const code=nearest(r,g,b),p=PAL[code];codes[idx]=code;if(code!==1)nonwhite++;
   out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;}
- return{image:out,nonwhite:nonwhite/(W*H),adj:adjRate(codes)};}
+ return{image:out,nonwhite:nonwhite/(W*H),...adjRate(codes)};}
+// Clustered steady dither (default since v0.14.0, Neno review):
+// 2x2 macro-blocks share one Bayer8 threshold (block coords),
+// perturbation fixed +-20. Same-colour pixels form 2px-tall runs,
+// cutting vertical flip density (vAdj) roughly in half vs plain
+// Bayer at mid-tones, where dispersed Bayer degenerates into a
+// 1px checkerboard (portrait adj still 19.8% at v0.13.5).
+function ditherCluster(src){const out=new ImageData(W,H);let nonwhite=0;
+ const codes=new Uint8Array(W*H);
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
+  const t=(BAYER8[(y>>1)&7][(x>>1)&7]/64-0.5)*40;
+  const r=clamp255(src[idx*3]+t),g=clamp255(src[idx*3+1]+t),b=clamp255(src[idx*3+2]+t);
+  const code=nearest(r,g,b),p=PAL[code];codes[idx]=code;if(code!==1)nonwhite++;
+  out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;}
+ return{image:out,nonwhite:nonwhite/(W*H),...adjRate(codes)};}
 // Saturation (0-150%, default 85 since v0.13.3, portraits steadier) via BT.601 luma interpolation,
 // applied BEFORE the style preset; white-field (0-60, default 0)
 // applied AFTER style: bright pixels are pushed toward pure white,
 // v' = v + (255-v)*k*smoothstep(120,255,luma), k = slider/60, same
 // factor per channel so hue is roughly kept. Together they pull
 // high-saturation photos (non-white ~65%) under ~40% non-white.
-function applySat(data){if(sat===1)return;
- for(let i=0;i<data.length;i+=4){const r=data[i],g=data[i+1],b=data[i+2];
-  const y=0.299*r+0.587*g+0.114*b;
-  data[i]=y+(r-y)*sat;data[i+1]=y+(g-y)*sat;data[i+2]=y+(b-y)*sat;}}
-function applyWhite(data){if(whiteK<=0)return;
- for(let i=0;i<data.length;i+=4){const r=data[i],g=data[i+1],b=data[i+2];
-  const y=0.299*r+0.587*g+0.114*b;
-  let t=(y-120)/135;t=Math.max(0,Math.min(1,t));t=t*t*(3-2*t);
-  const f=whiteK*t;
-  data[i]=r+(255-r)*f;data[i+1]=g+(255-g)*f;data[i+2]=b+(255-b)*f;}}
-// Style presets (parameters only, from qpoll-lite conclusions):
-// texture = LOMO gain/bias per channel (1.7x-73.1 at full strength,
-// gain slider interpolates 1.0..1.7, bias scales with it so 1.0 is
-// identity) + 0.1 cross-channel crosstalk approximation;
-// ink = BT.601 luma. Both feed the same Atkinson dither.
-function applyStyle(data){if(style==='orig')return;
+// Preprocess in ONE Float32 loop (v0.14.0): saturation -> style
+// -> white-field, clamped once at the end. The old chain wrote
+// back into Uint8ClampedArray three times, hard-clipping LOMO
+// highlights/dead blacks before white-field even ran.
+// Saturation 0-150% (default 85) via BT.601 luma interpolation,
+// before style; white-field 0-60 after style pushes bright
+// pixels to pure white, v' = v+(255-v)*k*smoothstep(120,255,luma).
+// Texture = LOMO gain/bias (1.7x-73.1 full, gain slider 1.0..1.7,
+// bias scales so 1.0 is identity) + 0.1 crosstalk; ink = luma.
+function preprocess(data){const out=new Float32Array(W*H*3);
  const t=(texGain-1)/0.7,bias=-73.1*t;
- for(let i=0;i<data.length;i+=4){const r=data[i],g=data[i+1],b=data[i+2];
-  if(style==='ink'){const y=0.299*r+0.587*g+0.114*b;data[i]=data[i+1]=data[i+2]=y;}
-  else{data[i]=texGain*r+bias+0.1*t*((g+b)/2-r);
-       data[i+1]=texGain*g+bias+0.1*t*((r+b)/2-g);
-       data[i+2]=texGain*b+bias+0.1*t*((r+g)/2-b);}}}
+ for(let i=0;i<W*H;i++){let r=data[i*4],g=data[i*4+1],b=data[i*4+2];
+  if(sat!==1){const y=0.299*r+0.587*g+0.114*b;
+   r=y+(r-y)*sat;g=y+(g-y)*sat;b=y+(b-y)*sat;}
+  if(style==='ink'){const y=0.299*r+0.587*g+0.114*b;r=g=b=y;}
+  else if(style==='tex'){const r0=r,g0=g,b0=b;
+   r=texGain*r0+bias+0.1*t*((g0+b0)/2-r0);
+   g=texGain*g0+bias+0.1*t*((r0+b0)/2-g0);
+   b=texGain*b0+bias+0.1*t*((r0+g0)/2-b0);}
+  if(whiteK>0){const y=0.299*r+0.587*g+0.114*b;
+   let u=(y-120)/135;u=Math.max(0,Math.min(1,u));u=u*u*(3-2*u);
+   const f=whiteK*u;r+=(255-r)*f;g+=(255-g)*f;b+=(255-b)*f;}
+  out[i*3]=clamp255(r);out[i*3+1]=clamp255(g);out[i*3+2]=clamp255(b);}
+ return out;}
 // Area-average approximation: halve the source stepwise (each step
 // is a 2x box average via canvas) until the effective draw scale
 // is >=0.5, instead of one big drawImage reduction.
@@ -140,13 +161,13 @@ function render(){if(!img)return;
  const simg=scaledImg(k),sbase=base*Math.pow(2,k);
  wctx.save();wctx.translate(W/2+ox,H/2+oy);wctx.rotate(rot*Math.PI/180);
  wctx.scale(sbase,sbase);wctx.drawImage(simg,-simg.width/2,-simg.height/2);wctx.restore();
- const srcData=wctx.getImageData(0,0,W,H);applySat(srcData.data);applyStyle(srcData.data);applyWhite(srcData.data);
- const res=dmode==='bayer'?ditherBayer(srcData):dither(srcData);dithered=res.image;
+ const src=preprocess(wctx.getImageData(0,0,W,H).data);
+ const res=dmode==='cluster'?ditherCluster(src):dmode==='bayer'?ditherBayer(src):dither(src);dithered=res.image;
  vctx.putImageData(dithered,0,0);
- const pct=res.nonwhite*100,adj=res.adj*100,st=document.getElementById('stat');
- st.textContent='非白占比 '+pct.toFixed(1)+'% · 相邻异色率 '+adj.toFixed(1)+'%'
-  +(pct>70?' — 非白太高，容易刷不透':adj>15?(dmode==='bayer'?' — 异色率高，有条纹风险，试试降 Bayer幅度/饱和度或升白场':' — 异色率高，有条纹风险，建议 Bayer稳刷'):pct>41?' — 非白偏高，贴合与温度更关键':' — 良好');
- st.className=pct>70?'bad':(adj>15||pct>41)?'warn':'ok';}
+ const pct=res.nonwhite*100,vadj=res.vAdj*100,hadj=res.hAdj*100,st=document.getElementById('stat');
+ st.textContent='非白 '+pct.toFixed(1)+'% · 垂直异色率 '+vadj.toFixed(1)+'% · 水平 '+hadj.toFixed(1)+'%'
+  +(pct>70?' — 非白太高，容易刷不透':vadj>8?(dmode==='atk'?' — 垂直异色率高，有条纹风险，建议聚簇稳刷':dmode==='bayer'?' — 垂直异色率高，试试聚簇稳刷/降幅度/降饱和或升白场':' — 垂直异色率高，试试降饱和或升白场'):pct>41?' — 非白偏高，贴合与温度更关键':' — 良好（垂直异色率<8%）');
+ st.className=pct>70?'bad':(vadj>8||pct>41)?'warn':'ok';}
 function schedule(){clearTimeout(timer);timer=setTimeout(render,60);}
 document.getElementById('file').addEventListener('change',async e=>{
  const f=e.target.files[0];if(!f)return;
@@ -176,9 +197,9 @@ for(const[name,id]of[['orig','st-orig'],['tex','st-tex'],['ink','st-ink']])
  document.getElementById(id).onclick=()=>{style=name;
   for(const i2 of['st-orig','st-tex','st-ink'])document.getElementById(i2).classList.toggle('on',i2===id);
   document.getElementById('texrow').style.opacity=name==='tex'?'1':'0.35';schedule();};
-for(const[name,id]of[['bayer','dt-bayer'],['atk','dt-atk']])
+for(const[name,id]of[['cluster','dt-cluster'],['bayer','dt-bayer'],['atk','dt-atk']])
  document.getElementById(id).onclick=()=>{dmode=name;
-  for(const i2 of['dt-bayer','dt-atk'])document.getElementById(i2).classList.toggle('on',i2===id);
+  for(const i2 of['dt-cluster','dt-bayer','dt-atk'])document.getElementById(i2).classList.toggle('on',i2===id);
   document.getElementById('bayerrow').style.opacity=name==='bayer'?'1':'0.35';
   schedule();};
 document.getElementById('bamp').addEventListener('input',e=>{

@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.13.6 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.0 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.9 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.10 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.0 (Neno review): web low-saturation lock (max-min<28
+//! matches B/W only, JS+Rust; neutral grey was yellow under
+//! redmean); new default clustered steady dither (2x2 macro
+//! blocks share a Bayer threshold, +-20) ahead of Bayer/
+//! Atkinson; stat line splits vAdj/hAdj with vAdj<8% steady
+//! target; web preprocess merged into one Float32 loop with a
+//! single final clamp; nova-write v0.6.10 WTX heartbeats +
+//! 5 s hold after blocking D4 byte4=0x00 success; pre-flush
+//! events split flush-send/flush-hold with distinct labels;
+//! nova_write_bin scans nova-write-v* siblings (newest first).
 //! v0.13.6: web Bayer perturbation amplitude slider 0-32
 //! (default 16; fixed +-32 left portraits at adj 19.8% with
 //! checkerboard speckle; synthetic portrait amp32 adj 4.6% ->
@@ -117,7 +127,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.13.6";
+const VERSION: &str = "0.14.0";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -1713,15 +1723,21 @@ fn s_save_allowed(log_saved: bool) -> bool {
 fn packet_eta_secs(packets: usize) -> u64 {
     ((packets as f64 * 0.028).ceil() as u64).max(1)
 }
-/// Whole-write estimate: precharge + D3 + D4 (~2.2 s) + hold/pass,
-/// plus the pre-flush white pass (its D3 + D4 + one hold) when on.
+/// Whole-write estimate: precharge + D3 + per-pass D4+hold, plus
+/// the pre-flush white pass when on. D4 byte4=0x80 returns in
+/// ~2.2 s then holds hold_secs; byte4=0x00 blocks ~18 s in the
+/// real power check and nova-write then holds only 5 s.
 fn total_eta_secs(params: &Params, packets: usize) -> u64 {
+    let per_pass = if params.d4_byte == 0x00 {
+        18.0 + 5.0
+    } else {
+        2.2 + params.hold_secs as f64
+    };
     let mut t = params.precharge as f64
         + packet_eta_secs(packets) as f64
-        + 2.2
-        + params.hold_secs as f64 * params.passes as f64;
+        + per_pass * params.passes as f64;
     if params.pre_flush {
-        t += packet_eta_secs(PRE_FLUSH_PACKETS) as f64 + 2.2 + params.hold_secs as f64;
+        t += packet_eta_secs(PRE_FLUSH_PACKETS) as f64 + per_pass;
     }
     t.round() as u64
 }
@@ -1825,11 +1841,29 @@ fn nova_write_bin() -> String {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for name in ["nova-write", "nova-write-v0.6.8", "nova-write-v0.6.7"] {
-                let cand = dir.join(name);
-                if cand.exists() {
-                    return cand.to_string_lossy().to_string();
+            let plain = dir.join("nova-write");
+            if plain.exists() {
+                return plain.to_string_lossy().to_string();
+            }
+            // Versioned siblings nova-write-vX.Y.Z: pick the
+            // highest version so new bundles need no code change
+            // (the old hardcoded list missed v0.6.9, Neno review).
+            let mut best: Option<(Vec<u64>, std::path::PathBuf)> = None;
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let Some(ver) = name.strip_prefix("nova-write-v") else { continue };
+                    let parts: Option<Vec<u64>> =
+                        ver.split('.').map(|x| x.parse().ok()).collect();
+                    if let Some(parts) = parts {
+                        if best.as_ref().map(|(b, _)| &parts > b).unwrap_or(true) {
+                            best = Some((parts, e.path()));
+                        }
+                    }
                 }
+            }
+            if let Some((_, path)) = best {
+                return path.to_string_lossy().to_string();
             }
         }
     }
@@ -3174,7 +3208,7 @@ fn phase_index(phase: &str) -> usize {
     match phase {
         "wake" | "auth" => 0,
         "chg" => 1,
-        "flush" => 2,
+        "flush" | "flush-send" | "flush-hold" => 2,
         "send" => 3,
         "d4" => 4,
         "hold" => 5,
@@ -3277,8 +3311,11 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
     } else {
         match v.phase {
             "chg" => format!("CHARGING {}s", v.tot.saturating_sub(v.cur)),
+            "flush-send" => format!("FLUSH SEND {}/{}pk", v.cur, v.tot),
+            "flush-hold" => format!("FLUSH HOLD {}/{}s", v.cur, v.tot),
             "flush" => format!("PRE-FLUSH {}/{}", v.cur, v.tot),
             "send" => format!("SEND {}/{}", v.cur, v.tot),
+            "d4" if v.tot == 18 => format!("PWR CHECK {}/{}s", v.cur, v.tot),
             "d4" => "REFRESH D4".to_string(),
             "hold" => format!("HOLD STILL {}/{}s", v.cur, v.tot),
             _ => format!("WAKE {}s", v.cur),
@@ -4175,7 +4212,7 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
             packets: 103, elapsed_secs: 32,
         }),
         "write-flush" => draw_write_screen(fb, &app, &WriteView {
-            phase: "flush", cur: 20, tot: 35, done: false, outcome: WriteOutcome::Failed, stopping: false, lines: &write_lines, esc_frac: None,
+            phase: "flush-hold", cur: 20, tot: 35, done: false, outcome: WriteOutcome::Failed, stopping: false, lines: &write_lines, esc_frac: None,
             packets: 103, elapsed_secs: 55,
         }),
         "write-hold" => draw_write_screen(fb, &app, &WriteView {
@@ -5048,10 +5085,15 @@ mod tests {
         assert!(p.pre_flush);
         assert_eq!(total_eta_secs(&p, 103), 109);
         let p2 = Params { passes: 2, ..Params::default() };
-        assert_eq!(total_eta_secs(&p2, 103), 144);
+        // passes=2 counts D4+hold per pass: 30+3+2*37.2 + 2+37.2 = 147.
+        assert_eq!(total_eta_secs(&p2, 103), 147);
         // Flush off restores the pre-v0.13.4 estimate.
         let p3 = Params { pre_flush: false, ..Params::default() };
         assert_eq!(total_eta_secs(&p3, 103), 70);
+        // D4 byte4=0x00: ~18 s blocking power-check + 5 s hold
+        // per pass/flush instead of 2.2 + 35: 30+3+23 + 2+23 = 81.
+        let p4 = Params { d4_byte: 0x00, ..Params::default() };
+        assert_eq!(total_eta_secs(&p4, 103), 81);
     }
 
     #[test]
@@ -5207,6 +5249,8 @@ pre_flush = true
             assert_eq!(stdin_key(ch as u8), Key::Char(ch));
         }
         assert_eq!(phase_index("flush"), 2);
+        assert_eq!(phase_index("flush-send"), 2);
+        assert_eq!(phase_index("flush-hold"), 2);
         assert_eq!(phase_index("hold"), 5);
         assert_eq!(packet_eta_secs(103), 3);
     }
