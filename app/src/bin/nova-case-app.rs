@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.13.4 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.13.5 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
 //! via evdev EVIOCGRAB, and runs nova-write v0.6.9 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.13.5: web crop page dither-mode buttons (Bayer steady
+//! default / Atkinson) + adjacent-colour-change rate in the
+//! stat line (>15% stripe-risk warning). Offline 2026-12-28:
+//! daily card adj 1.68% writes solid, photo Atkinson 23.8%
+//! stripes, Bayer 8x8 adj 7.12% at 36.1% non-white. Device-side
+//! nova-write image path unchanged (Atkinson; web output is
+//! already dithered and written nearest).
 //! v0.13.4: Pre-flush param (default ON, persisted as
 //! pre_flush in config.toml): nova-write --pre-flush sends an
 //! all-white D3+D4+hold in the same session before the target
@@ -104,7 +111,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.13.3";
+const VERSION: &str = "0.13.5";
 const W: usize = 320;
 const H: usize = 170;
 

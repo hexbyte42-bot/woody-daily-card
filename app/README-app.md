@@ -1,11 +1,20 @@
-# NovaCase v0.13.4 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.13.5 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
 bundled `nova-write v0.6.9` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.13.4: **Pre-flush** (Params, default
+isolated from GUI risk. v0.13.5: web crop page gains
+dither-mode buttons — **Bayer steady** (default; 8x8 ordered,
++-32 threshold perturbation, redmean nearest) / Atkinson —
+and the stat line shows adjacent-colour-change rate next to
+non-white (>15% yellow stripe-risk warning). Offline
+measurement 2026-12-28: daily card adj 1.68% writes solid,
+photo Atkinson adj 23.8% stripes at scan score 18/26 with
+perfect protocol, Bayer adj 7.12% at 36.1% non-white.
+Device-side nova-write image path stays Atkinson (web output
+is already dithered, written `--nearest`). v0.13.4: **Pre-flush** (Params, default
 ON, persisted as `pre_flush` in config.toml): nova-write
 `--pre-flush` sends an all-white frame (53 D3 packets + D4 +
 hold) in the same session before the target image — PIN

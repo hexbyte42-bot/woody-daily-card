@@ -21,6 +21,7 @@ button:active{background:#1a5748}button.on{background:#0f5c46;color:#fff;border-
 <canvas id="view" width="552" height="768"></canvas>
 <div class="row"><span>缩放</span><input type="range" id="zoom" min="1" max="4" step="0.01" value="1">
 <button id="rot">旋转 90°</button><button id="reset">重置</button></div>
+<div class="row"><span>抖动</span><button id="dt-bayer" class="on">Bayer稳刷</button><button id="dt-atk">Atkinson</button></div>
 <div class="row"><span>风格</span><button id="st-orig">原图</button><button id="st-tex" class="on">质感</button><button id="st-ink">水墨</button></div>
 <div class="row" id="texrow"><span>质感强度</span><input type="range" id="texgain" min="1" max="1.7" step="0.01" value="1.7"><span id="texval">1.70</span></div>
 <div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="150" step="1" value="85"><span id="satval">85%</span></div>
@@ -38,7 +39,7 @@ const W=552,H=768,PAL=[[0,0,0],[255,255,255],[245,205,0],[200,0,0]];
 const view=document.getElementById('view'),vctx=view.getContext('2d');
 const work=document.createElement('canvas');work.width=W;work.height=H;
 const wctx=work.getContext('2d',{willReadFrequently:true});
-let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,style='tex',texGain=1.7,sat=0.85,whiteK=0,scaledCache=[];
+let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,style='tex',dmode='bayer',texGain=1.7,sat=0.85,whiteK=0,scaledCache=[];
 // Redmean weighted-RGB distance, identical to nova-write
 // redmean_dist (v0.13.3: CIELAB judged light skin as red speckle).
 // Ink style restricts to black/white: mid greys sit nearer
@@ -51,16 +52,44 @@ function nearest(r,g,b){let bi=0,bd=1e18;const n=style==='ink'?2:4;
 // nearest, error/8 to 6 neighbours, clamp before quantize).
 function dither(src){const buf=new Float32Array(W*H*3);
  for(let i=0;i<W*H;i++){buf[i*3]=src.data[i*4];buf[i*3+1]=src.data[i*4+1];buf[i*3+2]=src.data[i*4+2];}
- const out=new ImageData(W,H);let nonwhite=0;
+ const out=new ImageData(W,H);let nonwhite=0;const codes=new Uint8Array(W*H);
  const K=[[1,0],[2,0],[-1,1],[0,1],[1,1],[0,2]];
  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
   const r=Math.max(0,Math.min(255,buf[idx*3])),g=Math.max(0,Math.min(255,buf[idx*3+1])),b=Math.max(0,Math.min(255,buf[idx*3+2]));
-  const code=nearest(r,g,b),p=PAL[code];if(code!==1)nonwhite++;
+  const code=nearest(r,g,b),p=PAL[code];codes[idx]=code;if(code!==1)nonwhite++;
   out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;
   const er=(r-p[0])/8,eg=(g-p[1])/8,eb=(b-p[2])/8;
   for(const[dx,dy]of K){const nx=x+dx,ny=y+dy;if(nx<0||nx>=W||ny<0||ny>=H)continue;
    const n=(ny*W+nx)*3;buf[n]+=er;buf[n+1]+=eg;buf[n+2]+=eb;}}
- return{image:out,nonwhite:nonwhite/(W*H)};}
+ return{image:out,nonwhite:nonwhite/(W*H),adj:adjRate(codes)};}
+// Adjacent-colour-change rate: fraction of right/down neighbour
+// pairs with different palette codes. Offline measurement
+// 2026-12-28: daily card 1.68% writes solid; photo Atkinson
+// 23.8% stripes (adjacent pixels flip against each other and
+// the NFC-powered waveform sags); Bayer 8x8 drops it to ~7%.
+// >15% = stripe risk warning in the stat line.
+function adjRate(codes){let diff=0,total=0;
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){const i=y*W+x;
+  if(x+1<W){total++;if(codes[i]!==codes[i+1])diff++;}
+  if(y+1<H){total++;if(codes[i]!==codes[i+W])diff++;}}
+ return diff/total;}
+// Bayer 8x8 ordered dither (default since v0.13.5, "steady
+// write"): threshold perturbation +-32 (matrix/64-0.5)*64 added
+// to every channel, then redmean nearest. Ordered pattern keeps
+// same-colour runs long, so adjacent flip density is far below
+// Atkinson error diffusion on photos.
+const BAYER8=[[0,32,8,40,2,34,10,42],[48,16,56,24,50,18,58,26],
+[12,44,4,36,14,46,6,38],[60,28,52,20,62,30,54,22],
+[3,35,11,43,1,33,9,41],[51,19,59,27,49,17,57,25],
+[15,47,7,39,13,45,5,37],[63,31,55,23,61,29,53,21]];
+function ditherBayer(src){const out=new ImageData(W,H);let nonwhite=0;
+ const codes=new Uint8Array(W*H);
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
+  const t=(BAYER8[y&7][x&7]/64-0.5)*64;
+  const r=src.data[idx*4]+t,g=src.data[idx*4+1]+t,b=src.data[idx*4+2]+t;
+  const code=nearest(r,g,b),p=PAL[code];codes[idx]=code;if(code!==1)nonwhite++;
+  out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;}
+ return{image:out,nonwhite:nonwhite/(W*H),adj:adjRate(codes)};}
 // Saturation (0-150%, default 85 since v0.13.3, portraits steadier) via BT.601 luma interpolation,
 // applied BEFORE the style preset; white-field (0-60, default 0)
 // applied AFTER style: bright pixels are pushed toward pure white,
@@ -107,11 +136,12 @@ function render(){if(!img)return;
  wctx.save();wctx.translate(W/2+ox,H/2+oy);wctx.rotate(rot*Math.PI/180);
  wctx.scale(sbase,sbase);wctx.drawImage(simg,-simg.width/2,-simg.height/2);wctx.restore();
  const srcData=wctx.getImageData(0,0,W,H);applySat(srcData.data);applyStyle(srcData.data);applyWhite(srcData.data);
- const res=dither(srcData);dithered=res.image;
+ const res=dmode==='bayer'?ditherBayer(srcData):dither(srcData);dithered=res.image;
  vctx.putImageData(dithered,0,0);
- const pct=res.nonwhite*100,st=document.getElementById('stat');
- st.textContent='非白占比 '+pct.toFixed(1)+'%'+(pct>70?' — 太高，容易刷不透':pct>41?' — 非白偏高，但 Atkinson 图通常可刷，贴合与温度更关键':' — 良好');
- st.className=pct>70?'bad':pct>41?'warn':'ok';}
+ const pct=res.nonwhite*100,adj=res.adj*100,st=document.getElementById('stat');
+ st.textContent='非白占比 '+pct.toFixed(1)+'% · 相邻异色率 '+adj.toFixed(1)+'%'
+  +(pct>70?' — 非白太高，容易刷不透':adj>15?' — 异色率高，有条纹风险，建议 Bayer稳刷':pct>41?' — 非白偏高，贴合与温度更关键':' — 良好');
+ st.className=pct>70?'bad':(adj>15||pct>41)?'warn':'ok';}
 function schedule(){clearTimeout(timer);timer=setTimeout(render,60);}
 document.getElementById('file').addEventListener('change',async e=>{
  const f=e.target.files[0];if(!f)return;
@@ -140,6 +170,10 @@ for(const[name,id]of[['orig','st-orig'],['tex','st-tex'],['ink','st-ink']])
  document.getElementById(id).onclick=()=>{style=name;
   for(const i2 of['st-orig','st-tex','st-ink'])document.getElementById(i2).classList.toggle('on',i2===id);
   document.getElementById('texrow').style.opacity=name==='tex'?'1':'0.35';schedule();};
+for(const[name,id]of[['bayer','dt-bayer'],['atk','dt-atk']])
+ document.getElementById(id).onclick=()=>{dmode=name;
+  for(const i2 of['dt-bayer','dt-atk'])document.getElementById(i2).classList.toggle('on',i2===id);
+  schedule();};
 document.getElementById('texgain').addEventListener('input',e=>{
  texGain=parseFloat(e.target.value);document.getElementById('texval').textContent=texGain.toFixed(2);schedule();});
 document.getElementById('sat').addEventListener('input',e=>{
