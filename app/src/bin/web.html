@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Nova Case Web Upload</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#0a131e;color:#e8f4f0;margin:0;padding:14px}
+h1{font-size:19px;margin:2px 0 10px}.card{background:#12202e;border:1px solid #1d3a4a;border-radius:12px;padding:12px;margin-bottom:12px}
+#view{width:min(88vw,360px);aspect-ratio:552/768;display:block;margin:0 auto;background:#fff;border-radius:6px;touch-action:none}
+button,input[type=file]{font-size:16px}button{background:#123c33;color:#7ef0c8;border:1px solid #1f6f5c;border-radius:8px;padding:9px 14px}
+button:active{background:#1a5748}#send{width:100%;font-size:18px;padding:13px;background:#0f5c46;color:#fff}
+.row{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}input[type=range]{flex:1;min-width:120px}
+#code{width:90px;font-size:20px;letter-spacing:4px;text-align:center;padding:7px;border-radius:8px;border:1px solid #1d3a4a;background:#0a131e;color:#fff}
+#stat{font-size:15px;margin-top:8px}.ok{color:#5ee08a}.warn{color:#ffb84d}.bad{color:#ff6b5e}small{color:#8fb3a8}
+</style></head><body>
+<h1>Nova 壳 · 网页传图</h1>
+<div class="card">
+<input type="file" id="file" accept="image/*">
+<div class="row"><small>拖动平移 · 双指或滑杆缩放 · 框内即 552×768 写入画面</small></div>
+</div>
+<div class="card">
+<canvas id="view" width="552" height="768"></canvas>
+<div class="row"><span>缩放</span><input type="range" id="zoom" min="1" max="4" step="0.01" value="1">
+<button id="rot">旋转 90°</button><button id="reset">重置</button></div>
+<div id="stat">先选一张图片</div>
+</div>
+<div class="card">
+<div class="row"><span>设备配对码</span><input id="code" inputmode="numeric" maxlength="4" placeholder="0000"></div>
+<div class="row"><button id="send">提交到 Cardputer</button></div>
+<div id="msg" class="row"></div>
+</div>
+<script>
+"use strict";
+const W=552,H=768,PAL=[[0,0,0],[255,255,255],[240,190,0],[200,40,35]];
+const view=document.getElementById('view'),vctx=view.getContext('2d');
+const work=document.createElement('canvas');work.width=W;work.height=H;
+const wctx=work.getContext('2d',{willReadFrequently:true});
+let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null;
+function lin(c){c=Math.max(0,Math.min(1,c/255));return c<=0.04045?c/12.92:Math.pow((c+0.055)/1.055,2.4);}
+function lab(r,g,b){const R=lin(r),G=lin(g),B=lin(b);
+ const x=(0.4124*R+0.3576*G+0.1805*B)/0.95047,y=0.2126*R+0.7152*G+0.0722*B,z=(0.0193*R+0.1192*G+0.9505*B)/1.08883;
+ const f=t=>t>0.008856?Math.cbrt(t):7.787*t+16/116,fx=f(x),fy=f(y),fz=f(z);
+ return[116*fy-16,500*(fx-fy),200*(fy-fz)];}
+const PAL_LAB=PAL.map(p=>lab(p[0],p[1],p[2]));
+function nearest(r,g,b){const L=lab(r,g,b);let bi=0,bd=1e18;
+ for(let i=0;i<4;i++){const p=PAL_LAB[i],d=(L[0]-p[0])**2+(L[1]-p[1])**2+(L[2]-p[2])**2;if(d<bd){bd=d;bi=i;}}return bi;}
+// Atkinson, identical math to nova-write dither_atkinson (CIELAB
+// nearest, error/8 to 6 neighbours, clamp before quantize).
+function dither(src){const buf=new Float32Array(W*H*3);
+ for(let i=0;i<W*H;i++){buf[i*3]=src.data[i*4];buf[i*3+1]=src.data[i*4+1];buf[i*3+2]=src.data[i*4+2];}
+ const out=new ImageData(W,H);let nonwhite=0;
+ const K=[[1,0],[2,0],[-1,1],[0,1],[1,1],[0,2]];
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
+  const r=Math.max(0,Math.min(255,buf[idx*3])),g=Math.max(0,Math.min(255,buf[idx*3+1])),b=Math.max(0,Math.min(255,buf[idx*3+2]));
+  const code=nearest(r,g,b),p=PAL[code];if(code!==1)nonwhite++;
+  out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;
+  const er=(r-p[0])/8,eg=(g-p[1])/8,eb=(b-p[2])/8;
+  for(const[dx,dy]of K){const nx=x+dx,ny=y+dy;if(nx<0||nx>=W||ny<0||ny>=H)continue;
+   const n=(ny*W+nx)*3;buf[n]+=er;buf[n+1]+=eg;buf[n+2]+=eb;}}
+ return{image:out,nonwhite:nonwhite/(W*H)};}
+function render(){if(!img)return;
+ wctx.fillStyle='#fff';wctx.fillRect(0,0,W,H);
+ const iw=rot%180?img.height:img.width,ih=rot%180?img.width:img.height;
+ const base=Math.max(W/iw,H/ih)*zoom;
+ wctx.save();wctx.translate(W/2+ox,H/2+oy);wctx.rotate(rot*Math.PI/180);
+ wctx.scale(base,base);wctx.drawImage(img,-img.width/2,-img.height/2);wctx.restore();
+ const res=dither(wctx.getImageData(0,0,W,H));dithered=res.image;
+ vctx.putImageData(dithered,0,0);
+ const pct=res.nonwhite*100,st=document.getElementById('stat');
+ st.textContent='非白占比 '+pct.toFixed(1)+'%'+(pct>41?' — 太高，容易刷不透':pct>34?' — 偏高，注意耦合':' — 良好');
+ st.className=pct>41?'bad':pct>34?'warn':'ok';}
+function schedule(){clearTimeout(timer);timer=setTimeout(render,60);}
+document.getElementById('file').addEventListener('change',async e=>{
+ const f=e.target.files[0];if(!f)return;
+ try{img=await createImageBitmap(f,{imageOrientation:'from-image'});}
+ catch(_){img=await new Promise((res,rej)=>{const i=new Image();i.onload=()=>res(i);i.onerror=rej;i.src=URL.createObjectURL(f);});}
+ zoom=1;rot=0;ox=0;oy=0;document.getElementById('zoom').value=1;render();});
+document.getElementById('zoom').addEventListener('input',e=>{zoom=parseFloat(e.target.value);schedule();});
+document.getElementById('rot').onclick=()=>{rot=(rot+90)%360;render();};
+document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;document.getElementById('zoom').value=1;render();};
+const ptrs=new Map();let lastDist=0;
+view.addEventListener('pointerdown',e=>{view.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);});
+view.addEventListener('pointermove',e=>{if(!ptrs.has(e.pointerId))return;
+ const prev=ptrs.get(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);
+ const rect=view.getBoundingClientRect(),sx=W/rect.width;
+ if(ptrs.size===1){ox+=(e.clientX-prev[0])*sx;oy+=(e.clientY-prev[1])*sx;schedule();}
+ else if(ptrs.size===2){const p=[...ptrs.values()];
+  const d=Math.hypot(p[0][0]-p[1][0],p[0][1]-p[1][1]);
+  if(lastDist>0){zoom=Math.max(1,Math.min(4,zoom*d/lastDist));
+   document.getElementById('zoom').value=zoom;schedule();}lastDist=d;}});
+const endPtr=e=>{ptrs.delete(e.pointerId);lastDist=0;};
+view.addEventListener('pointerup',endPtr);view.addEventListener('pointercancel',endPtr);
+document.getElementById('send').onclick=()=>{
+ const msg=document.getElementById('msg'),code=document.getElementById('code').value.trim();
+ if(!dithered){msg.textContent='先选图片';return;}
+ if(!/^\d{4}$/.test(code)){msg.textContent='输入设备屏幕上的 4 位配对码';return;}
+ const c=document.createElement('canvas');c.width=W;c.height=H;
+ c.getContext('2d').putImageData(dithered,0,0);
+ c.toBlob(async blob=>{msg.textContent='提交中…';
+  try{const r=await fetch('/upload?code='+code,{method:'POST',headers:{'Content-Type':'image/png'},body:blob});
+   const t=await r.text();
+   msg.textContent=r.ok?'已收到，请在 Cardputer 上确认写入':'失败：'+t;}
+  catch(err){msg.textContent='网络错误：'+err;}},'image/png');};
+</script></body></html>

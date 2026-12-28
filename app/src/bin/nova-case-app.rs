@@ -1,10 +1,18 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.12.4 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.13.0 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
 //! via evdev EVIOCGRAB, and runs nova-write v0.6.6 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.13.0: Web upload mode (Home item / U key) — embedded std-only
+//! HTTP server on LAN :8080 with a 4-digit pairing code shown on
+//! device; phone browser crops (pan/pinch/slider zoom/rotate,
+//! fixed 552:768) and Atkinson-dithers in JS with the same CIELAB
+//! palette math as nova-write, POSTs the 552x768 PNG back; saved as
+//! ~/nova-images/web-<ts>.png and opened in Preview with --nearest
+//! (already dithered, no second dither). Write still needs device
+//! confirmation. Upload cap 8 MB, PNG only.
 //! v0.12.4: Hold time param (20/30/35/40/50 s, default 35, persisted
 //! as hold_seconds in config.toml) passed to nova-write
 //! --hold-seconds; faded/top-ghost writes (2026-12-25/26, protocol
@@ -74,7 +82,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.12.4";
+const VERSION: &str = "0.13.0";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -1074,7 +1082,17 @@ fn is_daily_path(path: Option<&str>) -> bool {
 /// Preview and write share this decision, so what Preview/zoom
 /// show is exactly what gets written (v0.12.0).
 fn use_nearest(image: &ImageChoice) -> bool {
-    is_daily_path(image.path.as_deref())
+    is_daily_path(image.path.as_deref()) || is_web_path(image.path.as_deref())
+}
+
+/// True for web-upload files (web-<unix>.png): already Atkinson-
+/// dithered to the four colours in the browser, so device-side
+/// conversion must be --nearest or the dither would dither again.
+fn is_web_path(path: Option<&str>) -> bool {
+    path.map(|p| {
+        p.rsplit('/').next().map(|n| n.starts_with("web-") && n.ends_with(".png")).unwrap_or(false)
+    })
+    .unwrap_or(false)
 }
 
 fn cache_usable(path: &str) -> bool {
@@ -2273,13 +2291,13 @@ impl App {
             "Write image".to_string(),
             "Scan coupling".to_string(),
             "Daily card".to_string(),
+            "Web upload".to_string(),
             format!("Image: {}", fit_middle(&self.cur_image().label, 142)),
             "Write params".to_string(),
-            format!("Save log: {}", if self.params.save_log { "ON" } else { "OFF" }),
             "Quit".to_string(),
         ];
-        // 7 rows at 13px pitch (was 6x15): last row y=124, selection
-        // rect ends 135, card bottom 143 — no overflow at 320x170.
+        // 7 rows at 13px pitch (Save log lives in Params + L key):
+        // last row y=124, selection rect ends 135, card bottom 143.
         for (i, it) in items.iter().enumerate() {
             let y = 46 + i as i32 * 13;
             if i == self.menu_sel {
@@ -2314,7 +2332,7 @@ impl App {
             }
         }
         fb.text(205, 119, &fit_end(&self.cur_image().label, 102), TEXT_DIM);
-        bottombar(fb, &[("F/X", "Move"), ("Enter", "Open"), ("D", "Daily"), ("R", "Re-dl")]);
+        bottombar(fb, &[("F/X", "Move"), ("Enter", "Open"), ("U", "Web"), ("D", "Daily")]);
     }
 
     fn draw_images(&self, fb: &mut Fb) {
@@ -3488,6 +3506,289 @@ fn wait_key(keys: &Receiver<KeyEvent>) {
 }
 
 
+// ---------- web upload mode (v0.13.0) ----------
+// Phone browser does crop + Atkinson dither (JS, same CIELAB math
+// as nova-write); device only serves the page and receives the
+// finished 552x768 PNG. std-only minimal HTTP, LAN only in
+// practice (bind 0.0.0.0, pairing code gates the upload POST).
+const WEB_PORTS: [u16; 5] = [8080, 8081, 8082, 8083, 8084];
+const WEB_MAX_UPLOAD: usize = 8 * 1024 * 1024;
+const WEB_HTML: &str = include_str!("web.html");
+
+#[derive(Clone, PartialEq, Debug)]
+enum WebEvent {
+    Status(String),
+    Received(String), // saved path
+}
+
+/// 4-digit pairing code from time+pid (not crypto; it only keeps
+/// stray LAN devices from posting while the screen is open).
+fn web_pair_code(seed: u64) -> String {
+    let mut x = seed ^ 0x9E3779B97F4A7C15;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    format!("{:04}", x % 10000)
+}
+
+fn web_save_name(unix_secs: u64) -> String {
+    format!("web-{unix_secs}.png")
+}
+
+fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+/// Parsed minimal HTTP request head.
+#[derive(Debug, PartialEq)]
+struct HttpHead {
+    method: String,
+    path: String,
+    content_length: usize,
+}
+
+fn parse_http_head(head: &str) -> Option<HttpHead> {
+    let mut lines = head.lines();
+    let first = lines.next()?;
+    let mut parts = first.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().ok()?;
+            }
+        }
+    }
+    Some(HttpHead { method, path, content_length })
+}
+
+fn query_param<'a>(path: &'a str, key: &str) -> Option<&'a str> {
+    let q = path.split_once('?')?.1;
+    q.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=')?;
+        (k == key).then_some(v)
+    })
+}
+
+/// Best-effort LAN IPv4: UDP "connect" picks the outbound iface
+/// without sending anything. None when no route (Wi-Fi down).
+fn lan_ip() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_unspecified() || ip.is_loopback() {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
+fn http_respond(stream: &mut std::net::TcpStream, status: &str, ctype: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn handle_web_conn(
+    mut stream: std::net::TcpStream,
+    code: &str,
+    tx: &std::sync::mpsc::Sender<WebEvent>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    // Read head (up to 16 KB) until CRLFCRLF, keep any body bytes
+    // that arrived in the same segment.
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 16384 {
+            http_respond(&mut stream, "431 Request Header Fields Too Large", "text/plain", b"head too large");
+            return;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head_text = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let Some(head) = parse_http_head(&head_text) else {
+        http_respond(&mut stream, "400 Bad Request", "text/plain", b"bad request");
+        return;
+    };
+    let route = head.path.split('?').next().unwrap_or("");
+    match (head.method.as_str(), route) {
+        ("GET", "/") | ("GET", "/index.html") => {
+            let _ = tx.send(WebEvent::Status("phone connected".into()));
+            http_respond(&mut stream, "200 OK", "text/html; charset=utf-8", WEB_HTML.as_bytes());
+        }
+        ("POST", "/upload") => {
+            if query_param(&head.path, "code") != Some(code) {
+                http_respond(&mut stream, "403 Forbidden", "text/plain", b"bad pairing code");
+                let _ = tx.send(WebEvent::Status("rejected: bad code".into()));
+                return;
+            }
+            if head.content_length == 0 || head.content_length > WEB_MAX_UPLOAD {
+                http_respond(&mut stream, "413 Payload Too Large", "text/plain", b"size limit 8MB");
+                return;
+            }
+            let mut body: Vec<u8> = buf[head_end..].to_vec();
+            while body.len() < head.content_length {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => body.extend_from_slice(&chunk[..n]),
+                }
+            }
+            body.truncate(head.content_length);
+            if !is_png(&body) {
+                http_respond(&mut stream, "415 Unsupported Media Type", "text/plain", b"PNG only");
+                let _ = tx.send(WebEvent::Status("rejected: not PNG".into()));
+                return;
+            }
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let dir = format!("{}/nova-images", home_dir());
+            let _ = std::fs::create_dir_all(&dir);
+            let path = format!("{dir}/{}", web_save_name(secs));
+            match std::fs::write(&path, &body) {
+                Ok(()) => {
+                    http_respond(&mut stream, "200 OK", "text/plain", b"ok");
+                    let _ = tx.send(WebEvent::Received(path));
+                }
+                Err(e) => {
+                    http_respond(&mut stream, "500 Internal Server Error", "text/plain", b"save failed");
+                    let _ = tx.send(WebEvent::Status(format!("save failed: {e}")));
+                }
+            }
+        }
+        _ => http_respond(&mut stream, "404 Not Found", "text/plain", b"not found"),
+    }
+}
+
+fn draw_web(fb: &mut Fb, app: &App, ip: Option<&str>, port: u16, code: &str, status: &str) {
+    topbar(fb, "WEB UPLOAD", app.params.is_lab());
+    card(fb, 5, CARD_Y, 310, CARD_H, false);
+    section(fb, 12, 32, "PHONE BROWSER UPLOAD");
+    match ip {
+        Some(ip) => {
+            fb.text(12, 48, "Open on phone (same Wi-Fi):", TEXT_SEC);
+            fb.text_scaled(12, 64, &format!("{ip}:{port}"), ACCENT, 2);
+        }
+        None => {
+            fb.text_scaled(12, 56, "NO NETWORK", RED, 2);
+            fb.text(12, 84, "Connect Wi-Fi first, then reopen.", TEXT_SEC);
+        }
+    }
+    fb.text(12, 104, "Pairing code:", TEXT_SEC);
+    fb.text_scaled(118, 100, code, TEXT_PRI, 2);
+    fb.text(12, 128, &fit_end(status, 296), TEXT_DIM);
+    bottombar(fb, &[("Esc", "Stop server")]);
+}
+
+/// Web mode: serve until Esc (false) or an upload lands (true,
+/// image becomes current and caller goes to Preview). The write
+/// itself still needs the normal Preview confirmation on device.
+fn run_web_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ (std::process::id() as u64) << 32;
+    // NOVA_WEB_CODE overrides for host testing only.
+    let code = std::env::var("NOVA_WEB_CODE")
+        .ok()
+        .filter(|c| c.len() == 4 && c.chars().all(|ch| ch.is_ascii_digit()))
+        .unwrap_or_else(|| web_pair_code(seed));
+    let listener = WEB_PORTS.iter().find_map(|&port| {
+        std::net::TcpListener::bind(("0.0.0.0", port)).ok().map(|l| (l, port))
+    });
+    let Some((listener, port)) = listener else {
+        draw_web(fb, app, None, 0, &code, "cannot bind port 8080-8084");
+        fb.flush();
+        wait_key(keys);
+        return false;
+    };
+    let _ = listener.set_nonblocking(true);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = channel::<WebEvent>();
+    {
+        let stop = stop.clone();
+        let code = code.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let tx = tx.clone();
+                        let code = code.clone();
+                        std::thread::spawn(move || handle_web_conn(stream, &code, &tx));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(80));
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                }
+            }
+        });
+    }
+    let ip = lan_ip();
+    let mut status = "waiting for phone...".to_string();
+    let result = loop {
+        draw_web(fb, app, ip.as_deref(), port, &code, &status);
+        fb.flush();
+        match rx.recv_timeout(Duration::from_millis(150)) {
+            Ok(WebEvent::Status(s)) => status = s,
+            Ok(WebEvent::Received(path)) => break Some(path),
+            Err(_) => {}
+        }
+        match keys.try_recv() {
+            Ok(ev) if ev.pressed && matches!(ev.key, Key::Esc | Key::Char('q')) => break None,
+            _ => {}
+        }
+    };
+    stop.store(true, Ordering::Relaxed);
+    let Some(path) = result else { return false };
+    // Same become-current dance as Daily: replace same-path entry,
+    // drop stale preview so Preview converts the fresh file.
+    let label = path.rsplit('/').next().unwrap_or("web.png").to_string();
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let choice = ImageChoice {
+        label,
+        path: Some(path.clone()),
+        source: "web".into(),
+        size,
+        date: String::new(),
+    };
+    match app.images.iter().position(|i| i.path.as_deref() == Some(path.as_str())) {
+        Some(pos) => {
+            app.images[pos] = choice;
+            app.img_sel = pos;
+        }
+        None => {
+            app.images.insert(1.min(app.images.len()), choice);
+            app.img_sel = 1.min(app.images.len() - 1);
+        }
+    }
+    app.preview = None;
+    app.preview_key = String::new();
+    app.preview_err = None;
+    app.confirm_stage = 0;
+    true
+}
+
 // ---------- demo screens (host rendering, incl. boundary states) ----------
 fn demo_app() -> App {
     App {
@@ -3578,6 +3879,12 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
             fb.text_scaled(12, 88, "gypz Buzz", ACCENT, 2);
             fb.text(12, 120, "abcdefghijklmnopqrstuvwxyz", TEXT_SEC);
             bottombar(fb, &[("Esc", "Exit")]);
+        }
+        "web" => {
+            draw_web(fb, &app, Some("192.168.1.42"), 8080, "3721", "waiting for phone...");
+        }
+        "web-nonet" => {
+            draw_web(fb, &app, None, 8080, "3721", "waiting for phone...");
         }
         "home" => {
             app.preview = Some(demo_preview(0.13, 103));
@@ -3968,6 +4275,11 @@ fn main() {
                         screen = goto_preview(&mut app, Screen::Home);
                     }
                 }
+                Key::Char('u') => {
+                    if run_web_ui(&mut fb, &keys, &mut app) {
+                        screen = goto_preview(&mut app, Screen::Home);
+                    }
+                }
                 Key::Char('w') => screen = goto_preview(&mut app, Screen::Home),
                 Key::Char('s') => {
                     if let ScanOutcome::WriteNow = run_scan_ui(&mut fb, &keys, &app) {
@@ -3995,11 +4307,15 @@ fn main() {
                         }
                     }
                     3 => {
+                        if run_web_ui(&mut fb, &keys, &mut app) {
+                            screen = goto_preview(&mut app, Screen::Home);
+                        }
+                    }
+                    4 => {
                         app.start_image_scan();
                         screen = Screen::Images;
                     }
-                    4 => screen = Screen::Params,
-                    5 => app.params.save_log = !app.params.save_log,
+                    5 => screen = Screen::Params,
                     _ => return,
                 },
                 _ => {}
@@ -4143,6 +4459,53 @@ fn maybe_write(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App, screen: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn web_http_parse_and_code() {
+        let h = parse_http_head(
+            "POST /upload?code=3721 HTTP/1.1\r\nHost: x\r\nContent-Length: 1234\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(h.method, "POST");
+        assert_eq!(h.content_length, 1234);
+        assert_eq!(query_param(&h.path, "code"), Some("3721"));
+        assert_eq!(query_param(&h.path, "nope"), None);
+        assert!(parse_http_head("garbage").is_none());
+        assert!(parse_http_head("GET http://evil/ HTTP/1.1").is_none());
+        // pairing code always 4 digits, seed-sensitive
+        for seed in [0u64, 1, 42, u64::MAX] {
+            let c = web_pair_code(seed);
+            assert_eq!(c.len(), 4);
+            assert!(c.chars().all(|ch| ch.is_ascii_digit()), "{c}");
+        }
+        assert_ne!(web_pair_code(1), web_pair_code(2));
+    }
+
+    #[test]
+    fn web_upload_validation_and_nearest() {
+        assert!(is_png(b"\x89PNG\r\n\x1a\nrest"));
+        assert!(!is_png(b"\xff\xd8\xff jpeg"));
+        assert!(!is_png(b""));
+        assert_eq!(web_save_name(1798300000), "web-1798300000.png");
+        assert!(is_web_path(Some("/home/pi/nova-images/web-1798300000.png")));
+        assert!(!is_web_path(Some("/home/pi/nova-images/webcam.png")));
+        assert!(!is_web_path(None));
+        // web uploads are pre-dithered: nearest in write+preview
+        let img = ImageChoice {
+            label: "web-1798300000.png".into(),
+            path: Some("/home/pi/nova-images/web-1798300000.png".into()),
+            source: "web".into(),
+            size: 1,
+            date: String::new(),
+        };
+        assert!(use_nearest(&img));
+        assert!(write_args(&Params::default(), &img, &None).iter().any(|s| s == "--nearest"));
+        assert!(preview_args(&img, "/tmp/p.png").iter().any(|s| s == "--nearest"));
+        // page carries the same palette as nova-write
+        assert!(WEB_HTML.contains("[240,190,0]") && WEB_HTML.contains("[200,40,35]"));
+        assert!(WEB_HTML.contains("552") && WEB_HTML.contains("/upload?code="));
+    }
 
     #[test]
     fn cap_precheck_classification() {
