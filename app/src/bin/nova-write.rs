@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.7 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.8 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //!
@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.7";
+const VERSION: &str = "0.6.8";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -429,42 +429,38 @@ fn ratio_warning(ratio: f64) -> Option<&'static str> {
 // error diffusion mixes toward what the panel actually shows:
 //   black (0,0,0), white (255,255,255),
 //   yellow (245,205,0), red (200,0,0) (v0.6.7 tweak, qpoll-lite).
-// Nearest-colour matching is done in CIELAB (D65); Atkinson error
-// diffusion runs in RGB and spreads only 6/8 of the error, which
-// keeps flip density (and thus refresh current) down vs
-// Floyd-Steinberg — a power requirement here, not just image quality.
+// Nearest-colour matching uses the redmean weighted-RGB distance
+// (v0.6.8, qpoll-lite conclusion): CIELAB judged light skin tones
+// as red, filling portraits with red speckle and raising flip
+// density (2026-12-28 portrait, score 18/26, protocol perfect,
+// passes 2, still faded/striped; red was 42747 px). Redmean moves
+// that energy to yellow/white. Trade-off: mid greys sit nearer
+// yellow/red than black/white under redmean, so grey areas can
+// pick up colour speckle (the web ink style restricts to B/W).
+// Atkinson error diffusion runs in RGB and spreads only 6/8 of
+// the error, which keeps flip density (and thus refresh current)
+// down vs Floyd-Steinberg — a power requirement, not just quality.
 // --nearest (v0.6.3) skips diffusion entirely: each pixel maps to
-// its CIELAB-nearest palette colour, so flat-colour artwork (the
+// its redmean-nearest palette colour, so flat-colour artwork (the
 // daily card) stays flat — no halftone speckle in solid areas and
 // typically fewer D3 packets — at the cost of banding on photos.
 const PALETTE_RGB: [[u8; 3]; 4] = [[0, 0, 0], [255, 255, 255], [245, 205, 0], [200, 0, 0]];
 
-fn srgb_to_lab(r: f32, g: f32, b: f32) -> [f32; 3] {
-    fn lin(c: f32) -> f32 {
-        let c = (c / 255.0).clamp(0.0, 1.0);
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    }
-    let (r, g, b) = (lin(r), lin(g), lin(b));
-    let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
-    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
-    fn f(t: f32) -> f32 {
-        if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 }
-    }
-    let (fx, fy, fz) = (f(x), f(y), f(z));
-    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+/// Redmean distance (squared): R/B weights depend on the mean red
+/// level, G weight fixed at 4. Same formula in web.html nearest().
+fn redmean_dist(rgb: [f32; 3], pal: [u8; 3]) -> f32 {
+    let rm = (rgb[0] + pal[0] as f32) / 2.0;
+    let dr = rgb[0] - pal[0] as f32;
+    let dg = rgb[1] - pal[1] as f32;
+    let db = rgb[2] - pal[2] as f32;
+    (2.0 + rm / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rm) / 256.0) * db * db
 }
 
-fn palette_lab() -> [[f32; 3]; 4] {
-    PALETTE_RGB.map(|[r, g, b]| srgb_to_lab(r as f32, g as f32, b as f32))
-}
-
-fn nearest_code(rgb: [f32; 3], pal_lab: &[[f32; 3]; 4]) -> u8 {
-    let lab = srgb_to_lab(rgb[0], rgb[1], rgb[2]);
+fn nearest_code(rgb: [f32; 3]) -> u8 {
     let mut best = 0u8;
     let mut best_d = f32::INFINITY;
-    for (i, p) in pal_lab.iter().enumerate() {
-        let d = (lab[0] - p[0]).powi(2) + (lab[1] - p[1]).powi(2) + (lab[2] - p[2]).powi(2);
+    for (i, p) in PALETTE_RGB.iter().enumerate() {
+        let d = redmean_dist(rgb, *p);
         if d < best_d {
             best_d = d;
             best = i as u8;
@@ -480,7 +476,6 @@ fn nearest_code(rgb: [f32; 3], pal_lab: &[[f32; 3]; 4]) -> u8 {
 ///        0               (two rows below)
 fn dither_atkinson(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
     assert_eq!(pixels.len(), w * h);
-    let pal_lab = palette_lab();
     let mut buf: Vec<[f32; 3]> = pixels.to_vec();
     let mut codes = vec![0u8; w * h];
     const KERNEL: [(isize, isize); 6] = [(1, 0), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2)];
@@ -488,7 +483,7 @@ fn dither_atkinson(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
         for x in 0..w {
             let idx = y * w + x;
             let old = buf[idx].map(|c| c.clamp(0.0, 255.0));
-            let code = nearest_code(old, &pal_lab);
+            let code = nearest_code(old);
             codes[idx] = code;
             let pal = PALETTE_RGB[code as usize];
             let err = [
@@ -511,15 +506,14 @@ fn dither_atkinson(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
 }
 
 /// No-dither mapping (--nearest): each pixel independently to its
-/// CIELAB-nearest palette code. Solid areas stay a single code
+/// Redmean-nearest palette code. Solid areas stay a single code
 /// (zero speckle); intermediate colours snap to the nearest of the
 /// four, with no error carried to neighbours.
 fn map_nearest(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
     assert_eq!(pixels.len(), w * h);
-    let pal_lab = palette_lab();
     pixels
         .iter()
-        .map(|px| nearest_code(px.map(|c| c.clamp(0.0, 255.0)), &pal_lab))
+        .map(|px| nearest_code(px.map(|c| c.clamp(0.0, 255.0))))
         .collect()
 }
 
@@ -583,7 +577,7 @@ struct ConvertedImage {
 
 /// Decode PNG/JPEG (EXIF orientation applied, alpha composited over
 /// white), center-crop to panel aspect, resize to 552x768 (Lanczos3),
-/// map to the four colours (Atkinson dither, or CIELAB nearest with
+/// map to the four colours (Atkinson dither, or redmean nearest with
 /// no diffusion when `nearest`), pack the A1 frame.
 fn convert_image_file(path: &str, nearest: bool) -> Result<ConvertedImage, String> {
     use image::{DynamicImage, ImageDecoder, ImageReader};
@@ -798,8 +792,8 @@ fn parse_args() -> Result<Args, i32> {
                      \x20   sudo ./nova-write-v{VERSION} --write-test --image photo.jpg\n\
                      \n\
                      --image PATH: PNG/JPEG, center-cropped to 552x768 aspect, Atkinson-dithered to\n\
-                     \x20 black(0,0,0)/white(255,255,255)/yellow(245,205,0)/red(200,0,0) (CIELAB nearest).\n\
-                     --nearest: no dithering — each pixel maps to its CIELAB-nearest palette colour.\n\
+                     \x20 black(0,0,0)/white(255,255,255)/yellow(245,205,0)/red(200,0,0) (redmean nearest).\n\
+                     --nearest: no dithering — each pixel maps to its redmean-nearest palette colour.\n\
                      \x20 For flat-colour artwork (daily card): solid areas stay solid, no speckle,\n\
                      \x20 typically fewer D3 packets. Photos band; default Atkinson stays better there.\n\
                      \x20 Applies to --image conversion, so --preview shows exactly what is written.\n\
@@ -1689,10 +1683,9 @@ mod tests {
 
     #[test]
     fn nearest_code_palette_exact() {
-        let pal = palette_lab();
         for (i, rgb) in PALETTE_RGB.iter().enumerate() {
             assert_eq!(
-                nearest_code([rgb[0] as f32, rgb[1] as f32, rgb[2] as f32], &pal),
+                nearest_code([rgb[0] as f32, rgb[1] as f32, rgb[2] as f32]),
                 i as u8
             );
         }
@@ -1705,10 +1698,14 @@ mod tests {
         assert!(solid([0.0, 0.0, 0.0]).iter().all(|&c| c == 0));
         assert!(solid([200.0, 0.0, 0.0]).iter().all(|&c| c == 3));
         assert!(solid([245.0, 205.0, 0.0]).iter().all(|&c| c == 2));
-        // Mid grey must halftone black/white only, roughly half non-white.
+        // Mid grey halftones mostly black/white; under redmean
+        // (v0.6.8) grey 128 sits nearer yellow than white, so some
+        // yellow/red speckle is expected (known trade-off; the web
+        // ink style restricts its palette to B/W to avoid it).
         let grey = solid([128.0, 128.0, 128.0]);
-        assert!(grey.iter().all(|&c| c == 0 || c == 1), "grey leaked colour");
         let counts = code_counts(&grey);
+        let bw = (counts[0] + counts[1]) as f64 / grey.len() as f64;
+        assert!(bw > 0.75, "grey B/W fraction {bw}");
         let frac = counts[0] as f64 / grey.len() as f64;
         assert!((0.25..0.75).contains(&frac), "grey black fraction {frac}");
     }
@@ -1754,11 +1751,13 @@ mod tests {
         assert_eq!(c.codes.len(), IMAGE_W * IMAGE_H);
         assert_eq!(c.packed.len(), 105984);
         // Center crop of 800x600 keeps x in [184,616): white | red split
-        // lands inside the frame, so both colours dominate, no black/yellow.
+        // lands inside the frame, so both colours dominate. The resized
+        // boundary blends to pink, which redmean may speckle yellow
+        // (383 px at v0.6.8) — allow a thin boundary column's worth.
         let counts = code_counts(&c.codes);
         assert!(counts[1] > 100_000, "white count {}", counts[1]);
         assert!(counts[3] > 100_000, "red count {}", counts[3]);
-        assert_eq!(counts[0] + counts[2], 0);
+        assert!(counts[0] + counts[2] < IMAGE_H, "boundary speckle {}", counts[0] + counts[2]);
         let ratio = nonwhite_ratio(&c.packed);
         assert!((0.3..0.7).contains(&ratio), "ratio {ratio}");
         // Packed frame decodes back to the same codes.
@@ -1825,17 +1824,22 @@ mod tests {
 
     #[test]
     fn nearest_intermediate_colour_mapping() {
-        // CIELAB-nearest expectations for in-between colours (the
-        // Lab distances are not close calls for any of these).
+        // Redmean-nearest expectations for in-between colours
+        // (v0.6.8; distances are not close calls for any of these).
         let one = |rgb: [f32; 3]| map_nearest(&[rgb], 1, 1)[0];
-        assert_eq!(one([128.0, 128.0, 128.0]), 1); // mid grey -> white (L 53.6, nearer 100 than 0)
+        assert_eq!(one([128.0, 128.0, 128.0]), 2); // mid grey -> yellow under redmean (was white under Lab)
         assert_eq!(one([100.0, 100.0, 100.0]), 0); // darker grey -> black
         assert_eq!(one([200.0, 200.0, 200.0]), 1); // light grey -> white
         assert_eq!(one([255.0, 200.0, 100.0]), 2); // pale orange -> yellow
-        assert_eq!(one([250.0, 230.0, 150.0]), 1); // cream -> white (v0.6.7 brighter yellow 245,205,0 tips it)
-        assert_eq!(one([220.0, 115.0, 18.0]), 3); // burnt orange -> red, not yellow
+        assert_eq!(one([250.0, 230.0, 150.0]), 1); // cream -> white
+        assert_eq!(one([220.0, 115.0, 18.0]), 2); // burnt orange -> yellow under redmean (was red under Lab)
         assert_eq!(one([180.0, 80.0, 80.0]), 3); // muted brick -> red
         assert_eq!(one([120.0, 160.0, 200.0]), 1); // sky blue -> white (no blue in palette)
+        // Light skin tones must not snap to red (v0.6.8 motivation:
+        // Lab filled portraits with red speckle).
+        assert_eq!(one([242.0, 205.0, 180.0]), 1); // light skin -> white
+        assert_eq!(one([225.0, 175.0, 145.0]), 2); // mid skin -> yellow, not red
+        assert_eq!(one([215.0, 160.0, 130.0]), 2);
         // Out-of-range inputs clamp instead of wrapping.
         assert_eq!(one([300.0, 300.0, 300.0]), 1);
         assert_eq!(one([-5.0, -5.0, -5.0]), 0);

@@ -23,7 +23,7 @@ button:active{background:#1a5748}button.on{background:#0f5c46;color:#fff;border-
 <button id="rot">旋转 90°</button><button id="reset">重置</button></div>
 <div class="row"><span>风格</span><button id="st-orig">原图</button><button id="st-tex" class="on">质感</button><button id="st-ink">水墨</button></div>
 <div class="row" id="texrow"><span>质感强度</span><input type="range" id="texgain" min="1" max="1.7" step="0.01" value="1.7"><span id="texval">1.70</span></div>
-<div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="150" step="1" value="100"><span id="satval">100%</span></div>
+<div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="150" step="1" value="85"><span id="satval">85%</span></div>
 <div class="row"><span>白场</span><input type="range" id="white" min="0" max="60" step="1" value="0"><span id="whiteval">0</span></div>
 <div id="stat">先选一张图片</div>
 </div>
@@ -38,16 +38,16 @@ const W=552,H=768,PAL=[[0,0,0],[255,255,255],[245,205,0],[200,0,0]];
 const view=document.getElementById('view'),vctx=view.getContext('2d');
 const work=document.createElement('canvas');work.width=W;work.height=H;
 const wctx=work.getContext('2d',{willReadFrequently:true});
-let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,style='tex',texGain=1.7,sat=1,whiteK=0,scaledCache=[];
-function lin(c){c=Math.max(0,Math.min(1,c/255));return c<=0.04045?c/12.92:Math.pow((c+0.055)/1.055,2.4);}
-function lab(r,g,b){const R=lin(r),G=lin(g),B=lin(b);
- const x=(0.4124*R+0.3576*G+0.1805*B)/0.95047,y=0.2126*R+0.7152*G+0.0722*B,z=(0.0193*R+0.1192*G+0.9505*B)/1.08883;
- const f=t=>t>0.008856?Math.cbrt(t):7.787*t+16/116,fx=f(x),fy=f(y),fz=f(z);
- return[116*fy-16,500*(fx-fy),200*(fy-fz)];}
-const PAL_LAB=PAL.map(p=>lab(p[0],p[1],p[2]));
-function nearest(r,g,b){const L=lab(r,g,b);let bi=0,bd=1e18;
- for(let i=0;i<4;i++){const p=PAL_LAB[i],d=(L[0]-p[0])**2+(L[1]-p[1])**2+(L[2]-p[2])**2;if(d<bd){bd=d;bi=i;}}return bi;}
-// Atkinson, identical math to nova-write dither_atkinson (CIELAB
+let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,style='tex',texGain=1.7,sat=0.85,whiteK=0,scaledCache=[];
+// Redmean weighted-RGB distance, identical to nova-write
+// redmean_dist (v0.13.3: CIELAB judged light skin as red speckle).
+// Ink style restricts to black/white: mid greys sit nearer
+// yellow/red than B/W under redmean and would speckle colour.
+function nearest(r,g,b){let bi=0,bd=1e18;const n=style==='ink'?2:4;
+ for(let i=0;i<n;i++){const p=PAL[i],rm=(r+p[0])/2,dr=r-p[0],dg=g-p[1],db=b-p[2];
+  const d=(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db;
+  if(d<bd){bd=d;bi=i;}}return bi;}
+// Atkinson, identical math to nova-write dither_atkinson (redmean
 // nearest, error/8 to 6 neighbours, clamp before quantize).
 function dither(src){const buf=new Float32Array(W*H*3);
  for(let i=0;i<W*H;i++){buf[i*3]=src.data[i*4];buf[i*3+1]=src.data[i*4+1];buf[i*3+2]=src.data[i*4+2];}
@@ -61,7 +61,7 @@ function dither(src){const buf=new Float32Array(W*H*3);
   for(const[dx,dy]of K){const nx=x+dx,ny=y+dy;if(nx<0||nx>=W||ny<0||ny>=H)continue;
    const n=(ny*W+nx)*3;buf[n]+=er;buf[n+1]+=eg;buf[n+2]+=eb;}}
  return{image:out,nonwhite:nonwhite/(W*H)};}
-// Saturation (0-150%, default 100) via BT.601 luma interpolation,
+// Saturation (0-150%, default 85 since v0.13.3, portraits steadier) via BT.601 luma interpolation,
 // applied BEFORE the style preset; white-field (0-60, default 0)
 // applied AFTER style: bright pixels are pushed toward pure white,
 // v' = v + (255-v)*k*smoothstep(120,255,luma), k = slider/60, same
@@ -120,9 +120,9 @@ document.getElementById('file').addEventListener('change',async e=>{
  zoom=1;rot=0;ox=0;oy=0;scaledCache=[];document.getElementById('zoom').value=1;render();});
 document.getElementById('zoom').addEventListener('input',e=>{zoom=parseFloat(e.target.value);schedule();});
 document.getElementById('rot').onclick=()=>{rot=(rot+90)%360;render();};
-document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;sat=1;whiteK=0;
- document.getElementById('zoom').value=1;document.getElementById('sat').value=100;
- document.getElementById('satval').textContent='100%';document.getElementById('white').value=0;
+document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;sat=0.85;whiteK=0;
+ document.getElementById('zoom').value=1;document.getElementById('sat').value=85;
+ document.getElementById('satval').textContent='85%';document.getElementById('white').value=0;
  document.getElementById('whiteval').textContent='0';render();};
 const ptrs=new Map();let lastDist=0;
 view.addEventListener('pointerdown',e=>{view.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);});

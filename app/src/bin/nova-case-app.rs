@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.13.2 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.13.3 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.7 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.8 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.13.3: colour distance CIELAB -> redmean weighted RGB in
+//! both JS and Rust (nova-write v0.6.8): Lab judged light skin
+//! tones as red, portraits filled with red speckle (42747 red px
+//! on 2026-12-28, faded/striped at score 18/26 despite perfect
+//! protocol); web saturation default 100% -> 85%; web ink style
+//! restricts palette to B/W (mid greys are nearer yellow/red
+//! than B/W under redmean). Palette unchanged.
 //! v0.13.2: web crop page saturation slider (0-150%, luma
 //! interpolation, before style) + white-field slider (0-60,
 //! smoothstep push-to-white after style) so high-saturation
@@ -16,7 +23,7 @@
 //! v0.13.0: Web upload mode (Home item / U key) — embedded std-only
 //! HTTP server on LAN :8080 with a 4-digit pairing code shown on
 //! device; phone browser crops (pan/pinch/slider zoom/rotate,
-//! fixed 552:768) and Atkinson-dithers in JS with the same CIELAB
+//! fixed 552:768) and Atkinson-dithers in JS with the same redmean
 //! palette math as nova-write, POSTs the 552x768 PNG back; saved as
 //! ~/nova-images/web-<ts>.png and opened in Preview with --nearest
 //! (already dithered, no second dither). Write still needs device
@@ -47,7 +54,7 @@
 //! scan Write (WARN) label. Bundled nova-write v0.6.4: run()->Result
 //! so Chip/Power Drop always runs (5V off), abort checks in WTX and
 //! Sparse/Feed waits, exact-size images skip crop/resize.
-//! v0.12.0: daily card writes with nova-write --nearest (CIELAB
+//! v0.12.0: daily card writes with nova-write --nearest (redmean
 //! nearest, no dither — flat artwork stays flat, Preview/zoom show
 //! the same nearest result; ordinary images keep Atkinson); Daily
 //! fetch tries two sources (raw.githubusercontent.com, then the
@@ -90,7 +97,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.13.2";
+const VERSION: &str = "0.13.3";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -1085,7 +1092,7 @@ fn is_daily_path(path: Option<&str>) -> bool {
 }
 
 /// Daily cards are flat-colour artwork: write (and preview) them
-/// with nova-write --nearest (CIELAB nearest, no dither) so solid
+/// with nova-write --nearest (redmean nearest, no dither) so solid
 /// areas stay solid. Ordinary images keep Atkinson dithering.
 /// Preview and write share this decision, so what Preview/zoom
 /// show is exactly what gets written (v0.12.0).
@@ -1720,7 +1727,7 @@ fn nova_write_bin() -> String {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            for name in ["nova-write", "nova-write-v0.6.7", "nova-write-v0.6.6"] {
+            for name in ["nova-write", "nova-write-v0.6.8", "nova-write-v0.6.7"] {
                 let cand = dir.join(name);
                 if cand.exists() {
                     return cand.to_string_lossy().to_string();
@@ -3519,7 +3526,7 @@ fn wait_key(keys: &Receiver<KeyEvent>) {
 
 
 // ---------- web upload mode (v0.13.0) ----------
-// Phone browser does crop + Atkinson dither (JS, same CIELAB math
+// Phone browser does crop + Atkinson dither (JS, same redmean math
 // as nova-write); device only serves the page and receives the
 // finished 552x768 PNG. std-only minimal HTTP, LAN only in
 // practice (bind 0.0.0.0, pairing code gates the upload POST).

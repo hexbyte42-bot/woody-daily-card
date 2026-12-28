@@ -1,12 +1,25 @@
-# NovaCase v0.13.2 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.13.3 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.7` as a subprocess with `--events`
+bundled `nova-write v0.6.8` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.13.2: web crop page adds saturation slider (0-150%, default
-100, BT.601 luma interpolation, applied before style) and
+isolated from GUI risk. v0.13.3: colour distance CIELAB ->
+redmean weighted RGB in both JS and Rust (nova-write v0.6.8,
+qpoll-lite conclusion): Lab judged light skin tones as red and
+filled portraits with red speckle (42747 red px on 2026-12-28;
+faded/striped at scan score 18/26 despite perfect protocol and
+passes 2). Synthetic skin-block test (texture style): red
+22109 -> 9425 px (-57%), yellow 60712 -> 75987, non-white
+19.5% -> 20.1%. Gradient test moves the other way (red
+50285 -> 91837, non-white 56.2% -> 64.4%), so saturated
+non-portrait images may need the saturation/white sliders
+more. Web saturation default 100% -> 85%. Web ink style now
+restricts its palette to black/white (mid greys sit nearer
+yellow/red than B/W under redmean and would speckle colour).
+Palette unchanged. v0.13.2: web crop page adds saturation slider (0-150%, default
+100 at the time, 85 since v0.13.3, BT.601 luma interpolation, applied before style) and
 white-field slider (0-60, default 0, smoothstep(120,255,luma)
 push-to-white after style); high-saturation photos can be
 pulled under ~40% non-white (synthetic sunset test: texture
@@ -24,8 +37,8 @@ port 8080 (falls back 8081-8084), screen shows IP:port + a
 4-digit pairing code. Phone browser (same Wi-Fi) opens the
 page, picks a photo, crops on canvas (drag pan, pinch/slider
 zoom, 90-degree rotate, fixed 552:768 frame) with live
-four-colour Atkinson dither preview (JS, same CIELAB palette
-math as nova-write; non-white ratio with relaxed warning tiers (>41% note, >70% strong)),
+four-colour Atkinson dither preview (JS, same palette
+math as nova-write (CIELAB then, redmean since v0.13.3); non-white ratio with relaxed warning tiers (>41% note, >70% strong)),
 then submits the finished 552x768 PNG. Saved to
 `~/nova-images/web-<unix>.png`, opened in Preview and written
 with `--nearest` (already dithered — no second dither).
@@ -68,7 +81,7 @@ precheck + topbar (!CAP) cover /dev/spidev0.2, /dev/gpiochip0 and
 ext_5v_out brightness, naming the missing node; preview/wget temp
 files are PID-scoped and deleted; scan bottom bar labels warning
 images Write (WARN). v0.12.0: daily card is written with
-`nova-write --nearest` (CIELAB nearest, no dither — flat artwork
+`nova-write --nearest` (nearest-colour, no dither — flat artwork
 stays flat; Preview/zoom/stats use the same nearest conversion,
 ordinary images keep Atkinson) and Daily fetch falls back to a
 second source (github.io mirror) before showing any error.
@@ -226,7 +239,7 @@ crop/resize (pixel-for-pixel palette mapping). Version bumped
 
 ## nova-write v0.6.3 changes
 
-New `--nearest` flag: no-dither CIELAB nearest-colour mapping for
+New `--nearest` flag: no-dither nearest-colour mapping for
 `--image` (applies to `--preview` too, so preview = written frame;
 help updated; solid-block/intermediate-colour unit tests). Version
 bumped 0.6.2 -> 0.6.3 for this; the app looks for
