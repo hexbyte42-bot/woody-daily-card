@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.13.3 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.13.4 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.8 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.9 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.13.4: Pre-flush param (default ON, persisted as
+//! pre_flush in config.toml): nova-write --pre-flush sends an
+//! all-white D3+D4+hold in the same session before the target
+//! image, resetting particles so ghosting / yellow stripes from
+//! the previous picture (still seen 2026-12-28 at score 18/26
+//! with perfect protocol) do not carry over. Write screen gains
+//! a FLUSH phase pill; ETA includes the extra flush pass.
 //! v0.13.3: colour distance CIELAB -> redmean weighted RGB in
 //! both JS and Rust (nova-write v0.6.8): Lab judged light skin
 //! tones as red, portraits filled with red speckle (42747 red px
@@ -679,6 +686,77 @@ fn save_hold_seconds(secs: u64) {
         let _ = std::fs::write(&path, merge_config_hold_seconds(&text, secs));
     }
 }
+/// Pre-flush default ON (v0.13.4): ghosting/yellow stripes
+/// persisted at score 18/26 with perfect protocol, so reset
+/// particles to white before every target image unless the
+/// user turns it off in Params.
+const DEFAULT_PRE_FLUSH: bool = true;
+/// D3 packets in the all-white flush frame (53 blocks, one
+/// packet each; nova-write v0.6.9 unit-tested), for ETA.
+const PRE_FLUSH_PACKETS: usize = 53;
+/// Minimal config parse: `pre_flush = true|false` (also
+/// on/off/1/0 accepted).
+fn parse_config_pre_flush(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("pre_flush") {
+            if !rest.starts_with([' ', '\t', '=']) {
+                continue;
+            }
+            return match rest
+                .trim_start_matches([' ', '\t', '='])
+                .trim()
+                .trim_matches('"')
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "true" | "on" | "1" => Some(true),
+                "false" | "off" | "0" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+fn config_pre_flush() -> bool {
+    let path = format!("{}/.config/nova-case/config.toml", home_dir());
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    parse_config_pre_flush(&text).unwrap_or(DEFAULT_PRE_FLUSH)
+}
+/// Merge `pre_flush = true|false` into existing config text,
+/// preserving every other line (pure, unit-tested).
+fn merge_config_pre_flush(text: &str, on: bool) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut done = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if !done
+            && !t.starts_with('#')
+            && t.strip_prefix("pre_flush")
+                .is_some_and(|r| r.starts_with([' ', '\t', '=']))
+        {
+            out.push(format!("pre_flush = {on}"));
+            done = true;
+        } else {
+            out.push(line.to_string());
+        }
+    }
+    if !done {
+        out.push(format!("pre_flush = {on}"));
+    }
+    out.join("\n") + "\n"
+}
+fn save_pre_flush(on: bool) {
+    let dir = format!("{}/.config/nova-case", home_dir());
+    let path = format!("{dir}/config.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(&path, merge_config_pre_flush(&text, on));
+    }
+}
 /// Short label for the fetching screen: primary host (+mirror).
 fn daily_sources_label(sources: &[String]) -> String {
     let first = sources.first().map(|s| s.as_str()).unwrap_or("");
@@ -1275,6 +1353,7 @@ struct Params {
     precharge: u64, // 15..=60, default 30 (settled recipe)
     passes: u32,    // default 1
     hold_secs: u64, // HOLD_TIME_OPTS, default 35 (v0.12.4)
+    pre_flush: bool, // default ON (v0.13.4), persisted pre_flush
     save_log: bool, // default false: log on screen only
     // expert layer (session-only, reset on every app start):
     hold: Hold,
@@ -1287,6 +1366,7 @@ impl Default for Params {
             precharge: 30,
             passes: 1,
             hold_secs: DEFAULT_HOLD_SECS,
+            pre_flush: DEFAULT_PRE_FLUSH,
             save_log: false,
             hold: Hold::Sleep,
             d4_byte: 0x80,
@@ -1304,10 +1384,10 @@ impl Params {
         self.tx_driver = None;
     }
     /// Visible param rows: 0 precharge, 1 passes, 2 hold time,
-    /// 3 save log, 4 Advanced header, then (unlocked) 5 hold mode,
-    /// 6 d4, 7 tx.
+    /// 3 pre-flush, 4 save log, 5 Advanced header, then
+    /// (unlocked) 6 hold mode, 7 d4, 8 tx.
     fn row_count(unlocked: bool) -> usize {
-        if unlocked { 8 } else { 5 }
+        if unlocked { 9 } else { 6 }
     }
     fn adjust(&mut self, idx: usize, dir: i32, unlocked: bool) {
         match idx {
@@ -1321,10 +1401,11 @@ impl Params {
                 let n = HOLD_TIME_OPTS.len() as i32;
                 self.hold_secs = HOLD_TIME_OPTS[(i + dir).rem_euclid(n) as usize];
             }
-            3 => self.save_log = !self.save_log,
-            5 if unlocked => self.hold = self.hold.cycle(dir),
-            6 if unlocked => self.d4_byte = if self.d4_byte == 0x80 { 0x00 } else { 0x80 },
-            7 if unlocked => {
+            3 => self.pre_flush = !self.pre_flush,
+            4 => self.save_log = !self.save_log,
+            6 if unlocked => self.hold = self.hold.cycle(dir),
+            7 if unlocked => self.d4_byte = if self.d4_byte == 0x80 { 0x00 } else { 0x80 },
+            8 if unlocked => {
                 let opts: [Option<u8>; 4] = [None, Some(0xD0), Some(0xD8), Some(0xE0)];
                 let i = opts.iter().position(|o| *o == self.tx_driver).unwrap() as i32;
                 self.tx_driver = opts[(i + dir).rem_euclid(4) as usize];
@@ -1619,12 +1700,16 @@ fn s_save_allowed(log_saved: bool) -> bool {
 fn packet_eta_secs(packets: usize) -> u64 {
     ((packets as f64 * 0.028).ceil() as u64).max(1)
 }
-/// Whole-write estimate: precharge + D3 + D4 (~2.2 s) + hold/pass.
+/// Whole-write estimate: precharge + D3 + D4 (~2.2 s) + hold/pass,
+/// plus the pre-flush white pass (its D3 + D4 + one hold) when on.
 fn total_eta_secs(params: &Params, packets: usize) -> u64 {
-    let t = params.precharge as f64
+    let mut t = params.precharge as f64
         + packet_eta_secs(packets) as f64
         + 2.2
         + params.hold_secs as f64 * params.passes as f64;
+    if params.pre_flush {
+        t += packet_eta_secs(PRE_FLUSH_PACKETS) as f64 + 2.2 + params.hold_secs as f64;
+    }
     t.round() as u64
 }
 /// Mini-log line: compress "[ 30.726s] msg" to "[30s] msg" and
@@ -1853,6 +1938,9 @@ fn write_args(params: &Params, image: &ImageChoice, log_path: &Option<String>) -
         "--d4-byte".into(),
         format!("{:02X}", params.d4_byte),
     ];
+    if params.pre_flush {
+        a.push("--pre-flush".into());
+    }
     if let Some(v) = params.tx_driver {
         a.push("--tx-driver".into());
         a.push(format!("{v:02X}"));
@@ -2531,7 +2619,9 @@ impl App {
     fn draw_params(&self, fb: &mut Fb) {
         topbar(fb, "PARAMS", self.params.is_lab());
         card(fb, 5, CARD_Y, 310, CARD_H, false);
-        section(fb, 12, 32, "WRITE PARAMS");
+        if !self.advanced_unlocked {
+            section(fb, 12, 32, "WRITE PARAMS");
+        }
         let p = &self.params;
         let d = Params::default();
         // (label, value, bad, non_default)
@@ -2543,6 +2633,12 @@ impl App {
                 format!("{} s", p.hold_secs),
                 false,
                 p.hold_secs != d.hold_secs,
+            ),
+            (
+                "Pre-flush".into(),
+                if p.pre_flush { "ON (white first)".into() } else { "OFF".into() },
+                false,
+                p.pre_flush != d.pre_flush,
             ),
             (
                 "Save log".into(),
@@ -2578,15 +2674,19 @@ impl App {
                 p.tx_driver != d.tx_driver,
             ));
         }
+        // 9 rows unlocked (v0.13.4 pre-flush row): start higher
+        // and use font-height pitch to stay inside the card
+        // (bottom 143) without glyph overlap.
+        let (pitch, y0) = if rows.len() > 6 { (12, 40) } else { (13, 46) };
         for (i, (label, value, bad, non_default)) in rows.iter().enumerate() {
-            let y = 46 + i as i32 * 13;
+            let y = y0 + i as i32 * pitch;
             let selected = i == self.param_sel;
             if selected {
-                fb.round_rect(9, y - 2, 302, 13, 4, CARD_SEL);
-                fb.round_frame(9, y - 2, 302, 13, 4, ACCENT);
+                fb.round_rect(9, y - 2, 302, pitch + 2, 4, CARD_SEL);
+                fb.round_frame(9, y - 2, 302, pitch + 2, 4, ACCENT);
             }
             fb.text(14, y, label, if selected { TEXT_PRI } else { TEXT_SEC });
-            let shown = if selected && i != 4 {
+            let shown = if selected && i != 5 {
                 format!("< {value} >")
             } else {
                 value.clone()
@@ -2602,7 +2702,7 @@ impl App {
             };
             fb.text(308 - text_w(&shown, false), y, &shown, vc);
         }
-        if self.param_sel == 4 {
+        if self.param_sel == 5 {
             let act = if self.advanced_unlocked {
                 "Lock"
             } else if self.advanced_confirm {
@@ -3056,15 +3156,16 @@ fn run_scan_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) -> ScanOutcome
     }
 }
 
-const PHASES: [&str; 5] = ["WAKE", "CHG", "SEND", "D4", "HOLD"];
+const PHASES: [&str; 6] = ["WAKE", "CHG", "FLUSH", "SEND", "D4", "HOLD"];
 fn phase_index(phase: &str) -> usize {
     match phase {
         "wake" | "auth" => 0,
         "chg" => 1,
-        "send" => 2,
-        "d4" => 3,
-        "hold" => 4,
-        "done" => 5,
+        "flush" => 2,
+        "send" => 3,
+        "d4" => 4,
+        "hold" => 5,
+        "done" => 6,
         _ => 0,
     }
 }
@@ -3116,11 +3217,11 @@ struct WriteView<'a> {
     elapsed_secs: u64,
 }
 /// Phase-pill colours (bg, fg, frame). Terminal LOW POWER/FAILED
-/// arrives with phase=done (pi=5, nova-write still held the field),
-/// which would light all five pills mint; mark the D4 pill (index
-/// 3) amber/red instead so the bar agrees with the banner.
+/// arrives with phase=done (pi=6, nova-write still held the field),
+/// which would light all six pills mint; mark the D4 pill (index
+/// 4) amber/red instead so the bar agrees with the banner.
 fn phase_cell(i: usize, pi: usize, done: bool, outcome: WriteOutcome) -> (u16, u16, Option<u16>) {
-    if done && pi == 5 && outcome != WriteOutcome::Done && i == 3 {
+    if done && pi == 6 && outcome != WriteOutcome::Done && i == 4 {
         let c = if outcome == WriteOutcome::Failed { RED } else { AMBER };
         (CARD_BG, c, Some(c))
     } else if done && outcome == WriteOutcome::Done {
@@ -3139,17 +3240,17 @@ fn phase_cell(i: usize, pi: usize, done: bool, outcome: WriteOutcome) -> (u16, u
 fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
     topbar_rf(fb, "WRITE", app.params.is_lab(), !v.done);
     card(fb, 5, CARD_Y, 310, 72, false);
-    // 5-segment phase bar, three states: done (pale mint + mint
+    // 6-segment phase bar, three states: done (pale mint + mint
     // outline), current (mint fill), upcoming (dim, no outline).
     let pi = phase_index(v.phase);
     for (i, name) in PHASES.iter().enumerate() {
-        let x = 12 + i as i32 * 60;
+        let x = 10 + i as i32 * 51;
         let (bg, fg, frame) = phase_cell(i, pi, v.done, v.outcome);
-        fb.round_rect(x, 33, 54, 16, 4, bg);
+        fb.round_rect(x, 33, 47, 16, 4, bg);
         if let Some(fc) = frame {
-            fb.round_frame(x, 33, 54, 16, 4, fc);
+            fb.round_frame(x, 33, 47, 16, 4, fc);
         }
-        fb.text_bold(x + (54 - text_w(name, true)) / 2, 35, name, fg);
+        fb.text_bold(x + (47 - text_w(name, true)) / 2, 35, name, fg);
     }
     let big = if v.stopping && !v.done {
         "Stopping RF...".to_string()
@@ -3163,6 +3264,7 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
     } else {
         match v.phase {
             "chg" => format!("CHARGING {}s", v.tot.saturating_sub(v.cur)),
+            "flush" => format!("PRE-FLUSH {}/{}", v.cur, v.tot),
             "send" => format!("SEND {}/{}", v.cur, v.tot),
             "d4" => "REFRESH D4".to_string(),
             "hold" => format!("HOLD STILL {}/{}s", v.cur, v.tot),
@@ -3223,7 +3325,7 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
         fb.rect(0, H as i32 - 1, W as i32, 1, DARK_RED);
         fb.rect(0, BOT_Y, 1, H as i32 - BOT_Y, DARK_RED);
         fb.rect(W as i32 - 1, BOT_Y, 1, H as i32 - BOT_Y, DARK_RED);
-        let msg = if pi >= 3 {
+        let msg = if pi >= 4 {
             "Aborting leaves ghosting..."
         } else {
             "Hold Esc to abort..."
@@ -3299,11 +3401,12 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
     let mut lines: Vec<String> = vec![
         format!("writing: {}", image.label),
         format!(
-            "pre {}s hold {} {}s pass {} d4 {:02X} log {}",
+            "pre {}s hold {} {}s pass {} flush {} d4 {:02X} log {}",
             app.params.precharge,
             app.params.hold.arg(),
             app.params.hold_secs,
             app.params.passes,
+            if app.params.pre_flush { "on" } else { "off" },
             app.params.d4_byte,
             if app.params.save_log { "file" } else { "screen" }
         ),
@@ -3973,10 +4076,10 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
         }
         "params" | "params-confirm" | "params-unlocked" => {
             if name == "params-confirm" {
-                app.param_sel = 4;
+                app.param_sel = 5;
                 app.advanced_confirm = true;
             } else if name == "params-unlocked" {
-                app.param_sel = 5;
+                app.param_sel = 6;
                 app.advanced_unlocked = true;
                 app.params.hold = Hold::Feed;
             }
@@ -4057,6 +4160,10 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
         "write-send" => draw_write_screen(fb, &app, &WriteView {
             phase: "send", cur: 64, tot: 103, done: false, outcome: WriteOutcome::Failed, stopping: false, lines: &write_lines[..6], esc_frac: None,
             packets: 103, elapsed_secs: 32,
+        }),
+        "write-flush" => draw_write_screen(fb, &app, &WriteView {
+            phase: "flush", cur: 20, tot: 35, done: false, outcome: WriteOutcome::Failed, stopping: false, lines: &write_lines, esc_frac: None,
+            packets: 103, elapsed_secs: 55,
         }),
         "write-hold" => draw_write_screen(fb, &app, &WriteView {
             phase: "hold", cur: 12, tot: 20, done: false, outcome: WriteOutcome::Failed, stopping: false, lines: &write_lines, esc_frac: None,
@@ -4227,6 +4334,7 @@ fn main() {
     let mut app = App {
         params: Params {
             hold_secs: config_hold_seconds(),
+            pre_flush: config_pre_flush(),
             ..Params::default()
         }, // expert layer always starts locked/default
         images: vec![ImageChoice::builtin()],
@@ -4417,18 +4525,24 @@ fn main() {
                     if app.param_sel == 2 {
                         save_hold_seconds(app.params.hold_secs);
                     }
+                    if app.param_sel == 3 {
+                        save_pre_flush(app.params.pre_flush);
+                    }
                 }
                 Key::Right | Key::Char('l') => {
                     app.params.adjust(app.param_sel, 1, app.advanced_unlocked);
                     if app.param_sel == 2 {
                         save_hold_seconds(app.params.hold_secs);
                     }
+                    if app.param_sel == 3 {
+                        save_pre_flush(app.params.pre_flush);
+                    }
                 }
                 Key::Enter => {
-                    if app.param_sel == 4 {
+                    if app.param_sel == 5 {
                         if app.advanced_unlocked {
                             app.advanced_unlocked = false;
-                            app.param_sel = 4;
+                            app.param_sel = 5;
                         } else if app.advanced_confirm {
                             app.advanced_unlocked = true;
                             app.advanced_confirm = false;
@@ -4440,6 +4554,9 @@ fn main() {
                         if app.param_sel == 2 {
                             save_hold_seconds(app.params.hold_secs);
                         }
+                        if app.param_sel == 3 {
+                            save_pre_flush(app.params.pre_flush);
+                        }
                     }
                 }
                 Key::Esc | Key::Char('q') => {
@@ -4447,7 +4564,7 @@ fn main() {
                     // this run only; restart restores defaults).
                     app.advanced_unlocked = false;
                     app.advanced_confirm = false;
-                    app.param_sel = app.param_sel.min(4);
+                    app.param_sel = app.param_sel.min(5);
                     screen = Screen::Home;
                 }
                 _ => {}
@@ -4565,14 +4682,15 @@ mod tests {
 
     #[test]
     fn terminal_phase_bar_marks_d4() {
-        // LOW POWER/FAILED arrive phase=done (pi=5): D4 pill must be
-        // amber/red, not mint like the rest.
-        assert_eq!(phase_cell(3, 5, true, WriteOutcome::LowPower).1, AMBER);
-        assert_eq!(phase_cell(3, 5, true, WriteOutcome::Failed).1, RED);
-        assert_eq!(phase_cell(4, 5, true, WriteOutcome::LowPower).1, ACCENT);
-        assert_eq!(phase_cell(3, 5, true, WriteOutcome::Done).1, ACCENT);
-        // In-progress D4 stays the current (mint fill) pill.
-        assert_eq!(phase_cell(3, 3, false, WriteOutcome::Failed).0, ACCENT);
+        // LOW POWER/FAILED arrive phase=done (pi=6): D4 pill (index
+        // 4) must be amber/red, not mint like the rest.
+        assert_eq!(phase_cell(4, 6, true, WriteOutcome::LowPower).1, AMBER);
+        assert_eq!(phase_cell(4, 6, true, WriteOutcome::Failed).1, RED);
+        assert_eq!(phase_cell(5, 6, true, WriteOutcome::LowPower).1, ACCENT);
+        assert_eq!(phase_cell(4, 6, true, WriteOutcome::Done).1, ACCENT);
+        // In-progress D4 / FLUSH stay the current (mint fill) pill.
+        assert_eq!(phase_cell(4, 4, false, WriteOutcome::Failed).0, ACCENT);
+        assert_eq!(phase_cell(2, 2, false, WriteOutcome::Failed).0, ACCENT);
     }
 
     #[test]
@@ -4788,14 +4906,14 @@ mod tests {
         p.adjust(6, 1, false);
         assert_eq!(p.d4_byte, 0x80);
         // unlocked expert changes + lab flag + reset
-        p.adjust(5, 1, true);
+        p.adjust(6, 1, true);
         assert_eq!(p.hold, Hold::Feed);
         assert!(p.is_lab());
         p.reset_expert();
         assert_eq!(p.hold, Hold::Sleep);
         assert!(!p.is_lab());
-        assert_eq!(Params::row_count(false), 5);
-        assert_eq!(Params::row_count(true), 8);
+        assert_eq!(Params::row_count(false), 6);
+        assert_eq!(Params::row_count(true), 9);
     }
 
     #[test]
@@ -4814,6 +4932,10 @@ mod tests {
         assert!(a.windows(2).any(|w| w == ["--precharge-seconds", "30"]));
         assert!(a.windows(2).any(|w| w == ["--passes", "1"]));
         assert!(a.windows(2).any(|w| w == ["--hold-seconds", "35"]));
+        // pre-flush default ON (v0.13.4); absent when turned off
+        assert!(a.iter().any(|s| s == "--pre-flush"));
+        let p_off = Params { pre_flush: false, ..Params::default() };
+        assert!(!write_args(&p_off, &img, &None).iter().any(|s| s == "--pre-flush"));
         assert!(a.windows(2).any(|w| w == ["--log", "/dev/null"]));
         // ordinary image: Atkinson (no --nearest) in write+preview
         assert!(!a.iter().any(|s| s == "--nearest"));
@@ -4907,10 +5029,49 @@ mod tests {
 
     #[test]
     fn total_eta_includes_precharge_and_hold() {
-        let p = Params::default(); // 30 + 3 + 2.2 + 35 = 70
-        assert_eq!(total_eta_secs(&p, 103), 70);
+        // Default pre-flush ON: 30 + 3 + 2.2 + 35 target
+        // + 2 (53 flush pkts) + 2.2 + 35 flush hold = 109.
+        let p = Params::default();
+        assert!(p.pre_flush);
+        assert_eq!(total_eta_secs(&p, 103), 109);
         let p2 = Params { passes: 2, ..Params::default() };
-        assert_eq!(total_eta_secs(&p2, 103), 105);
+        assert_eq!(total_eta_secs(&p2, 103), 144);
+        // Flush off restores the pre-v0.13.4 estimate.
+        let p3 = Params { pre_flush: false, ..Params::default() };
+        assert_eq!(total_eta_secs(&p3, 103), 70);
+    }
+
+    #[test]
+    fn config_pre_flush_parse_and_merge() {
+        assert_eq!(parse_config_pre_flush("pre_flush = false
+"), Some(false));
+        assert_eq!(parse_config_pre_flush("pre_flush=true
+"), Some(true));
+        assert_eq!(parse_config_pre_flush("pre_flush = off
+"), Some(false));
+        assert_eq!(parse_config_pre_flush("# pre_flush = false
+"), None);
+        assert_eq!(parse_config_pre_flush("pre_flush_extra = false
+"), None);
+        assert_eq!(parse_config_pre_flush("pre_flush = maybe
+"), None);
+        assert_eq!(parse_config_pre_flush(""), None); // caller defaults ON
+        let merged = merge_config_pre_flush(
+            "hold_seconds = 40
+pre_flush = true
+",
+            false,
+        );
+        assert!(merged.contains("hold_seconds = 40"), "{merged}");
+        assert!(merged.contains("pre_flush = false"), "{merged}");
+        assert_eq!(merge_config_pre_flush("", true), "pre_flush = true
+");
+        // Params toggle at row 3.
+        let mut p = Params::default();
+        p.adjust(3, 1, false);
+        assert!(!p.pre_flush);
+        p.adjust(3, -1, false);
+        assert!(p.pre_flush);
     }
 
     #[test]
@@ -5032,7 +5193,8 @@ mod tests {
             assert_eq!(evdev_key(code), Key::Char(ch));
             assert_eq!(stdin_key(ch as u8), Key::Char(ch));
         }
-        assert_eq!(phase_index("hold"), 4);
+        assert_eq!(phase_index("flush"), 2);
+        assert_eq!(phase_index("hold"), 5);
         assert_eq!(packet_eta_secs(103), 3);
     }
 

@@ -1,11 +1,23 @@
-# NovaCase v0.13.3 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.13.4 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.8` as a subprocess with `--events`
+bundled `nova-write v0.6.9` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.13.3: colour distance CIELAB ->
+isolated from GUI risk. v0.13.4: **Pre-flush** (Params, default
+ON, persisted as `pre_flush` in config.toml): nova-write
+`--pre-flush` sends an all-white frame (53 D3 packets + D4 +
+hold) in the same session before the target image — PIN
+verified once, APDU whitelist unchanged (D3/D4 only, no
+DA/DB) — resetting particles to white so ghosting / yellow
+stripes from the previous picture do not carry over (still
+seen 2026-12-28 at scan score 18/26 with perfect protocol).
+A non-9000 flush D4 is logged (`PRE_FLUSH_DONE`) and the
+target write still proceeds. Write screen gains a FLUSH
+phase pill (WAKE→CHG→FLUSH→SEND→D4→HOLD); preview ETA
+includes the extra flush pass (~+39 s at hold 35). Turn it
+off in Params for the old single-pass timing. v0.13.3: colour distance CIELAB ->
 redmean weighted RGB in both JS and Rust (nova-write v0.6.8,
 qpoll-lite conclusion): Lab judged light skin tones as red and
 filled portraits with red speckle (42747 red px on 2026-12-28;
@@ -186,7 +198,7 @@ badge when expert params deviate from the settled recipe.
   >34% orange / >41% red, packets >220 orange / >300 red;
   low ratio + many packets = "High noise / gray bg". Writing with
   any warning needs a second Y. S jumps to Scan.
-- **Write**: 5-phase bar WAKE→CHG→SEND→D4→HOLD + big countdown
+- **Write**: 6-phase bar WAKE→CHG→FLUSH→SEND→D4→HOLD + big countdown
   (e.g. HOLD STILL 14/20s) + last 3 log lines. **Hold Esc 1.5 s to
   abort** (red fill bar; D4/HOLD warns "Aborting leaves ghosting"):
   SIGTERM lets nova-write turn the RF field OFF, then SIGKILL after
@@ -194,7 +206,8 @@ badge when expert params deviate from the settled recipe.
 - **Params**: regular = Precharge (15–60 s, default 30), Passes
   (1–5), Hold time (20/30/35/40/50 s, default 35; persisted in
   config.toml — faded picture: try 35-40 s, then Passes 2),
-  Save log. Hold mode / D4 byte4 / TX driver live under
+  Pre-flush (ON default, persisted `pre_flush`; white frame
+  first, see v0.13.4 above), Save log. Hold mode / D4 byte4 / TX driver live under
   **Advanced [Locked]** (Enter twice to unlock; feed/sparse marked
   !HARMFUL). Expert values are session-only — restart restores the
   settled recipe. Selected value shows `< >`, non-defaults amber.
@@ -203,6 +216,17 @@ badge when expert params deviate from the settled recipe.
 - Image list: 2px scrollbar, source tag, middle-truncated names
   (version/extension preserved), non-ASCII names shown as
   `[UTF#xxxx]`, detail line with size/date.
+
+## nova-write v0.6.9 changes
+
+New `--pre-flush`: after precharge, send the all-white frame
+(packed 0x55, 53 D3 packets) + D4 + hold, then the target
+image, all in one session (PIN verified once, never resent;
+whitelist {D1,D8,DE,D3,D4,20} unchanged, no DA/DB). Log
+marks `pre-flush pass`, `PRE-FLUSH_D3_OK`, `PRE_FLUSH_DONE`;
+@EVT phase=flush drives the GUI FLUSH pill. D3/D4/hold code
+shared between flush and target passes. Default off on the
+CLI; the app passes it unless Pre-flush is OFF in Params.
 
 ## nova-write v0.6.6 changes (only these)
 

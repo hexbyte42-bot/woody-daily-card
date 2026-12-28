@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.8 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.9 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //!
 //! Flow: 90 s private wake scan (0x7A preferred) -> select -> RATS ->
 //! D1 -> D8 -> one known-PIN verify if 6985 -> D8 again ->
-//! [dry-run stops here] -> precharge (default 30 s) -> D3 compressed
-//! image -> D4 refresh with the stored factory driver -> field hold
+//! [dry-run stops here] -> precharge (default 30 s) -> optional
+//! --pre-flush all-white D3+D4+hold (same session, PIN verified
+//! once; drives particles to white so ghosting / yellow stripes
+//! from the previous picture do not carry into the target) ->
+//! D3 compressed image -> D4 refresh with the stored factory driver -> field hold
 //! (default sleep = silent; feed/sparse DE keep-alive proved harmful
 //! on hardware 2026-12-22, see --help) -> field off.
 //! --preview without --write-test/--scan only converts + exports a PNG
@@ -43,7 +46,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.8";
+const VERSION: &str = "0.6.9";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -408,6 +411,13 @@ fn nonwhite_ratio(raw: &[u8]) -> f64 {
     nonwhite as f64 / (IMAGE_W * IMAGE_H) as f64
 }
 
+/// All-white pre-flush frame (v0.6.9): every pixel code 1, packed
+/// bytes all 0x55. Sent as a normal D3 image + D4 + hold before the
+/// target image in the same session to reset particle positions.
+fn white_frame_packed() -> Vec<u8> {
+    pack_codes(&vec![1u8; IMAGE_W * IMAGE_H])
+}
+
 /// Non-white ratio power-risk warning. Thresholds relaxed in
 /// v0.6.7 per qpoll-lite conclusions: Atkinson-dithered photos
 /// above the old 41% line usually still refresh; coupling fit and
@@ -671,9 +681,14 @@ struct Args {
     preview: Option<String>,
     nearest: bool,
     events: bool,
+    pre_flush: bool, // all-white D3+D4+hold before target (v0.6.9)
 }
 
 fn parse_args() -> Result<Args, i32> {
+    parse_args_from(&std::env::args().collect::<Vec<_>>())
+}
+
+fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
     let mut a = Args {
         spi: "/dev/spidev0.2".into(),
         no_power: false,
@@ -693,8 +708,8 @@ fn parse_args() -> Result<Args, i32> {
         preview: None,
         nearest: false,
         events: false,
+        pre_flush: false,
     };
-    let argv: Vec<String> = std::env::args().collect();
     let mut i = 1;
     while i < argv.len() {
         match argv[i].as_str() {
@@ -711,6 +726,7 @@ fn parse_args() -> Result<Args, i32> {
             }
             "--write-test" => a.write_test = true,
             "--nearest" => a.nearest = true,
+            "--pre-flush" => a.pre_flush = true,
             "--events" => a.events = true,
             "--scan" => a.scan = true,
             "--image" => {
@@ -784,7 +800,7 @@ fn parse_args() -> Result<Args, i32> {
                 println!(
                     "nova-write v{VERSION} — write an image to the Huawei Nova e-ink case via Cap ST25R3916\n\
                      usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--nearest] [--preview OUT.png]\n\
-                     \x20      [--precharge-seconds 30] [--hold sleep|feed|sparse] [--hold-seconds 20] [--passes 1]\n\
+                     \x20      [--precharge-seconds 30] [--hold sleep|feed|sparse] [--hold-seconds 20] [--passes 1] [--pre-flush]\n\
                      \x20      [--d4-byte 80] [--tx-driver D0] [--spi /dev/spidev0.2] [--no-power] [--log PATH] [--events]\n\
                      \n\
                      settled recipe (hardware-verified 2026-12-22): best coupling spot (--scan score ~18/26),\n\
@@ -809,6 +825,9 @@ fn parse_args() -> Result<Args, i32> {
                      \x20 (DE every 2 s) are PROVEN HARMFUL on hardware — DE during the refresh current\n\
                      \x20 peak (~8 s after D4) breaks the waveform (68CA, dark-grey reversal). Do not use.\n\
                      --passes N: repeat D4+hold N times without re-sending D3/PIN (default 1).\n\
+                     --pre-flush: before the target image, send an all-white frame (D3+D4+hold)\n\
+                     \x20 in the same session (PIN verified once) to clear ghosting / yellow\n\
+                     \x20 stripes left by the previous picture. Adds one hold period.\n\
                      --scan: coupling scan (0x7A wake + RSSI meter, Ctrl-C to stop).\n\
                      --events: also emit structured @EVT progress lines on stdout (GUI use).\n\
                      --tx-driver writes TX_DRIVER reg 0x28 after init (default D0 = am_mod 13, d_res 0\n\
@@ -1021,6 +1040,222 @@ fn run_scan<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log) {
     log.line("field OFF, done.");
 }
 
+// ---------- D3 send / D4 refresh / field hold (shared by the
+// pre-flush white frame and the target image, v0.6.9) ----------
+/// Send one image's D3 packets. `label_prefix` is "" for the target
+/// or "pre-flush " for the white frame; `event_phase` is the @EVT
+/// phase name ("send" / "flush"). Any failure stops the run (field
+/// OFF, no retry); abort maps to exit 130.
+fn send_d3<B: chip::Bus>(
+    chip: &mut Chip<B>,
+    iso: &mut IsoDep,
+    log: &mut Log,
+    packets: &[Vec<u8>],
+    label_prefix: &str,
+    event_phase: &str,
+) -> Result<(), i32> {
+    log.line(&format!(
+        "phase {label_prefix}D3: sending {} packets",
+        packets.len()
+    ));
+    log.event(&format!("phase={event_phase} cur=0 tot={}", packets.len()));
+    let start = Instant::now();
+    for (i, pkt) in packets.iter().enumerate() {
+        check_abort(chip, log, event_phase)?;
+        let label = format!("{label_prefix}D3[{}/{}]", i + 1, packets.len());
+        let resp = match iso.apdu(chip, log, pkt, &label) {
+            Ok(r) => r,
+            Err(e) => {
+                if e != ABORT_SENTINEL {
+                    log.line(&format!("FATAL {label}: {e} — stopping, no retry"));
+                    log.line(&format!("regs: {}", chip.reg_dump()));
+                    chip.field_off();
+                }
+                return Err(if e == ABORT_SENTINEL { 130 } else { 10 });
+            }
+        };
+        let sw = sw_of(&resp).unwrap_or(0);
+        if sw != 0x9000 {
+            log.line(&format!(
+                "RESULT: {}D3_FAIL at packet {}/{} SW={sw:04X} — stopping, D4 not sent",
+                label_prefix.to_uppercase().replace(' ', "_"),
+                i + 1,
+                packets.len()
+            ));
+            log.line(&format!("regs: {}", chip.reg_dump()));
+            chip.field_off();
+            return Err(10);
+        }
+        if (i + 1) % 20 == 0 || i + 1 == packets.len() {
+            log.line(&format!(
+                "  {label_prefix}D3 progress {}/{} ({:.1}s)",
+                i + 1,
+                packets.len(),
+                start.elapsed().as_secs_f32()
+            ));
+            log.event(&format!(
+                "phase={event_phase} cur={} tot={}",
+                i + 1,
+                packets.len()
+            ));
+        }
+    }
+    log.line(&format!(
+        "RESULT: {}D3_OK ({} packets in {:.1}s)",
+        label_prefix.to_uppercase().replace(' ', "_"),
+        packets.len(),
+        start.elapsed().as_secs_f32()
+    ));
+    Ok(())
+}
+
+/// Field hold during a refresh (sleep = settled silent recipe;
+/// feed/sparse DE keep-alive proven harmful, explicit use only).
+/// Events carry `event_phase` ("hold" for target passes, "flush"
+/// while the pre-flush white frame refreshes).
+fn field_hold<B: chip::Bus>(
+    chip: &mut Chip<B>,
+    iso: &mut IsoDep,
+    log: &mut Log,
+    args: &Args,
+    event_phase: &str,
+) -> Result<(), i32> {
+    match args.hold {
+        HoldMode::Sleep => {
+            log.line(&format!(
+                "hold mode=sleep: silent {} s, no DE (keep still)",
+                args.hold_secs
+            ));
+            sleep_with_progress(chip, log, event_phase, args.hold_secs)?;
+            log.line("hold done (sleep)");
+        }
+        HoldMode::Sparse => {
+            // One DE every 2 s for ~25 s. DISPROVED on hardware
+            // 2026-12-22: DE at the refresh current peak (~8 s
+            // after D4) turns 68CA and breaks the waveform.
+            log.line("hold mode=sparse: DE every 2 s for 25 s — PROVEN HARMFUL on hardware, do not use (keep still)");
+            let hold_start = Instant::now();
+            let mut tick = 0u32;
+            let mut answered = 0u32;
+            while hold_start.elapsed() < Duration::from_secs(25) {
+                check_abort(chip, log, event_phase)?;
+                log.event(&format!(
+                    "phase={event_phase} cur={} tot=25",
+                    hold_start.elapsed().as_secs()
+                ));
+                sleep_abortable(chip, log, event_phase, Duration::from_secs(2))?;
+                tick += 1;
+                match iso.apdu(chip, log, &[0xF0, 0xDE, 0x00, 0x00, 0x01], "DE") {
+                    Ok(resp) => {
+                        answered += 1;
+                        let meaning = if resp == [0x01, 0x90, 0x00] {
+                            "busy"
+                        } else if resp == [0x68, 0xCA] {
+                            "68CA insufficient current"
+                        } else {
+                            "other"
+                        };
+                        log.line(&format!(
+                            "  hold t={:.1}s DE#{tick}: {} ({meaning})",
+                            hold_start.elapsed().as_secs_f32(),
+                            hex(&resp)
+                        ));
+                    }
+                    Err(e) if e == ABORT_SENTINEL => return Err(130),
+                    Err(e) => {
+                        log.line(&format!(
+                            "  hold t={:.1}s DE#{tick}: no answer ({e})",
+                            hold_start.elapsed().as_secs_f32()
+                        ));
+                    }
+                }
+            }
+            log.line(&format!("hold done (sparse): DE answered {answered}/{tick}"));
+        }
+        HoldMode::Feed => {
+            log.line("hold mode=feed: DE keep-alive every 500 ms for 25 s — PROVEN HARMFUL on hardware, do not use (keep still)");
+            let hold_start = Instant::now();
+            let mut tick = 0u32;
+            let mut answered = 0u32;
+            let mut consecutive_fail = 0u32;
+            while hold_start.elapsed() < Duration::from_secs(25) {
+                check_abort(chip, log, event_phase)?;
+                log.event(&format!(
+                    "phase={event_phase} cur={} tot=25",
+                    hold_start.elapsed().as_secs().min(25)
+                ));
+                sleep_abortable(chip, log, event_phase, Duration::from_millis(500))?;
+                tick += 1;
+                match iso.apdu(chip, log, &[0xF0, 0xDE, 0x00, 0x00, 0x01], "DE") {
+                    Ok(resp) => {
+                        answered += 1;
+                        consecutive_fail = 0;
+                        if tick % 10 == 0 {
+                            log.line(&format!(
+                                "  hold t={:.1}s DE#{tick}: {} (answered {answered}/{tick})",
+                                hold_start.elapsed().as_secs_f32(),
+                                hex(&resp)
+                            ));
+                        }
+                    }
+                    Err(e) if e == ABORT_SENTINEL => return Err(130),
+                    Err(e) => {
+                        consecutive_fail += 1;
+                        log.line(&format!(
+                            "  hold t={:.1}s DE#{tick}: no answer ({e}), consecutive failures {consecutive_fail}",
+                            hold_start.elapsed().as_secs_f32()
+                        ));
+                        if consecutive_fail >= 3 {
+                            log.line("  3 consecutive DE failures: link likely lost; keeping field on for the remaining hold time anyway");
+                        }
+                    }
+                }
+            }
+            log.line(&format!("hold done (feed): DE answered {answered}/{tick}"));
+        }
+    }
+    Ok(())
+}
+
+/// One D4 refresh + field hold. `label` is "pre-flush" or
+/// "pass N/M". Returns (note, ok): ok=false on non-9000 SW or
+/// no-answer (D4 is never resent; the hold still runs because the
+/// refresh may already be executing). Abort -> Err(130).
+fn d4_and_hold<B: chip::Bus>(
+    chip: &mut Chip<B>,
+    iso: &mut IsoDep,
+    log: &mut Log,
+    args: &Args,
+    label: &str,
+    event_phase: &str,
+) -> Result<(String, bool), i32> {
+    check_abort(chip, log, event_phase)?;
+    let d4_apdu = [0xF0, 0xD4, 0x85, args.d4_byte, 0x00];
+    log.line(&format!(
+        "{label}: APDU D4 {} (byte4=0x{:02X}); keep the case perfectly still now",
+        hex(&d4_apdu),
+        args.d4_byte
+    ));
+    let (note, ok) = match iso.apdu(chip, log, &d4_apdu, "D4") {
+        Ok(resp) => {
+            let sw = sw_of(&resp).unwrap_or(0);
+            log.line(&format!("{label} D4 SW={sw:04X}"));
+            if sw == 0x68CA {
+                log.line("D4=68CA low voltage: refresh may not complete; still holding field, do not move");
+            }
+            (format!("{label} D4 SW={sw:04X}"), sw == 0x9000)
+        }
+        Err(e) if e == ABORT_SENTINEL => return Err(130),
+        Err(e) => {
+            // D4 may already be executing; never resend.
+            log.line(&format!("{label} D4 no answer ({e}); NOT resending, holding field anyway"));
+            (format!("{label} D4 no answer"), false)
+        }
+    };
+    field_hold(chip, iso, log, args, event_phase)?;
+    Ok((note, ok))
+}
+
 fn main() {
     // run() owns Chip/Power; it returns only after their Drop has
     // run (field off, ext_5v_out off, GPIO released), so exiting
@@ -1124,6 +1359,25 @@ fn run() -> Result<(), i32> {
     if let Some(w) = ratio_warning(ratio) {
         log.line(w);
     }
+    // Pre-flush white frame plan (v0.6.9), built before hardware so
+    // a compression failure cannot strand a half-written session.
+    let flush_packets: Vec<Vec<u8>> = if args.pre_flush {
+        match build_d3_packets(&white_frame_packed()) {
+            Ok((p, total)) => {
+                log.line(&format!(
+                    "pre-flush: all-white frame, LZO compressed {total} bytes in {} D3 packets; sent + D4 + hold before the target image, same session (PIN verified once)",
+                    p.len()
+                ));
+                p
+            }
+            Err(e) => {
+                log.line(&format!("FATAL pre-flush plan: {e}"));
+                return Err(8);
+            }
+        }
+    } else {
+        Vec::new()
+    };
     if let Some(preview_path) = &args.preview {
         match write_preview_png(&codes, preview_path) {
             Ok(()) => log.line(&format!(
@@ -1405,184 +1659,46 @@ fn run() -> Result<(), i32> {
         sleep_with_progress(&mut chip, &mut log, "chg", args.precharge_secs)?;
     }
 
-    // --- D3 image upload ---
-    log.line(&format!("phase D3: sending {} packets", packets.len()));
-    log.event(&format!("phase=send cur=0 tot={}", packets.len()));
-    let d3_start = Instant::now();
-    for (i, pkt) in packets.iter().enumerate() {
-        check_abort(&mut chip, &mut log, "send")?;
-        let label = format!("D3[{}/{}]", i + 1, packets.len());
-        let resp = apdu_or_stop!(pkt, &label, 10);
-        let sw = sw_of(&resp).unwrap_or(0);
-        if sw != 0x9000 {
-            log.line(&format!(
-                "RESULT: D3_FAIL at packet {}/{} SW={sw:04X} — stopping, D4 not sent",
-                i + 1,
-                packets.len()
-            ));
-            log.line(&format!("regs: {}", chip.reg_dump()));
-            chip.field_off();
-            return Err(10);
-        }
-        if (i + 1) % 20 == 0 || i + 1 == packets.len() {
-            log.line(&format!(
-                "  D3 progress {}/{} ({:.1}s)",
-                i + 1,
-                packets.len(),
-                d3_start.elapsed().as_secs_f32()
-            ));
-            log.event(&format!("phase=send cur={} tot={}", i + 1, packets.len()));
-        }
+    // --- pre-flush: all-white frame first (v0.6.9) ---
+    // Same session, PIN already verified once above; whitelist
+    // unchanged (D3/D4 only). A non-9000 flush D4 is logged and the
+    // target write still proceeds — the flush is best-effort
+    // particle reset, and stopping would leave a blank/ghosted
+    // case. D3 failure stops the run like any D3 failure.
+    if args.pre_flush {
+        log.line("pre-flush pass: clearing previous picture to white before target image");
+        send_d3(&mut chip, &mut iso, &mut log, &flush_packets, "pre-flush ", "flush")?;
+        log.event(&format!(
+            "phase=flush cur={} tot={}",
+            flush_packets.len(),
+            flush_packets.len()
+        ));
+        let (note, ok) =
+            d4_and_hold(&mut chip, &mut iso, &mut log, &args, "pre-flush", "flush")?;
+        log.line(&format!(
+            "RESULT: PRE_FLUSH_DONE ({note}); {}",
+            if ok {
+                "particles reset to white, sending target image"
+            } else {
+                "flush refresh abnormal, continuing to target image anyway"
+            }
+        ));
     }
-    log.line(&format!(
-        "RESULT: D3_OK ({} packets in {:.1}s)",
-        packets.len(),
-        d3_start.elapsed().as_secs_f32()
-    ));
+
+    // --- D3 target image upload ---
+    send_d3(&mut chip, &mut iso, &mut log, &packets, "", "send")?;
 
     // --- D4 refresh passes (stored factory driver) ---
-    // The image is already on the board after D3, so extra passes only
-    // repeat D4 + field hold (no D3 re-send, no PIN re-verify). A second
-    // full refresh of the same image drives e-ink particles further,
-    // which should reduce stripes / faint strokes.
-    let d4_apdu = [0xF0, 0xD4, 0x85, args.d4_byte, 0x00];
+    // The image is already on the board after D3, so extra passes
+    // only repeat D4 + field hold (no D3 re-send, no PIN re-verify).
     let mut d4_note = String::new();
     for pass in 1..=args.passes {
-        check_abort(&mut chip, &mut log, "d4")?;
         log.event(&format!("phase=d4 cur={pass} tot={}", args.passes));
-        log.line(&format!(
-            "refresh pass {pass}/{}: APDU D4 {} (byte4=0x{:02X}); keep the case perfectly still now",
-            args.passes,
-            hex(&d4_apdu),
-            args.d4_byte
-        ));
-        let mut pass_abnormal = false;
-        match iso.apdu(&mut chip, &mut log, &d4_apdu, "D4") {
-            Ok(resp) => {
-                let sw = sw_of(&resp).unwrap_or(0);
-                log.line(&format!("pass {pass} D4 SW={sw:04X}"));
-                d4_note = format!("pass {pass} D4 SW={sw:04X}");
-                if sw == 0x68CA {
-                    log.line("D4=68CA low voltage: refresh may not complete; still holding field, do not move");
-                }
-                if pass > 1 && sw != 0x9000 {
-                    pass_abnormal = true;
-                }
-            }
-            Err(e) if e == ABORT_SENTINEL => {
-                return Err(130);
-            }
-            Err(e) => {
-                // D4 may already be executing; never resend within a pass.
-                log.line(&format!("pass {pass} D4 no answer ({e}); NOT resending, holding field anyway"));
-                d4_note = format!("pass {pass} D4 no answer");
-                if pass > 1 {
-                    pass_abnormal = true;
-                }
-            }
-        }
-
-        // --- field hold during refresh ---
-        match args.hold {
-            HoldMode::Sleep => {
-                log.line(&format!(
-                    "hold mode=sleep: silent {} s, no DE (keep still)",
-                    args.hold_secs
-                ));
-                sleep_with_progress(&mut chip, &mut log, "hold", args.hold_secs)?;
-                log.line("hold done (sleep)");
-            }
-            HoldMode::Sparse => {
-                // One DE every 2 s for ~25 s. DISPROVED on hardware
-                // 2026-12-22: like feed, DE at the refresh current
-                // peak (~8 s after D4) turns 68CA and breaks the
-                // waveform. Kept only for explicit experiments;
-                // settled recipe is silent sleep hold. Every DE
-                // return code is logged: 01 9000 = busy,
-                // 68CA = insufficient current.
-                log.line("hold mode=sparse: DE every 2 s for 25 s — PROVEN HARMFUL on hardware, do not use (keep still)");
-                let hold_start = Instant::now();
-                let mut tick = 0u32;
-                let mut answered = 0u32;
-                while hold_start.elapsed() < Duration::from_secs(25) {
-                    check_abort(&mut chip, &mut log, "hold")?;
-                    log.event(&format!(
-                        "phase=hold cur={} tot=25",
-                        hold_start.elapsed().as_secs()
-                    ));
-                    sleep_abortable(&mut chip, &mut log, "hold", Duration::from_secs(2))?;
-                    tick += 1;
-                    match iso.apdu(&mut chip, &mut log, &[0xF0, 0xDE, 0x00, 0x00, 0x01], "DE") {
-                        Ok(resp) => {
-                            answered += 1;
-                            let meaning = if resp == [0x01, 0x90, 0x00] {
-                                "busy"
-                            } else if resp == [0x68, 0xCA] {
-                                "68CA insufficient current"
-                            } else {
-                                "other"
-                            };
-                            log.line(&format!(
-                                "  hold t={:.1}s DE#{tick}: {} ({meaning})",
-                                hold_start.elapsed().as_secs_f32(),
-                                hex(&resp)
-                            ));
-                        }
-                        Err(e) if e == ABORT_SENTINEL => return Err(130),
-                        Err(e) => {
-                            log.line(&format!(
-                                "  hold t={:.1}s DE#{tick}: no answer ({e})",
-                                hold_start.elapsed().as_secs_f32()
-                            ));
-                        }
-                    }
-                }
-                log.line(&format!("hold done (sparse): DE answered {answered}/{tick}"));
-            }
-            HoldMode::Feed => {
-                log.line("hold mode=feed: DE keep-alive every 500 ms for 25 s — PROVEN HARMFUL on hardware, do not use (keep still)");
-                let hold_start = Instant::now();
-                let mut tick = 0u32;
-                let mut answered = 0u32;
-                let mut consecutive_fail = 0u32;
-                while hold_start.elapsed() < Duration::from_secs(25) {
-                    check_abort(&mut chip, &mut log, "hold")?;
-                    log.event(&format!(
-                        "phase=hold cur={} tot=25",
-                        hold_start.elapsed().as_secs().min(25)
-                    ));
-                    sleep_abortable(&mut chip, &mut log, "hold", Duration::from_millis(500))?;
-                    tick += 1;
-                    match iso.apdu(&mut chip, &mut log, &[0xF0, 0xDE, 0x00, 0x00, 0x01], "DE") {
-                        Ok(resp) => {
-                            answered += 1;
-                            consecutive_fail = 0;
-                            if tick % 10 == 0 {
-                                log.line(&format!(
-                                    "  hold t={:.1}s DE#{tick}: {} (answered {answered}/{tick})",
-                                    hold_start.elapsed().as_secs_f32(),
-                                    hex(&resp)
-                                ));
-                            }
-                        }
-                        Err(e) if e == ABORT_SENTINEL => return Err(130),
-                        Err(e) => {
-                            consecutive_fail += 1;
-                            log.line(&format!(
-                                "  hold t={:.1}s DE#{tick}: no answer ({e}), consecutive failures {consecutive_fail}",
-                                hold_start.elapsed().as_secs_f32()
-                            ));
-                            if consecutive_fail >= 3 {
-                                log.line("  3 consecutive DE failures: link likely lost; keeping field on for the remaining hold time anyway");
-                            }
-                        }
-                    }
-                }
-                log.line(&format!("hold done (feed): DE answered {answered}/{tick}"));
-            }
-        }
-
-        if pass_abnormal {
+        let label = format!("refresh pass {pass}/{}", args.passes);
+        let (note, ok) =
+            d4_and_hold(&mut chip, &mut iso, &mut log, &args, &label, "hold")?;
+        d4_note = note;
+        if pass > 1 && !ok {
             log.line(&format!(
                 "RESULT: PASS_FAIL at pass {pass}/{} ({d4_note}) — stopping, no further passes",
                 args.passes
@@ -1637,6 +1753,26 @@ mod tests {
         for ins in [0xD1, 0xD8, 0xDE, 0xD3, 0xD4, 0x20] {
             assert!(apdu_allowed(&[0xF0, ins, 0, 0]));
         }
+    }
+
+    #[test]
+    fn pre_flush_white_frame_and_arg() {
+        let raw = white_frame_packed();
+        assert_eq!(raw.len(), 105984);
+        assert!(raw.iter().all(|&b| b == 0x55), "all white codes pack to 0x55");
+        assert_eq!(nonwhite_ratio(&raw), 0.0);
+        let (packets, compressed) = build_d3_packets(&raw).unwrap();
+        // 105984 / 2000 = 53 blocks, each compresses under one
+        // 250-byte subpacket, so exactly one D3 packet per block.
+        assert_eq!(packets.len(), 53);
+        assert!(compressed < raw.len() / 10, "white frame compresses tiny: {compressed}");
+        for p in &packets {
+            assert_eq!(&p[..2], &[0xF0, 0xD3]);
+            assert!(apdu_allowed(p));
+        }
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!parse_args_from(&argv(&["nova-write"])).unwrap().pre_flush);
+        assert!(parse_args_from(&argv(&["nova-write", "--pre-flush"])).unwrap().pre_flush);
     }
 
     #[test]
