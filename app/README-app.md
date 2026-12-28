@@ -1,11 +1,17 @@
-# NovaCase v0.13.1 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.13.2 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
 bundled `nova-write v0.6.7` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.13.1: web crop page style presets
+isolated from GUI risk. v0.13.2: web crop page adds saturation slider (0-150%, default
+100, BT.601 luma interpolation, applied before style) and
+white-field slider (0-60, default 0, smoothstep(120,255,luma)
+push-to-white after style); high-saturation photos can be
+pulled under ~40% non-white (synthetic sunset test: texture
+65.0% -> sat70+white30 39.2%). Reset restores both defaults.
+v0.13.1: web crop page style presets
 (original / texture / ink; texture = LOMO gain-bias 1.7x-73.1
 with 0.1 cross-channel crosstalk, gain slider 1.0-1.7; ink =
 BT.601 luma; parameters borrowed from qpoll-lite conclusions,

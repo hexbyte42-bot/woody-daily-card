@@ -23,6 +23,8 @@ button:active{background:#1a5748}button.on{background:#0f5c46;color:#fff;border-
 <button id="rot">旋转 90°</button><button id="reset">重置</button></div>
 <div class="row"><span>风格</span><button id="st-orig">原图</button><button id="st-tex" class="on">质感</button><button id="st-ink">水墨</button></div>
 <div class="row" id="texrow"><span>质感强度</span><input type="range" id="texgain" min="1" max="1.7" step="0.01" value="1.7"><span id="texval">1.70</span></div>
+<div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="150" step="1" value="100"><span id="satval">100%</span></div>
+<div class="row"><span>白场</span><input type="range" id="white" min="0" max="60" step="1" value="0"><span id="whiteval">0</span></div>
 <div id="stat">先选一张图片</div>
 </div>
 <div class="card">
@@ -36,7 +38,7 @@ const W=552,H=768,PAL=[[0,0,0],[255,255,255],[245,205,0],[200,0,0]];
 const view=document.getElementById('view'),vctx=view.getContext('2d');
 const work=document.createElement('canvas');work.width=W;work.height=H;
 const wctx=work.getContext('2d',{willReadFrequently:true});
-let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,style='tex',texGain=1.7,scaledCache=[];
+let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,style='tex',texGain=1.7,sat=1,whiteK=0,scaledCache=[];
 function lin(c){c=Math.max(0,Math.min(1,c/255));return c<=0.04045?c/12.92:Math.pow((c+0.055)/1.055,2.4);}
 function lab(r,g,b){const R=lin(r),G=lin(g),B=lin(b);
  const x=(0.4124*R+0.3576*G+0.1805*B)/0.95047,y=0.2126*R+0.7152*G+0.0722*B,z=(0.0193*R+0.1192*G+0.9505*B)/1.08883;
@@ -59,6 +61,22 @@ function dither(src){const buf=new Float32Array(W*H*3);
   for(const[dx,dy]of K){const nx=x+dx,ny=y+dy;if(nx<0||nx>=W||ny<0||ny>=H)continue;
    const n=(ny*W+nx)*3;buf[n]+=er;buf[n+1]+=eg;buf[n+2]+=eb;}}
  return{image:out,nonwhite:nonwhite/(W*H)};}
+// Saturation (0-150%, default 100) via BT.601 luma interpolation,
+// applied BEFORE the style preset; white-field (0-60, default 0)
+// applied AFTER style: bright pixels are pushed toward pure white,
+// v' = v + (255-v)*k*smoothstep(120,255,luma), k = slider/60, same
+// factor per channel so hue is roughly kept. Together they pull
+// high-saturation photos (non-white ~65%) under ~40% non-white.
+function applySat(data){if(sat===1)return;
+ for(let i=0;i<data.length;i+=4){const r=data[i],g=data[i+1],b=data[i+2];
+  const y=0.299*r+0.587*g+0.114*b;
+  data[i]=y+(r-y)*sat;data[i+1]=y+(g-y)*sat;data[i+2]=y+(b-y)*sat;}}
+function applyWhite(data){if(whiteK<=0)return;
+ for(let i=0;i<data.length;i+=4){const r=data[i],g=data[i+1],b=data[i+2];
+  const y=0.299*r+0.587*g+0.114*b;
+  let t=(y-120)/135;t=Math.max(0,Math.min(1,t));t=t*t*(3-2*t);
+  const f=whiteK*t;
+  data[i]=r+(255-r)*f;data[i+1]=g+(255-g)*f;data[i+2]=b+(255-b)*f;}}
 // Style presets (parameters only, from qpoll-lite conclusions):
 // texture = LOMO gain/bias per channel (1.7x-73.1 at full strength,
 // gain slider interpolates 1.0..1.7, bias scales with it so 1.0 is
@@ -88,7 +106,7 @@ function render(){if(!img)return;
  const simg=scaledImg(k),sbase=base*Math.pow(2,k);
  wctx.save();wctx.translate(W/2+ox,H/2+oy);wctx.rotate(rot*Math.PI/180);
  wctx.scale(sbase,sbase);wctx.drawImage(simg,-simg.width/2,-simg.height/2);wctx.restore();
- const srcData=wctx.getImageData(0,0,W,H);applyStyle(srcData.data);
+ const srcData=wctx.getImageData(0,0,W,H);applySat(srcData.data);applyStyle(srcData.data);applyWhite(srcData.data);
  const res=dither(srcData);dithered=res.image;
  vctx.putImageData(dithered,0,0);
  const pct=res.nonwhite*100,st=document.getElementById('stat');
@@ -102,7 +120,10 @@ document.getElementById('file').addEventListener('change',async e=>{
  zoom=1;rot=0;ox=0;oy=0;scaledCache=[];document.getElementById('zoom').value=1;render();});
 document.getElementById('zoom').addEventListener('input',e=>{zoom=parseFloat(e.target.value);schedule();});
 document.getElementById('rot').onclick=()=>{rot=(rot+90)%360;render();};
-document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;document.getElementById('zoom').value=1;render();};
+document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;sat=1;whiteK=0;
+ document.getElementById('zoom').value=1;document.getElementById('sat').value=100;
+ document.getElementById('satval').textContent='100%';document.getElementById('white').value=0;
+ document.getElementById('whiteval').textContent='0';render();};
 const ptrs=new Map();let lastDist=0;
 view.addEventListener('pointerdown',e=>{view.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);});
 view.addEventListener('pointermove',e=>{if(!ptrs.has(e.pointerId))return;
@@ -121,6 +142,10 @@ for(const[name,id]of[['orig','st-orig'],['tex','st-tex'],['ink','st-ink']])
   document.getElementById('texrow').style.opacity=name==='tex'?'1':'0.35';schedule();};
 document.getElementById('texgain').addEventListener('input',e=>{
  texGain=parseFloat(e.target.value);document.getElementById('texval').textContent=texGain.toFixed(2);schedule();});
+document.getElementById('sat').addEventListener('input',e=>{
+ sat=parseFloat(e.target.value)/100;document.getElementById('satval').textContent=e.target.value+'%';schedule();});
+document.getElementById('white').addEventListener('input',e=>{
+ whiteK=parseFloat(e.target.value)/60;document.getElementById('whiteval').textContent=e.target.value;schedule();});
 document.getElementById('send').onclick=()=>{
  const msg=document.getElementById('msg'),code=document.getElementById('code').value.trim();
  if(!dithered){msg.textContent='先选图片';return;}
