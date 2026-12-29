@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.5 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.6 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.13 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.14 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
-//! v0.14.5 / nova-write v0.6.13: Cap power-off hardening.
-//! After repeated 5V-mode writes the launcher screen washed
-//! out (2026-12-29, reboot recovered). fb0 snapshot/restore is
-//! byte-exact (320x170 RGB565, stride 640) and hues in the
-//! photo are correct, so the prime suspect is ext_5v_out /
-//! GPIO26 staying latched and loading the 5V rail. Power Drop
-//! now drives GPIO26 low before release and retries the LED
-//! off-write; the GUI also forces ext_5v_out=0 on exit/panic.
+//! v0.14.6 / nova-write v0.6.14: REVERTS v0.14.5 power-off
+//! hardening, which was backwards. Washed-out launcher after
+//! repeated writes = ST7789 INVON (0x21) state lost (user
+//! localisation 2026-12-29); panel init incl. INVON is sent
+//! only at probe by panel-mipi-dbi-m. Official CardputerZero
+//! Cap apps keep GPIO26 POWER_EN + EXT5V enabled on exit:
+//! Cap shares SPI0 with LCD, cutting Cap I/O supply can
+//! freeze/corrupt the LCD. So: never drive GPIO26 low, never
+//! write ext_5v_out=0 (GUI exit/panic included); RF field
+//! still off, handles released. Rail off = system job.
 //! v0.14.4 / nova-write v0.6.12: AAT init sequence removed
 //! (AAT pins NC, no varactors). v0.14.3 / v0.6.11: SUP_3V cleared. Cap CC1101
 //! schematic (M5Stack SCH V0.3) feeds ST25R3916 VDD/VDD_TX/
@@ -162,7 +164,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.5";
+const VERSION: &str = "0.14.6";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -245,19 +247,6 @@ fn fit_end(s: &str, max_px: i32) -> String {
 
 // ---------- framebuffer (memory buffer, whole-frame flush) ----------
 static FB_SNAPSHOT: Mutex<Option<(String, Vec<u8>)>> = Mutex::new(None);
-
-/// Belt-and-braces: force the Cap 5V rail off (see v0.14.5 note).
-fn ensure_ext5v_off() {
-    if std::env::var_os("NOVA_FB").is_some() {
-        return; // host/demo rendering, no Cap
-    }
-    for _ in 0..3 {
-        if std::fs::write("/sys/class/leds/ext_5v_out/brightness", "0").is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
 
 fn restore_fb_snapshot() {
     if std::env::var_os("NOVA_FB_NO_RESTORE").is_some() {
@@ -361,7 +350,6 @@ impl Fb {
 }
 impl Drop for Fb {
     fn drop(&mut self) {
-        ensure_ext5v_off();
         restore_fb_snapshot();
     }
 }
@@ -4368,7 +4356,6 @@ fn main() {
     // Restore the launcher frame on panic too.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        ensure_ext5v_off();
         restore_fb_snapshot();
         default_hook(info);
     }));

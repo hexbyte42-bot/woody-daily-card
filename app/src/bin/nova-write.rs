@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.13 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.14 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //! v0.6.12: AAT init sequence removed (AAT_A/AAT_B NC on Cap,
@@ -62,7 +62,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.13";
+const VERSION: &str = "0.6.14";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -901,7 +901,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
 /// safe); the main flow checks it at checkpoints (wake rounds, D3
 /// packets, 1 s ticks during precharge/hold, scan rounds) and then
 /// turns the RF field OFF and returns Err(130) from run(), so
-/// Chip/Power Drop (ext_5v_out off) runs before main exits — an
+/// Chip/Power Drop (RF off; rail left on) runs before main exits — an
 /// aborted/failed write never leaves carrier or 5V rail on.
 static ABORT: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_abort_signal(_sig: i32) {
@@ -918,7 +918,7 @@ fn abort_requested() -> bool {
 }
 /// Checkpoint: if abort was requested, field OFF + log, then return
 /// Err(130). Never exits directly: returning lets Chip/Power Drop run
-/// (field off + ext_5v_out LED off + GPIO release) before main exits.
+/// (field off + GPIO handle release; GPIO26/ext_5v_out left enabled) before main exits.
 fn check_abort<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log, phase: &str) -> Result<(), i32> {
     if abort_requested() {
         log.event(&format!("phase=aborted at={phase}"));
@@ -1350,7 +1350,7 @@ fn d4_and_hold<B: chip::Bus>(
 
 fn main() {
     // run() owns Chip/Power; it returns only after their Drop has
-    // run (field off, ext_5v_out off, GPIO released), so exiting
+    // run (field off, GPIO handle released, rail left enabled), so exiting
     // here can no longer leave the Cap 5V rail on.
     let code = match run() {
         Ok(()) => 0,

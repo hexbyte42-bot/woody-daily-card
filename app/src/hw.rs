@@ -69,7 +69,14 @@ fn kind_of(e: &io::Error) -> FailKind {
     }
 }
 
-/// Powers the Cap; releases GPIO26 and switches the LED off when dropped.
+/// Powers the Cap. On drop the GPIO handle is released but GPIO26
+/// POWER_EN and ext_5v_out are deliberately LEFT ENABLED (v0.6.14):
+/// the Cap shares SPI0 (MOSI/SCLK) with the ST7789 LCD (CS0/DC25),
+/// and cutting the Cap I/O supply can corrupt/freeze the LCD
+/// (official CardputerZero Cap-CC1101-NFC/SubG-Chat apps keep both
+/// enabled on exit for exactly this reason; 2026-12-29 symptom was
+/// lost INVON colour inversion, reboot-only recovery). Rail
+/// shutdown belongs to the system, not a Cap app.
 struct Power {
     led: String,
     gpio: u32,
@@ -89,7 +96,7 @@ impl Power {
         let line = match line {
             Ok(l) => l,
             Err(e) => {
-                let _ = std::fs::write(&cfg.power_led, "0");
+                // Leave ext_5v_out on (see Power doc): never cut it.
                 // Opening the GPIO chip or requesting the line fails for lack of rights in practice.
                 return Err(Error::with_kind(
                     format!("cannot request GPIO{}: {e}", cfg.power_gpio),
@@ -105,20 +112,10 @@ impl Power {
 
 impl Drop for Power {
     fn drop(&mut self) {
-        // v0.6.13: drive GPIO26 low explicitly before release (a
-        // floating enable could keep the Cap rail latched), and
-        // retry the ext_5v_out LED off-write. Leaving the 5V rail
-        // on after repeated full-drive (5V-mode) writes is the
-        // prime suspect for the washed-out LCD colours reported
-        // 2026-12-29 (reboot recovered; fb0 restore is exact).
-        let _ = self.line.set_value(self.gpio, Value::Inactive);
-        for _ in 0..3 {
-            if std::fs::write(&self.led, "0").is_ok() {
-                break;
-            }
-            sleep(Duration::from_millis(50));
-        }
-        // `line` is released right after this.
+        // v0.6.14: do NOT drive GPIO26 low, do NOT write
+        // ext_5v_out=0. Releasing the handle only. (v0.6.13 did
+        // the opposite on a wrong rail-loading theory.)
+        let _ = (&self.led, self.gpio, &self.line);
     }
 }
 
