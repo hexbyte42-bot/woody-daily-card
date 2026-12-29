@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-29",
+  "text": [
+    "週二多雲，最高十二度。",
+    "今年只剩三天，",
+    "不用趕著收尾，",
+    "把今天過好就夠了。"
+  ],
+  "motif": "partly",
+  "weather": "partly",
+  "festival": null,
+  "seal": {
+    "dx": 7.9,
+    "dy": 6.7,
+    "angle": 0.31
+  },
+  "white_pct": 92.161,
+  "black_pct": 2.176,
+  "red_pct": 2.271,
+  "yellow_pct": 1.349,
+  "non_white_pct": 7.839,
+  "non_palette_pct": 2.043,
+  "image": "cards/2026-12-29.png"
+}
