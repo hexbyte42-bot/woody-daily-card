@@ -6,8 +6,25 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.2**, nova-write **v0.6.10**.
+Current versions: nova-case-app **v0.14.3**, nova-write **v0.6.11**.
 Detailed per-version notes: see `README-app.md`.
+
+## SUP_3V fix — v0.14.3 / nova-write v0.6.11
+
+v0.14.3 / nova-write v0.6.11 (2026-12-29): **SUP_3V cleared.**
+Cap CC1101 schematic (M5Stack SCH V0.3) ties ST25R3916
+VDD/VDD_TX/VDD_RF/VDD_AM to +5V, VDD_IO to 3V3, AAT_A/AAT_B
+unconnected (no varactors). Datasheet: sup3V=1 only for VDD
+2.4-3.6V, must be 0 above 3.6V — init had SUP_3V set, so the
+5V supply ran in 3.3V mode and the internal regulators were
+likely clamped a step down. Now cleared (5V mode). Scan/write
+logs print regulator_display (space B 0x2C) after init, after
+wake (case coupled) and after re-running CMD_ADJUST_REGULATORS
+with the case coupled, to compare regulator step-down under
+load. APDU whitelist / PIN path unchanged.
+**Awaiting real-device verification:** scan score (was ~18/26),
+whether D4 byte4=0x00 still reports 68CA (daily card too),
+and whether photo yellow stripes improve.
 
 ## Default (Daily) configuration — v0.14.2
 

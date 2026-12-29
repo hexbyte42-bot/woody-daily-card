@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.2 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.3 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.10 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.11 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.3 / nova-write v0.6.11: SUP_3V cleared. Cap CC1101
+//! schematic (M5Stack SCH V0.3) feeds ST25R3916 VDD/VDD_TX/
+//! VDD_RF/VDD_AM from +5V (VDD_IO 3V3, AAT unconnected), but
+//! init set sup3V=1, which the datasheet allows only for VDD
+//! 2.4-3.6V (must be 0 above 3.6V) — 5V supply was running in
+//! 3.3V mode, likely clamping regulators. Also: regulator
+//! display (space B 0x2C) logged after init and after wake,
+//! and CMD_ADJUST_REGULATORS re-run once the case is coupled.
+//! Awaiting real-device check: scan score, D4 0x00 68CA,
+//! photo stripes. APDU whitelist / PIN path unchanged.
 //! v0.14.2: pre-flush default OFF (user: Daily does not need
 //! it, it was off before v0.13.4; still toggleable in Params).
 //! v0.14.1: defaults pinned to the Daily-card recipe
@@ -143,7 +153,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.2";
+const VERSION: &str = "0.14.3";
 const W: usize = 320;
 const H: usize = 170;
 

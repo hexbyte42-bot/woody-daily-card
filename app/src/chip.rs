@@ -188,6 +188,21 @@ impl<B: Bus> Chip<B> {
         self.read_reg(address, false)
     }
 
+    /// Regulator display register (space B 0x2C), raw value.
+    /// Logged after init and after wake (case coupled) so a
+    /// regulator step-down under load is visible in write/scan logs.
+    pub fn regulator_display(&mut self) -> io::Result<u8> {
+        self.read_reg(REG_REGULATOR_DISPLAY, true)
+    }
+
+    /// Re-run internal regulator adjustment (direct command 0xD6).
+    /// init_nfc_a runs it once uncoupled; callers run it again after
+    /// wake succeeds, with the case coupled, since the load
+    /// impedance changes when the case coil is in the field.
+    pub fn adjust_regulators(&mut self) -> io::Result<()> {
+        self.direct_command(CMD_ADJUST_REGULATORS)
+    }
+
     // The error interrupt register is cleared by reading the main one, so it is read first.
     pub(crate) fn read_interrupts(&mut self) -> io::Result<u32> {
         let error = self.read_reg(REG_ERROR_INTERRUPT, false)?;
@@ -306,9 +321,15 @@ impl<B: Bus> Chip<B> {
         // Prevents the internal overheat protection from triggering (datasheet: FCh / 04h / 10h).
         self.xfer(&[PREFIX_TEST_ACCESS, 0x04, 0x10]).map_err(|_| fail("test access"))?;
 
-        // I/O: SPI, MISO pull-downs, VDD 3.3 V (as M5Unit-NFC does by default).
+        // I/O: SPI, MISO pull-downs. SUP_3V must stay 0 here:
+        // Cap CC1101 schematic (M5Stack SCH V0.3) ties ST25R3916
+        // VDD/VDD_TX/VDD_RF/VDD_AM to +5V (VDD_IO is 3V3, AAT_A/AAT_B
+        // unconnected, no varactors), and the datasheet allows
+        // sup3V=1 only for VDD 2.4-3.6V; above 3.6V it must be 0.
+        // Until v0.6.10 we ran 5V supply in 3.3V mode, likely
+        // clamping the internal regulators a step down (v0.6.11 fix).
         let io_ok = self
-            .write_reg(REG_IO_CONFIGURATION2, MISO_PD1 | MISO_PD2 | IO_DRV_LVL | SUP_3V, false)
+            .write_reg(REG_IO_CONFIGURATION2, MISO_PD1 | MISO_PD2 | IO_DRV_LVL, false)
             .and_then(|_| self.write_reg(REG_TX_DRIVER, 13 << 4, false))
             .and_then(|_| self.modify_reg(REG_IO_CONFIGURATION1, 0, 0x07, false));
         io_ok.map_err(|_| fail("io configuration"))?;

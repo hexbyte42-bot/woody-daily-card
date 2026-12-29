@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.10 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.11 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
+//! v0.6.11: SUP_3V cleared in chip init. Cap CC1101 schematic
+//! (M5Stack SCH V0.3): ST25R3916 VDD/VDD_TX/VDD_RF/VDD_AM = +5V,
+//! VDD_IO = 3V3, AAT_A/AAT_B unconnected. Datasheet: sup3V=1 only
+//! for VDD 2.4-3.6V, must be 0 above 3.6V — we ran 5V in 3.3V
+//! mode, likely clamping regulators. Regulator display (space B
+//! 0x2C) now logged after init / after wake / after re-running
+//! CMD_ADJUST_REGULATORS with the case coupled (scan + write).
+//! APDU whitelist / PIN path unchanged.
 //! v0.6.10 (Neno review): low-saturation lock in nearest_code
 //! (max-min<28 matches B/W only; neutral grey was yellow under
 //! redmean and fed yellow stripes); blocking D4 byte4=0x00 gets
@@ -52,7 +60,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.10";
+const VERSION: &str = "0.6.11";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -978,6 +986,20 @@ fn rssi_bar(score: u8) -> String {
     format!("[{}{}]", "#".repeat(filled), "-".repeat(26 - filled))
 }
 
+/// Log REG_REGULATOR_DISPLAY (space B 0x2C) raw value at `when`,
+/// so init (uncoupled) vs wake (case coupled) readings can be
+/// compared for a regulator step-down under load (v0.6.11).
+fn log_regulator<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log, when: &str) {
+    match chip.regulator_display() {
+        Ok(v) => log.line(&format!(
+            "regulator_display(spaceB 0x2C) {when}: 0x{v:02X}"
+        )),
+        Err(e) => log.line(&format!(
+            "regulator_display(spaceB 0x2C) {when}: read failed ({e})"
+        )),
+    }
+}
+
 fn run_scan<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log) {
     install_abort_handlers();
     let aat1 = chip.read_register(regs::REG_ANTENNA_TUNING_CONTROL1).unwrap_or(0);
@@ -989,12 +1011,14 @@ fn run_scan<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log) {
     log.line(&format!(
         "scan regs: tx_driver(0x28)=0x{txd:02X} aat1(0x26)=0x{aat1:02X} aat2(0x27)=0x{aat2:02X} rssi_reg=0x2D (am hi nibble, pm lo nibble)"
     ));
+    log_regulator(chip, log, "after init (scan)");
     println!("  rate%  am pm score bar                            peak(score@round,rate%)  aux gain");
     let mut window: VecDeque<bool> = VecDeque::with_capacity(20);
     let mut round: u64 = 0;
     let mut answered_total: u64 = 0;
     // (score, rate_pct, round, elapsed_s)
     let mut peak: Option<(u8, u32, u64, f64)> = None;
+    let mut regulator_adjusted = false;
     let start = Instant::now();
     while !abort_requested() {
         let t0 = Instant::now();
@@ -1008,6 +1032,15 @@ fn run_scan<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log) {
         let answered = atqa.is_some();
         if answered {
             answered_total += 1;
+            if !regulator_adjusted {
+                regulator_adjusted = true;
+                println!();
+                log_regulator(chip, log, "after first wake (scan, case coupled)");
+                let _ = chip.adjust_regulators();
+                sleep(Duration::from_millis(5));
+                log.line("adjust_regulators re-run with case coupled (scan)");
+                log_regulator(chip, log, "after adjust (scan)");
+            }
         }
         window.push_back(answered);
         if window.len() > 20 {
@@ -1488,6 +1521,7 @@ fn run() -> Result<(), i32> {
         return Err(2);
     }
     log.line("NFC-A reader init done, field ON");
+    log_regulator(&mut chip, &mut log, "after init");
     check_abort(&mut chip, &mut log, "init")?;
     // --tx-driver: write TX_DRIVER (0x28) after init. Layout (DS12484):
     // am_mod<7:4> = AM modulation index, d_res<3:0> = RFO driver
@@ -1556,6 +1590,11 @@ fn run() -> Result<(), i32> {
         }
     };
     log.line(&format!("RESULT: WAKE_OK chosen=0x{chosen:02X} after {round} rounds"));
+    log_regulator(&mut chip, &mut log, "after wake (case coupled)");
+    let _ = chip.adjust_regulators();
+    sleep(Duration::from_millis(5));
+    log.line("adjust_regulators re-run with case coupled");
+    log_regulator(&mut chip, &mut log, "after adjust");
     log.event("phase=auth cur=0 tot=0");
 
     // --- session: re-wake, select, RATS ---

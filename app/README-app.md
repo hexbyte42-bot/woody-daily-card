@@ -1,11 +1,25 @@
-# NovaCase v0.14.2 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.3 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.10` as a subprocess with `--events`
+bundled `nova-write v0.6.11` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.14.2: pre-flush default OFF
+isolated from GUI risk. v0.14.3 / nova-write v0.6.11 (2026-12-29): **SUP_3V cleared.**
+Cap CC1101 schematic (M5Stack SCH V0.3) ties ST25R3916
+VDD/VDD_TX/VDD_RF/VDD_AM to +5V, VDD_IO to 3V3, AAT_A/AAT_B
+unconnected (no varactors). Datasheet: sup3V=1 only for VDD
+2.4-3.6V, must be 0 above 3.6V — init had SUP_3V set, so the
+5V supply ran in 3.3V mode and the internal regulators were
+likely clamped a step down. Now cleared (5V mode). Scan/write
+logs print regulator_display (space B 0x2C) after init, after
+wake (case coupled) and after re-running CMD_ADJUST_REGULATORS
+with the case coupled, to compare regulator step-down under
+load. APDU whitelist / PIN path unchanged.
+**Awaiting real-device verification:** scan score (was ~18/26),
+whether D4 byte4=0x00 still reports 68CA (daily card too),
+and whether photo yellow stripes improve.
+v0.14.2: pre-flush default OFF
 (Daily does not need it; Params can turn it on). v0.14.1:
 defaults pinned to the Daily recipe (precharge 30 s, hold
 35 s, passes 1, D4 byte4 0x80); existing config.toml hold_seconds /
