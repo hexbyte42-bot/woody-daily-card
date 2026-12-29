@@ -72,7 +72,8 @@ fn kind_of(e: &io::Error) -> FailKind {
 /// Powers the Cap; releases GPIO26 and switches the LED off when dropped.
 struct Power {
     led: String,
-    _line: Request,
+    gpio: u32,
+    line: Request,
 }
 
 impl Power {
@@ -98,14 +99,26 @@ impl Power {
         };
         // Give the Cap supply time to settle before the first SPI access.
         sleep(Duration::from_millis(300));
-        Ok(Self { led: cfg.power_led.clone(), _line: line })
+        Ok(Self { led: cfg.power_led.clone(), gpio: cfg.power_gpio, line })
     }
 }
 
 impl Drop for Power {
     fn drop(&mut self) {
-        // `_line` is released right after this (back to its default state).
-        let _ = std::fs::write(&self.led, "0");
+        // v0.6.13: drive GPIO26 low explicitly before release (a
+        // floating enable could keep the Cap rail latched), and
+        // retry the ext_5v_out LED off-write. Leaving the 5V rail
+        // on after repeated full-drive (5V-mode) writes is the
+        // prime suspect for the washed-out LCD colours reported
+        // 2026-12-29 (reboot recovered; fb0 restore is exact).
+        let _ = self.line.set_value(self.gpio, Value::Inactive);
+        for _ in 0..3 {
+            if std::fs::write(&self.led, "0").is_ok() {
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        // `line` is released right after this.
     }
 }
 
