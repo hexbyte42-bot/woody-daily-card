@@ -1,11 +1,25 @@
-# NovaCase v0.14.3 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.4 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.11` as a subprocess with `--events`
+bundled `nova-write v0.6.12` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.14.3 / nova-write v0.6.11 (2026-12-29): **SUP_3V cleared.**
+isolated from GUI risk. v0.14.4 / nova-write v0.6.12
+(2026-12-29): AAT init sequence removed (AAT_A/AAT_B NC on Cap,
+no varactors — AAT_EN, its RESISTIVE_AM 0x80/0x00 wrap and the
+0x26/0x27 tuning writes were redundant; no behaviour change
+expected). **First 5V full-drive test precautions:** power the
+CardputerZero from wired USB-C first (5V full drive may pull
+150-250 mA vs ~96 mA in old 3.3V mode; confirm 5V_OUT boost
+holds before battery-only); feel the Cap temperature after a
+write (init relaxes internal overheat protection) — if hot but
+the picture writes solid, drop precharge to 15-20 s, pre-flush
+off, or `--tx-driver D1`/`D2`; scan first and watch score/gain
+at the old sweet spot (field roughly doubled, AGC may step
+in); then retest the striped sunset image, ideally once with
+D4 byte4=0x00. v0.14.3 / nova-write v0.6.11 (2026-12-29):
+**SUP_3V cleared.**
 Cap CC1101 schematic (M5Stack SCH V0.3) ties ST25R3916
 VDD/VDD_TX/VDD_RF/VDD_AM to +5V, VDD_IO to 3V3, AAT_A/AAT_B
 unconnected (no varactors). Datasheet: sup3V=1 only for VDD

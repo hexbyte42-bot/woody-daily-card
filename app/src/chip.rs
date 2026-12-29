@@ -333,16 +333,15 @@ impl<B: Bus> Chip<B> {
             .and_then(|_| self.write_reg(REG_TX_DRIVER, 13 << 4, false))
             .and_then(|_| self.modify_reg(REG_IO_CONFIGURATION1, 0, 0x07, false));
         io_ok.map_err(|_| fail("io configuration"))?;
-        w!(REG_RESISTIVE_AM_MODULATION, 0x80, B);
-        let _ = self.modify_reg(REG_IO_CONFIGURATION2, 0, AAT_EN, false);
-        w!(REG_RESISTIVE_AM_MODULATION, 0x00, B);
+        // No AAT sequence (v0.6.12): AAT_A/AAT_B are NC on the Cap
+        // schematic (no varactors), so AAT_EN, the RESISTIVE_AM
+        // 0x80/0x00 wrap that only bracketed it in the M5 lib, and
+        // the 0x26/0x27 antenna-tuning writes were all redundant.
         w!(REG_FIELD_DETECTOR_ACTIVATION, 0x13);
         w!(REG_FIELD_DETECTOR_DEACTIVATION, 0x02);
         let _ = self.modify_reg(REG_NFCIP1_PASSIVE_TARGET, 0xF0, 0x50, false);
         w!(REG_PASSIVE_TARGET_MODULATION, 0x5F);
         w!(REG_EMD_SUPPRESSION, 0x40, B);
-        w!(REG_ANTENNA_TUNING_CONTROL1, 0x82);
-        w!(REG_ANTENNA_TUNING_CONTROL2, 0x82);
         let _ = self.modify_reg(REG_OPERATION_CONTROL, 0, 0x03, false); // external field detector automatic
         let _ = self.direct_command(CMD_CLEAR_FIFO);
 

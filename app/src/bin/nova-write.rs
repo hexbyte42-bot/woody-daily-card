@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.11 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.12 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
-//! v0.6.11: SUP_3V cleared in chip init. Cap CC1101 schematic
+//! v0.6.12: AAT init sequence removed (AAT_A/AAT_B NC on Cap,
+//! no varactors: AAT_EN + RESISTIVE_AM wrap + 0x26/0x27 tuning
+//! writes were redundant). v0.6.11: SUP_3V cleared in chip init. Cap CC1101 schematic
 //! (M5Stack SCH V0.3): ST25R3916 VDD/VDD_TX/VDD_RF/VDD_AM = +5V,
 //! VDD_IO = 3V3, AAT_A/AAT_B unconnected. Datasheet: sup3V=1 only
 //! for VDD 2.4-3.6V, must be 0 above 3.6V — we ran 5V in 3.3V
@@ -60,7 +62,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.11";
+const VERSION: &str = "0.6.12";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,

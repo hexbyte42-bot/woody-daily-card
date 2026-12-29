@@ -6,8 +6,43 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.3**, nova-write **v0.6.11**.
+Current versions: nova-case-app **v0.14.4**, nova-write **v0.6.12**.
 Detailed per-version notes: see `README-app.md`.
+
+## AAT cleanup — v0.14.4 / nova-write v0.6.12
+
+v0.14.4 / nova-write v0.6.12 (2026-12-29): removed the AAT
+init sequence from `init_nfc_a` — AAT_A/AAT_B are NC on the Cap
+schematic (no varactors), so the AAT_EN set, the RESISTIVE_AM
+0x80/0x00 wrap that only bracketed it, and the 0x26/0x27
+antenna-tuning writes (0x82) were redundant. No behaviour
+change expected; APDU whitelist / PIN path unchanged.
+
+### First 5V full-drive test — precautions (v0.14.3+)
+
+5V mode + TX_DRIVER 0xD0 (d_res=0) draws noticeably more 5V
+current than the old 3.3V-mode running (official figure ~96 mA
+was measured in 3.3V mode; full drive may pull 150-250 mA), and
+init relaxes the chip's internal overheat protection
+(test-access FCh/04h/10h, inherited from M5Unit-NFC). For the
+first test after v0.14.3:
+
+1. **Power the CardputerZero from wired USB-C** (power bank or
+   USB supply) so the 5V_OUT boost is not riding on the internal
+   battery alone; confirm it holds before trying battery-only.
+2. **Feel the Cap's temperature** after a write (field on
+   continuously for 1-2 min). If it is clearly hot but the
+   picture now writes solid, back off: precharge 15-20 s,
+   pre-flush off, or `--tx-driver D1` / `D2` (slightly higher
+   d_res) to trade a little field strength for heat.
+3. **Scan first**: with the field roughly doubled the old sweet
+   spot may read much stronger (even full scale / AGC gain
+   stepping in); watch the new score and gain_raw, and whether
+   over-coupling slightly detunes the sweet spot.
+4. Then verify with the previously striped sunset Atkinson
+   image, ideally also once with D4 byte4=0x00: if 5V mode
+   unclamps the regulators, stripes should largely vanish and
+   0x00 may stop reporting 68CA.
 
 ## SUP_3V fix — v0.14.3 / nova-write v0.6.11
 

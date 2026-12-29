@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.3 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.4 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.11 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.12 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
-//! v0.14.3 / nova-write v0.6.11: SUP_3V cleared. Cap CC1101
+//! v0.14.4 / nova-write v0.6.12: AAT init sequence removed
+//! (AAT pins NC, no varactors). v0.14.3 / v0.6.11: SUP_3V cleared. Cap CC1101
 //! schematic (M5Stack SCH V0.3) feeds ST25R3916 VDD/VDD_TX/
 //! VDD_RF/VDD_AM from +5V (VDD_IO 3V3, AAT unconnected), but
 //! init set sup3V=1, which the datasheet allows only for VDD
@@ -153,7 +154,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.3";
+const VERSION: &str = "0.14.4";
 const W: usize = 320;
 const H: usize = 170;
 
