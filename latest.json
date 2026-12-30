@@ -1,24 +1,24 @@
 {
-  "date": "2026-12-29",
+  "date": "2026-12-30",
   "text": [
-    "週二多雲，最高十二度。",
-    "今年只剩三天，",
-    "不用趕著收尾，",
-    "把今天過好就夠了。"
+    "週三晨霧，午後放晴，最高十二度。",
+    "今年倒數第二天，",
+    "慢慢把手邊的事收好，",
+    "晚上喝一碗熱湯。"
   ],
   "motif": "partly",
   "weather": "partly",
   "festival": null,
   "seal": {
-    "dx": 7.9,
-    "dy": 6.7,
-    "angle": 0.31
+    "dx": -7.9,
+    "dy": -1.3,
+    "angle": -0.46
   },
-  "white_pct": 92.161,
-  "black_pct": 2.176,
-  "red_pct": 2.271,
+  "white_pct": 91.358,
+  "black_pct": 2.358,
+  "red_pct": 2.562,
   "yellow_pct": 1.349,
-  "non_white_pct": 7.839,
-  "non_palette_pct": 2.043,
-  "image": "cards/2026-12-29.png"
+  "non_white_pct": 8.642,
+  "non_palette_pct": 2.373,
+  "image": "cards/2026-12-30.png"
 }
