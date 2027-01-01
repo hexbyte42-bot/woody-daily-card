@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.10 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.11 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.18 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.19 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.11: Web default 1x4 brick with preset-scoped satW and
+//! skinStrength (人像/自然 default, brick-low +-8 fallback, hdiff
+//! drawer-only), tighter peakVAdj 14/20, edge 22/28, vAdj 14/18
+//! tiers. Fixes Home precheck chip overflow, D4 pass/tot=0 label
+//! jump, Preview header crowding and token-safe parse_stats.
 //! v0.14.10: web simplified to Natural/Anime/Pastel/Ink presets,
 //! hdiff default + 1x4 brick fallback, calibrated saturation
 //! distance, lineBoost and pivot-132 contrast. Power-risk metric
@@ -200,7 +205,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.10";
+const VERSION: &str = "0.14.11";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -1777,33 +1782,49 @@ struct ImageStats {
 
 /// Parse both nova-write's human `image:` line and its
 /// `@EVT stats ratio=... vadj=...` line (ratios are percent units).
+fn kv_value<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    // Match whole whitespace-delimited tokens only: `vadj=` must
+    // never match the suffix of `peak_vadj=` regardless of order.
+    text.split_whitespace().find_map(|tok| tok.strip_prefix(prefix))
+}
+
 fn parse_stats(text: &str) -> Option<ImageStats> {
+    let num_prefix = |s: &str| -> Option<f64> {
+        s.trim_start()
+            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .next()?
+            .parse::<f64>()
+            .ok()
+    };
     let ratio = if let Some(rest) = text.split("non-white ratio ").nth(1) {
         rest.split('%').next()?.trim().parse::<f64>().ok()? / 100.0
     } else {
-        text.split_whitespace()
-            .find_map(|kv| kv.strip_prefix("ratio="))?
-            .parse::<f64>().ok()? / 100.0
+        num_prefix(kv_value(text, "ratio=")?)? / 100.0
     };
-    let grab_num = |key: &str| -> f64 {
+    let grab_human = |key: &str| -> f64 {
         text.split(key)
             .nth(1)
-            .and_then(|s| s.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.')).next())
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| num_prefix(s))
             .unwrap_or(0.0)
     };
     let grab_pct = |human: &str, kv: &str| -> f64 {
-        let v = if text.contains(kv) { grab_num(kv) } else { grab_num(human) };
+        let v = match kv_value(text, kv) {
+            Some(v) => num_prefix(v).unwrap_or(0.0),
+            None => grab_human(human),
+        };
         v / 100.0
     };
     let grab_count = |human: &str, kv: &str| -> usize {
-        if text.contains(kv) { grab_num(kv) as usize } else { grab_num(human) as usize }
+        match kv_value(text, kv) {
+            Some(v) => num_prefix(v).unwrap_or(0.0) as usize,
+            None => grab_human(human) as usize,
+        }
     };
-    let packets = if text.contains(" bytes in ") {
+    let packets = if let Some(v) = kv_value(text, "packets=") {
+        num_prefix(v).unwrap_or(0.0) as usize
+    } else {
         text.split(" bytes in ").nth(1)
             .and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).unwrap_or(0)
-    } else {
-        grab_count("packets ", "packets=")
     };
     Some(ImageStats {
         ratio,
@@ -1820,9 +1841,10 @@ fn parse_stats(text: &str) -> Option<ImageStats> {
     })
 }
 
-/// Unified supply-risk grading (v0.14.10, same thresholds in
-/// nova-write ratio_warning and web.html riskLevel). edge =
-/// vAdj + hAdj; non-white ratio never triggers a warning.
+/// Unified supply-risk grading (v0.14.11 tightened, same thresholds
+/// in nova-write ratio_warning and web.html riskLevel): OK peak<=14,
+/// edge<=22, vAdj<=14; HIGH peak>20, edge>28 or vAdj>18. Non-white
+/// ratio never warns.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Warn {
     level: u8, // 0 OK, 1 WARN (hint only), 2 HIGH (confirm)
@@ -1830,9 +1852,9 @@ struct Warn {
 fn warning_level(vadj: f64, hadj: f64, peak_vadj: f64) -> Warn {
     const EPS: f64 = 1e-12;
     let edge = vadj + hadj;
-    let level = if peak_vadj > 0.26 + EPS || edge > 0.30 + EPS || vadj > 0.20 + EPS {
+    let level = if peak_vadj > 0.20 + EPS || edge > 0.28 + EPS || vadj > 0.18 + EPS {
         2
-    } else if peak_vadj > 0.20 + EPS || edge > 0.24 + EPS || vadj > 0.16 + EPS {
+    } else if peak_vadj > 0.14 + EPS || edge > 0.22 + EPS || vadj > 0.14 + EPS {
         1
     } else {
         0
@@ -2601,8 +2623,8 @@ impl App {
                     _ => "OK",
                 };
                 return Some(format!(
-                    "vAdj {:.1}% / {}p {}",
-                    stats.vadj * 100.0,
+                    "pk{:.0}% {}p {}",
+                    stats.peak_vadj * 100.0,
                     stats.packets,
                     tag
                 ));
@@ -2653,7 +2675,7 @@ impl App {
                 } else {
                     GREEN
                 };
-                chip(fb, 205, 95, &s, col);
+                chip(fb, 205, 95, &fit_end(&s, 94), col);
             }
             None => {
                 chip(fb, 205, 95, "precheck --", TEXT_DIM);
@@ -2747,9 +2769,9 @@ impl App {
             135,
             32,
             if use_nearest(self.cur_image()) {
-                "NEAREST PREVIEW"
+                "NEAREST"
             } else {
-                "DITHERED PREVIEW"
+                "DITHERED"
             },
         );
         fb.text(135, 45, &fit_middle(&self.cur_image().label, 173), TEXT_PRI);
@@ -2762,7 +2784,7 @@ impl App {
         // Main line: vertical rate plus 64-row local peak. Status
         // sits in the header row so this line never collides with
         // a badge at 173 px card width.
-        fb.text(296 - text_w(msg, false), 32, msg, col);
+        fb.text(310 - text_w(msg, false), 32, msg, col);
         let vadj_txt = format!("vAdj {:.1}% (pk {:.1}%)", pd.stats.vadj * 100.0, pd.stats.peak_vadj * 100.0);
         fb.text_bold(135, 59, &fit_middle(&vadj_txt, 173), col);
         // four-color proportion bar (4px) + percent with color dots
@@ -3480,14 +3502,32 @@ fn phase_cell(i: usize, pi: usize, done: bool, outcome: WriteOutcome) -> (u16, u
 /// (waveform length is temperature dependent); use a 30 s display
 /// full scale capped at full, never cur/tot from the pass number.
 fn write_progress(v: &WriteView) -> Option<(u64, u64)> {
-    if !v.done && v.phase == "d4" && v.cur > 0 {
-        Some((v.cur.min(30), 30))
-    } else if !v.done && v.phase == "flush-hold" && v.tot == 0 {
+    if !v.done && v.phase == "d4" {
+        // Only S(WTX) heartbeats (tot=0) are seconds; pass events
+        // carry cur=pass, tot=passes and must not draw a pass bar.
+        return (v.tot == 0).then_some((v.cur.min(30), 30));
+    }
+    if !v.done && v.phase == "flush-hold" && v.tot == 0 {
         Some((v.cur.min(30), 30))
     } else if !v.done && v.tot > 0 {
         Some((v.cur.min(v.tot), v.tot))
     } else {
         None
+    }
+}
+
+fn write_phase_label(v: &WriteView) -> String {
+    match v.phase {
+        "chg" => format!("CHARGING {}s", v.tot.saturating_sub(v.cur)),
+        "flush-send" => format!("FLUSH SEND {}/{}pk", v.cur, v.tot),
+        "flush-hold" if v.tot == 0 => format!("FLUSH {}s", v.cur),
+        "flush-hold" => format!("FLUSH HOLD {}/{}s", v.cur, v.tot),
+        "flush" => format!("PRE-FLUSH {}/{}s", v.cur, v.tot),
+        "send" => format!("SEND {}/{}pk", v.cur, v.tot),
+        "d4" if v.tot == 0 => format!("REFRESH {}s", v.cur),
+        "d4" => "REFRESH D4".to_string(),
+        "hold" => format!("HOLD STILL {}/{}s", v.cur, v.tot),
+        _ => format!("WAKE {}s", v.cur),
     }
 }
 
@@ -3516,21 +3556,7 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
             WriteOutcome::Failed => "FAILED".to_string(),
         }
     } else {
-        match v.phase {
-            "chg" => format!("CHARGING {}s", v.tot.saturating_sub(v.cur)),
-            "flush-send" => format!("FLUSH SEND {}/{}pk", v.cur, v.tot),
-            "flush-hold" if v.tot == 0 => format!("FLUSH {}s", v.cur),
-            "flush-hold" => format!("FLUSH HOLD {}/{}s", v.cur, v.tot),
-            "flush" => format!("PRE-FLUSH {}/{}", v.cur, v.tot),
-            "send" => format!("SEND {}/{}", v.cur, v.tot),
-            // Waveform time is temperature-dependent (17 s warm
-            // photo, 29.7 s cold daily card): elapsed only, no
-            // /tot that can overflow into 29/18s.
-            "d4" if v.cur > 0 => format!("REFRESH {}s", v.cur),
-            "d4" => "REFRESH D4".to_string(),
-            "hold" => format!("HOLD STILL {}/{}s", v.cur, v.tot),
-            _ => format!("WAKE {}s", v.cur),
-        }
+        write_phase_label(v)
     };
     let big_col = if v.stopping && !v.done {
         AMBER
@@ -5200,7 +5226,7 @@ mod tests {
         for id in ["dt-bayer", "bamp", "st-tex", "st-orig", "dt-atk", "dt-floyd", "dt-cluster"] {
             assert!(!WEB_HTML.contains(id), "stale control {id}");
         }
-        for needle in ["自然", "动漫", "淡彩", "水墨", "精细微调", "切竖砖稳刷", "lineBoost", "peakVAdj"] {
+        for needle in ["人像/自然", "风景/鲜艳", "手绘/淡彩", "水墨", "精细微调", "切竖砖稳刷", "lineBoost", "peakVAdj", "brick-low", "skinStrength"] {
             assert!(WEB_HTML.contains(needle), "missing {needle}");
         }
         // IHDR size gate: only exactly 552x768 passes
@@ -5452,21 +5478,23 @@ mod tests {
 
     #[test]
     fn warning_dual_axis_peak_criterion() {
-        // Non-white alone never warns (neither 41% nor 70%/99%).
+        // Non-white never warns; exact OK boundaries: peak 14, edge 22, vAdj 14.
         assert_eq!(warning_level(0.06, 0.06, 0.12).level, 0);
-        assert_eq!(warning_level(0.05, 0.05, 0.10).level, 0);
-        // Exact OK boundaries.
-        assert_eq!(warning_level(0.16, 0.08, 0.20).level, 0);
-        // WARN boundaries: peak >20, edge >24, vAdj >16.
-        assert_eq!(warning_level(0.16, 0.04, 0.2001).level, 1);
-        assert_eq!(warning_level(0.16, 0.0801, 0.20).level, 1);
-        assert_eq!(warning_level(0.1601, 0.0, 0.20).level, 1);
-        // HIGH boundaries: peak >26, edge >30, vAdj >20.
-        assert_eq!(warning_level(0.10, 0.10, 0.26).level, 1); // peak=26 is WARN
-        assert_eq!(warning_level(0.10, 0.10, 0.2601).level, 2);
-        assert_eq!(warning_level(0.20, 0.10, 0.20).level, 1); // vAdj=20% is above OK 16%, below HIGH 20%
-        assert_eq!(warning_level(0.20, 0.1001, 0.20).level, 2);
-        assert_eq!(warning_level(0.2001, 0.0, 0.20).level, 2);
+        assert_eq!(warning_level(0.14, 0.08, 0.14).level, 0);
+        assert_eq!(warning_level(0.14, 0.04, 0.1401).level, 1);
+        assert_eq!(warning_level(0.14, 0.0801, 0.14).level, 1);
+        assert_eq!(warning_level(0.1401, 0.0, 0.14).level, 1);
+        // Verified brick/cluster points stay green; 15.5-19.5% peak is WARN.
+        assert_eq!(warning_level(0.063, 0.05, 0.104).level, 0);
+        assert_eq!(warning_level(0.086, 0.052, 0.138).level, 0);
+        assert_eq!(warning_level(0.10, 0.05, 0.195).level, 1);
+        // Exact HIGH boundaries: peak=20 / edge=28 / vAdj=18 are still WARN.
+        assert_eq!(warning_level(0.14, 0.14, 0.20).level, 1);
+        assert_eq!(warning_level(0.14, 0.14, 0.2001).level, 2);
+        assert_eq!(warning_level(0.14, 0.1401, 0.20).level, 2);
+        assert_eq!(warning_level(0.1801, 0.0, 0.20).level, 2);
+        assert_eq!(warning_level(0.16, 0.062, 0.16).level, 1); // uniform yr-vadj16 -> WARN
+        assert_eq!(warning_level(0.16, 0.168, 0.28).level, 2); // Atkinson edge 32.8 -> HIGH
     }
 
     #[test]
@@ -5484,6 +5512,10 @@ mod tests {
         // old log lines without vAdj still parse (vadj 0)
         let old = "image: x; non-white ratio 17.0% (black 1 / white 2 / yellow 3 / red 4), LZO compressed 10 bytes in 5 D3 packets";
         assert_eq!(parse_stats(old).unwrap().vadj, 0.0);
+        // Reordered key=value fields: vadj= must not match peak_vadj= suffix.
+        let reordered = parse_stats("@EVT stats peak_vadj=19.50 vadj=7.25 ratio=40.00 hadj=5.00 packets=100").unwrap();
+        assert!((reordered.vadj - 0.0725).abs() < 1e-12);
+        assert!((reordered.peak_vadj - 0.195).abs() < 1e-12);
     }
 
     #[test]
@@ -5842,7 +5874,7 @@ pre_flush = true
 
     #[test]
     fn preview_banner_matches_high_warn_levels() {
-        let warn = warning_level(0.17, 0.08, 0.22);
+        let warn = warning_level(0.15, 0.05, 0.16);
         assert_eq!(warn.level, 1);
         assert_eq!(banner_colors(warn), (AMBER, BLACK));
         let high = warning_level(0.10, 0.05, 0.28);
@@ -5876,9 +5908,23 @@ pre_flush = true
             outcome: WriteOutcome::Failed, stopping: false, lines: &lines,
             esc_frac: None, packets: 0, elapsed_secs: 0,
         };
+        assert_eq!(write_phase_label(&v), "REFRESH 29s");
         assert_eq!(write_progress(&v), Some((29, 30)));
         v.cur = 35;
         assert_eq!(write_progress(&v), Some((30, 30)));
+        // Initial pass event (cur=1, tot=1) is not a 1s refresh and draws no bar.
+        v.cur = 1; v.tot = 1;
+        assert_eq!(write_phase_label(&v), "REFRESH D4");
+        assert_eq!(write_progress(&v), None);
+        // First WTX heartbeat tot=0 starts cleanly at REFRESH 0s without jumping to 1s.
+        v.tot = 0; v.cur = 0;
+        assert_eq!(write_phase_label(&v), "REFRESH 0s");
+        assert_eq!(write_progress(&v), Some((0, 30)));
+        // Home precheck chip compact format + fit_end cap stays within 94 px.
+        let tag = "HIGH";
+        let s = format!("pk{:.0}% {}p {}", 29.6f64, 360usize, tag);
+        let shown = fit_end(&s, 94);
+        assert!(text_w(&shown, false) <= 94, "chip overflow: {shown}");
     }
 
     #[test]

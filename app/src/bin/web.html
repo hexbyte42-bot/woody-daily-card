@@ -24,15 +24,16 @@ details{margin-top:12px;border-top:1px solid #1d3a4a;padding-top:8px}summary{cur
 <canvas id="view" width="552" height="768"></canvas>
 <div class="row"><span>缩放</span><input type="range" id="zoom" min="1" max="4" step="0.01" value="1">
 <button id="rot">旋转</button><button id="compare">原图</button><button id="reset">重置</button></div>
-<div class="row"><span>预设</span><button id="ps-natural" class="on">自然</button><button id="ps-anime">动漫</button><button id="ps-pastel">淡彩</button><button id="ps-ink">水墨</button></div>
+<div class="row"><span>预设</span><button id="ps-natural" class="on">人像/自然</button><button id="ps-scenic">风景/鲜艳</button><button id="ps-pastel">手绘/淡彩</button><button id="ps-ink">水墨</button></div>
 <div class="row" id="statrow"><span id="stat">先选一张图片</span><button id="to-steady" style="display:none">切竖砖稳刷</button></div>
 <details><summary>精细微调</summary>
-<div class="row"><span>网点</span><button id="dt-hdiff" class="on">细腻稳刷 (hdiff)</button><button id="dt-brick">竖砖兜底 (1×4)</button></div>
+<div class="row"><span>网点</span><button id="dt-brick" class="on">竖砖默认 (1×4)</button><button id="dt-brick-low">竖砖低扰动 (±8)</button><button id="dt-hdiff">细腻扩散备选 (hdiff)</button></div>
 <div class="row"><span>轮廓加固</span><button id="lb-on">开</button><button id="lb-off" class="on">关</button></div>
-<div class="row"><span>对比度</span><input type="range" id="texgain" min="1" max="1.6" step="0.01" value="1.2"><span id="texval">1.20</span></div>
-<div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="200" step="1" value="95"><span id="satval">95%</span></div>
-<div class="row"><span>白场</span><input type="range" id="white" min="0" max="60" step="1" value="0"><span id="whiteval">0</span></div>
+<div class="row"><span>对比度</span><input type="range" id="texgain" min="1" max="1.6" step="0.01" value="1.15"><span id="texval">1.15</span></div>
+<div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="200" step="1" value="80"><span id="satval">80%</span></div>
+<div class="row"><span>白场</span><input type="range" id="white" min="0" max="60" step="1" value="10"><span id="whiteval">10</span></div>
 <div class="row"><small id="diag">非白 -- · vAdj -- · hAdj -- · 峰值 --</small></div>
+<div class="row"><small id="algodiag">肤保 1.0x · 黄/红惩罚 4.5/3.0</small></div>
 </details>
 </div>
 <div class="card">
@@ -47,17 +48,17 @@ const view=document.getElementById('view'),vctx=view.getContext('2d');
 const work=document.createElement('canvas');work.width=W;work.height=H;
 const wctx=work.getContext('2d',{willReadFrequently:true});
 let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,comparing=false;
-let style='tex',dmode='hdiff',texGain=1.2,sat=0.95,whiteK=0,lineBoost=false,scaledCache=[];
-// Relative-saturation penalty shared bit-for-bit with nova-write
-// (default AlgoParams): satPx=(hi-lo)*255/max(hi,32), fixed palette
-// saturation and weights. Hysteresis is supplied by hdiff only.
-const PAL_SAT=[0,0,230,220];
-const SAT_W=[1.2,1.2,2.3,1.8];
+let style='tex',dmode='brick',texGain=1.15,sat=0.80,whiteK=10/60,lineBoost=false,skinStrength=1.0,scaledCache=[];
+let activePreset='natural',satW=[1.5,1.5,4.5,3.0];
+// Physical palette relative saturations; B/W weight fixed 1.5 and
+// yellow/red weights carried per preset (never global low weights).
+const PAL_SAT=[0,0,255,255];
+const SAT_W_DEFAULT=[1.5,1.5,4.5,3.0];
 function nearest(r,g,b,prevAbove=-1,hyst=1.0){let bi=0,bd=Infinity;
  const hi=Math.max(r,g,b),lo=Math.min(r,g,b);
  const satPx=(hi-lo)*255/Math.max(hi,32),n=style==='ink'?2:4;
  for(let i=0;i<n;i++){const p=PAL[i],rm=(r+p[0])/2,dr=r-p[0],dg=g-p[1],db=b-p[2],ds=satPx-PAL_SAT[i];
-  let d=(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db+SAT_W[i]*ds*ds;
+  let d=(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db+satW[i]*ds*ds;
   if(i===prevAbove)d*=hyst;
   if(d<bd){bd=d;bi=i;}}return bi;}
 
@@ -68,28 +69,26 @@ const BAYER8=[[0,32,8,40,2,34,10,42],[48,16,56,24,50,18,58,26],
 const clamp255=v=>Math.max(0,Math.min(255,v));
 const clamp64=v=>Math.max(-64,Math.min(64,v));
 function packResult(out,codes,nonwhite){
- return{image:out,codes,nonwhite:nonwhite/(W*H),...adjRate(codes)};
-}
-// Vertical adjacent-change rate per adjacent row pair, horizontal
-// rate for reference, and maximum mean rowVAdj in a 64-row window.
-function adjRate(codes){let vd=0,hd=0;const rowVAdj=new Float64Array(H-1);
+ return{image:out,codes,nonwhite:nonwhite/(W*H),...adjRate(codes)};}
+
+// Integer per-row flip counts and integer 64-row window sums.
+function adjRate(codes){let vd=0,hd=0;const rowVd=new Int32Array(H-1);
  for(let y=0;y<H-1;y++){let rc=0;const a=y*W,b=(y+1)*W;
   for(let x=0;x<W;x++){const i=a+x;
    if(codes[i]!==codes[i+W]){vd++;rc++;}
    if(x+1<W&&codes[i]!==codes[i+1])hd++;}
-  rowVAdj[y]=rc/W;}
- let sum=0;for(let y=0;y<64&&y<rowVAdj.length;y++)sum+=rowVAdj[y];
- const win=Math.min(64,rowVAdj.length);let peakVAdj=win?sum/win:0;
- for(let y=1;y<=rowVAdj.length-win;y++){
-  sum+=rowVAdj[y+win-1]-rowVAdj[y-1];peakVAdj=Math.max(peakVAdj,sum/win);}
+  rowVd[y]=rc;}
+ const win=Math.min(64,rowVd.length);let sum=0,bestSum=0;
+ for(let y=0;y<win;y++)sum+=rowVd[y];bestSum=sum;
+ for(let y=1;y<=rowVd.length-win;y++){
+  sum+=rowVd[y+win-1]-rowVd[y-1];if(sum>bestSum)bestSum=sum;}
+ const peakVAdj=win?bestSum/(win*W):0;
  const vAdj=vd/(W*(H-1)),hAdj=hd/((W-1)*H);
  return{adj:(vd+hd)/(W*(H-1)+(W-1)*H),vAdj,hAdj,peakVAdj};}
 
-// Default steady mode: same-direction L->R scan, kernel total 0.75,
-// error clamp [-64,64] and blue error halved. Vertical hysteresis
-// 0.86 is edge-gated (source vertical RGB delta < 60) so thin lines
-// on white cannot be swallowed by the row above.
-const HDIFF_K=[[1,0,0.44],[2,0,0.16],[0,1,0.10],[-1,1,0.05]];
+// Advanced drawer/CLI alternative only (not default). Tuned v0.6.19:
+// hyst=0.76 on edgeDiff<80 and kernel .48/.22/.05.
+const HDIFF_K=[[1,0,0.48],[2,0,0.22],[0,1,0.05]];
 function ditherHdiff(src){const buf=new Float32Array(src);
  const out=new ImageData(W,H);let nonwhite=0;const codes=new Uint8Array(W*H);
  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
@@ -97,7 +96,7 @@ function ditherHdiff(src){const buf=new Float32Array(src);
   let hyst=1;
   if(y>0){const a=idx,b=idx-W;
    const edgeDiff=Math.abs(src[a*3]-src[b*3])+Math.abs(src[a*3+1]-src[b*3+1])+Math.abs(src[a*3+2]-src[b*3+2]);
-   if(edgeDiff<60)hyst=0.86;}
+   if(edgeDiff<80)hyst=0.76;}
   const prevAbove=y>0?codes[idx-W]:-1;
   const code=nearest(r,g,b,prevAbove,hyst),p=PAL[code];
   codes[idx]=code;if(code!==1)nonwhite++;
@@ -108,26 +107,40 @@ function ditherHdiff(src){const buf=new Float32Array(src);
    const n=(ny*W+nx)*3;buf[n]+=er*w;buf[n+1]+=eg*w;buf[n+2]+=eb*w;}}
  return packResult(out,codes,nonwhite);}
 
-// Low-vAdj fallback: 4px tall x 1px wide bricks share Bayer8
-// threshold (y>>2, x), perturbation +-16 added to RGB. Full 552px
-// horizontal resolution and vertical 1x4 saturation.
-function ditherBrick(src){const out=new ImageData(W,H);let nonwhite=0;
+// Default: 1px wide x 4px tall bricks share Bayer8 threshold.
+// amp=16 -> +-16 perturbation; amp=8 (brick-low) -> +-8.
+function ditherBrick(src,amp=16){const out=new ImageData(W,H);let nonwhite=0;
  const codes=new Uint8Array(W*H);
  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
-  const t=(BAYER8[(y>>2)&7][x&7]/64-0.5)*32;
+  const t=(BAYER8[(y>>2)&7][x&7]/64-0.5)*2*amp;
   const r=clamp255(src[idx*3]+t),g=clamp255(src[idx*3+1]+t),b=clamp255(src[idx*3+2]+t);
   const code=nearest(r,g,b),p=PAL[code];codes[idx]=code;if(code!==1)nonwhite++;
   out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;}
  return packResult(out,codes,nonwhite);}
 
 function riskLevel(vadj,hadj,peakVAdj){const edge=vadj+hadj,eps=1e-12;
- if(peakVAdj>0.26+eps||edge>0.30+eps||vadj>0.20+eps)return 2;
- if(peakVAdj>0.20+eps||edge>0.24+eps||vadj>0.16+eps)return 1;
+ if(peakVAdj>0.20+eps||edge>0.28+eps||vadj>0.18+eps)return 2;
+ if(peakVAdj>0.14+eps||edge>0.22+eps||vadj>0.14+eps)return 1;
  return 0;}
 
-// Neutral dark-line reinforcement: only darkens narrow, low-
-// saturation local minima, never flat fills or coloured edges.
-function boostLines(buf){const out=new Float32Array(buf),y=new Float32Array(W*H);
+// Preset-scoped warm skin protection, exact f64 formula matching
+// nova-write skin_protect_pixel (preserves Float64Array for tests).
+function skinProtect(buf,strength){if(strength<=0)return buf;
+ const out=new buf.constructor(buf);
+ for(let i=0;i<W*H;i++){const idx=i*3;
+  const c0=clamp255(buf[idx]),c1=clamp255(buf[idx+1]),c2=clamp255(buf[idx+2]);
+  const hi=Math.max(c0,c1,c2),lo=Math.min(c0,c1,c2),satPx=(hi-lo)*255/Math.max(hi,32);
+  const y=0.299*c0+0.587*c1+0.114*c2;
+  if(!(c0>c1&&c1>c2&&satPx>25&&satPx<165&&y>105&&y<240))continue;
+  const m=Math.max(0,Math.min(1,(165-satPx)/60)),desat=0.45*m*strength,lift=0.12*m*strength;
+  const vals=[c0,c1,c2];
+  for(let c=0;c<3;c++){let v=vals[c];v+=(y-v)*desat;v+=(255-v)*lift;out[idx+c]=v;}}
+ return out;}
+
+// Neutral dark-line reinforcement + horizontal 1px (x+1) light
+// widening at 0.65x. Two passes avoid order dependence and never
+// darken vertical neighbours (no extra vAdj).
+function boostLines(buf){const out=new Float32Array(buf),y=new Float32Array(W*H),dark=new Uint8Array(W*H);
  for(let i=0;i<W*H;i++)y[i]=0.299*buf[i*3]+0.587*buf[i*3+1]+0.114*buf[i*3+2];
  for(let py=0;py<H;py++)for(let px=0;px<W;px++){const i=py*W+px,idx=i*3;
   const hi=Math.max(buf[idx],buf[idx+1],buf[idx+2]),lo=Math.min(buf[idx],buf[idx+1],buf[idx+2]);
@@ -137,13 +150,17 @@ function boostLines(buf){const out=new Float32Array(buf),y=new Float32Array(W*H)
    if(dx===0&&dy===0)continue;const nx=px+dx,ny=py+dy;
    if(nx>=0&&nx<W&&ny>=0&&ny<H){sum+=y[ny*W+nx];n++;}}
   const drop=(n?sum/n:y[i])-y[i];
-  if(drop>8){const scale=1-Math.min(0.85,(drop-8)/34);
+  if(drop>8){dark[i]=1;const scale=1-Math.min(0.85,(drop-8)/34);
    out[idx]=clamp255(buf[idx]*scale);out[idx+1]=clamp255(buf[idx+1]*scale);out[idx+2]=clamp255(buf[idx+2]*scale);}}
+ for(let py=0;py<H;py++)for(let px=0;px+1<W;px++){const i=py*W+px;if(!dark[i])continue;
+  const ni=(i+1)*3,nhi=Math.max(buf[ni],buf[ni+1],buf[ni+2]),nlo=Math.min(buf[ni],buf[ni+1],buf[ni+2]);
+  if(nhi-nlo>=55)continue;
+  for(let c=0;c<3;c++)out[ni+c]=Math.min(out[ni+c],clamp255(buf[ni+c]*0.65));}
  return out;}
 
 // Saturation -> style (ink luma or LOMO contrast about pivot 132)
-// -> white-field -> optional lineBoost; clamp once per pass.
-function preprocess(data){const out=new Float32Array(W*H*3);
+// -> white-field -> preset skinProtect -> optional lineBoost.
+function preprocess(data){let out=new Float32Array(W*H*3);
  const t=(texGain-1)/0.7,bias=-132*(texGain-1);
  for(let i=0;i<W*H;i++){let r=data[i*4],g=data[i*4+1],b=data[i*4+2];
   if(sat!==1){const y=0.299*r+0.587*g+0.114*b;
@@ -157,6 +174,7 @@ function preprocess(data){const out=new Float32Array(W*H*3);
    let u=(y-120)/135;u=Math.max(0,Math.min(1,u));u=u*u*(3-2*u);
    const f=whiteK*u;r+=(255-r)*f;g+=(255-g)*f;b+=(255-b)*f;}
   out[i*3]=clamp255(r);out[i*3+1]=clamp255(g);out[i*3+2]=clamp255(b);}
+ if(skinStrength>0)out=skinProtect(out,skinStrength);
  return lineBoost?boostLines(out):out;}
 
 // Area-average stepwise reduction to limit downsampling blur.
@@ -177,19 +195,22 @@ function render(){if(!img)return;
  wctx.save();wctx.translate(W/2+ox,H/2+oy);wctx.rotate(rot*Math.PI/180);
  wctx.scale(sbase,sbase);wctx.drawImage(simg,-simg.width/2,-simg.height/2);wctx.restore();
  const src=preprocess(wctx.getImageData(0,0,W,H).data);
- const res=dmode==='brick'?ditherBrick(src):ditherHdiff(src);dithered=res.image;
+ const res=dmode==='brick'?ditherBrick(src,16):dmode==='brick-low'?ditherBrick(src,8):ditherHdiff(src);dithered=res.image;
  if(comparing)vctx.drawImage(work,0,0);else vctx.putImageData(dithered,0,0);
  const pct=res.nonwhite*100,vadj=res.vAdj*100,hadj=res.hAdj*100,pk=res.peakVAdj*100;
- const lvl=riskLevel(res.vAdj,res.hAdj,res.peakVAdj),st=document.getElementById('stat');
+ const lvl=riskLevel(res.vAdj,res.hAdj,res.peakVAdj),st=document.getElementById('stat'),btn=document.getElementById('to-steady');
  st.textContent=lvl===0?`可稳刷（峰值翻转 ${pk.toFixed(1)}%）`:`翻转偏高（峰值 ${pk.toFixed(1)}%），建议兜底`;
  st.className=lvl===2?'bad':lvl===1?'warn':'ok';
- document.getElementById('to-steady').style.display=lvl>0?'':'none';
- document.getElementById('diag').textContent=`非白 ${pct.toFixed(1)}% · vAdj ${vadj.toFixed(1)}% · hAdj ${hadj.toFixed(1)}% · 峰值 ${pk.toFixed(1)}%`;}
+ if(lvl>0&&dmode!=='brick-low'){
+  btn.style.display='';btn.dataset.target=dmode==='brick'?'brick-low':'brick';
+  btn.textContent=dmode==='brick'?'切竖砖稳刷 (±8)':'切竖砖稳刷';
+ }else{btn.style.display='none';btn.dataset.target='brick';btn.textContent='切竖砖稳刷';}
+ document.getElementById('diag').textContent=`非白 ${pct.toFixed(1)}% · vAdj ${vadj.toFixed(1)}% · hAdj ${hadj.toFixed(1)}% · 峰值 ${pk.toFixed(1)}%`;
+ document.getElementById('algodiag').textContent=style==='ink'?'B/W only · 肤保关':`肤保 ${skinStrength.toFixed(1)}x · 黄/红惩罚 ${satW[2]}/${satW[3]}`;}
 function schedule(){clearTimeout(timer);timer=setTimeout(render,60);}
 
-function setDmode(name){dmode=name==='brick'?'brick':'hdiff';
- document.getElementById('dt-hdiff').classList.toggle('on',dmode==='hdiff');
- document.getElementById('dt-brick').classList.toggle('on',dmode==='brick');}
+function setDmode(name){dmode=['brick','brick-low','hdiff'].includes(name)?name:'brick';
+ for(const n of['brick','brick-low','hdiff'])document.getElementById('dt-'+n).classList.toggle('on',n===dmode);}
 function setLineBoost(on){lineBoost=!!on;
  document.getElementById('lb-on').classList.toggle('on',lineBoost);
  document.getElementById('lb-off').classList.toggle('on',!lineBoost);}
@@ -200,19 +221,18 @@ function setSat(v){sat=v;document.getElementById('sat').value=Math.round(v*100);
 function setWhite(v){whiteK=v/60;document.getElementById('white').value=v;
  document.getElementById('whiteval').textContent=v;}
 const PRESETS={
- natural:{ink:false,texGain:1.20,sat:0.95,white:0,lineBoost:false,dmode:'hdiff'},
- anime:{ink:false,texGain:1.35,sat:1.20,white:0,lineBoost:false,dmode:'hdiff'},
- pastel:{ink:false,texGain:1.15,sat:1.45,white:0,lineBoost:true,dmode:'hdiff'},
- ink:{ink:true,texGain:1.20,sat:0,white:0,lineBoost:true,dmode:'hdiff'}};
-function applyPreset(name){const p=PRESETS[name]||PRESETS.natural;
+ natural:{ink:false,texGain:1.15,sat:0.80,white:10,skinStrength:1.0,lineBoost:false,satW:[1.5,1.5,4.5,3.0],dmode:'brick'},
+ scenic:{ink:false,texGain:1.25,sat:1.00,white:6,skinStrength:0.5,lineBoost:false,satW:[1.5,1.5,3.4,2.4],dmode:'brick'},
+ pastel:{ink:false,texGain:1.15,sat:1.45,white:0,skinStrength:0.0,lineBoost:true,satW:[1.5,1.5,2.3,1.8],dmode:'brick'},
+ ink:{ink:true,texGain:1.20,sat:0.00,white:0,skinStrength:0.0,lineBoost:true,satW:[1.5,1.5,4.5,3.0],dmode:'brick'}};
+function applyPreset(name){const key=PRESETS[name]?name:'natural',p=PRESETS[key];activePreset=key;
  style=p.ink?'ink':'tex';setTexGain(p.texGain);setSat(p.sat);setWhite(p.white);
- setLineBoost(p.lineBoost);setDmode(p.dmode);
- for(const n of Object.keys(PRESETS))document.getElementById('ps-'+n).classList.toggle('on',n===name);
+ skinStrength=p.skinStrength;satW=[...p.satW];setLineBoost(p.lineBoost);setDmode(p.dmode);
+ for(const n of Object.keys(PRESETS))document.getElementById('ps-'+n).classList.toggle('on',n===key);
  schedule();}
 for(const n of Object.keys(PRESETS))document.getElementById('ps-'+n).onclick=()=>applyPreset(n);
-document.getElementById('dt-hdiff').onclick=()=>{setDmode('hdiff');schedule();};
-document.getElementById('dt-brick').onclick=()=>{setDmode('brick');schedule();};
-document.getElementById('to-steady').onclick=()=>{setDmode('brick');render();};
+for(const n of['brick','brick-low','hdiff'])document.getElementById('dt-'+n).onclick=()=>{setDmode(n);schedule();};
+document.getElementById('to-steady').onclick=()=>{setDmode(document.getElementById('to-steady').dataset.target||'brick');render();};
 document.getElementById('lb-on').onclick=()=>{setLineBoost(true);schedule();};
 document.getElementById('lb-off').onclick=()=>{setLineBoost(false);schedule();};
 
@@ -228,7 +248,9 @@ document.getElementById('file').addEventListener('change',async e=>{
  document.getElementById('zoom').value=1;render();});
 document.getElementById('zoom').addEventListener('input',e=>{zoom=parseFloat(e.target.value);schedule();});
 document.getElementById('rot').onclick=()=>{rot=(rot+90)%360;render();};
-document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;document.getElementById('zoom').value=1;applyPreset('natural');render();};
+// Reset composition and restore the CURRENT preset's full defaults
+// (including implicit satW / skinStrength / lineBoost / dmode).
+document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;document.getElementById('zoom').value=1;applyPreset(activePreset);render();};
 const ptrs=new Map();let lastDist=0;
 view.addEventListener('pointerdown',e=>{view.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);});
 view.addEventListener('pointermove',e=>{if(!ptrs.has(e.pointerId))return;
@@ -248,6 +270,8 @@ const cmpRestore=()=>{if(comparing){comparing=false;
 cmpBtn.addEventListener('pointerup',cmpRestore);
 cmpBtn.addEventListener('pointerleave',cmpRestore);
 cmpBtn.addEventListener('pointercancel',cmpRestore);
+// Manual sliders change ONLY their own parameter; preset-carried
+// implicit satW/skinStrength are intentionally preserved.
 document.getElementById('texgain').addEventListener('input',e=>{
  texGain=parseFloat(e.target.value);document.getElementById('texval').textContent=texGain.toFixed(2);schedule();});
 document.getElementById('sat').addEventListener('input',e=>{

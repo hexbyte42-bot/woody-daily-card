@@ -1,6 +1,29 @@
-# NovaCase v0.14.10 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.11 — CardputerZero app for Huawei Nova e-ink case
 
-Bundled writer: **nova-write v0.6.18**. Current default web mode is
+Bundled writer: **nova-write v0.6.19**. Default dither is `brick`
+(1×4, ±16) with `brick-low` (±8) fallback and drawer-only retuned
+`hdiff`. Four topic presets: 人像/自然 (default: 1.15/80%/white10,
+skinStrength1.0, satW 4.5/3.0, brick), 风景/鲜艳 (1.25/100%/white6,
+skinStrength0.5, satW 3.4/2.4), 手绘/淡彩 (1.15/145%/white0,
+skinStrength0, lineBoost+x+1 0.65×, satW 2.3/1.8), 水墨 (B/W only).
+Palette anchor `PAL_SAT=[0,0,255,255]`, B/W weight 1.5; implicit
+`satW`/`skinStrength` survive manual slider changes and Reset.
+`peakVAdj` tiers tightened to OK 14%/22%/14% and HIGH 20%/28%/18%
+(edge/vAdj); non-white never warns. Restored committed real Buzz
+card `app/src/buzz_card.bin` (converted from tracked Buzz card
+`cards/2026-12-23.png`; original v0.5.0 PNG/bin is absent from all
+commits and device backups, now binary committed), fixed Home chip width, D4 `tot==0`
+progress gating, Preview header collision, token-safe `parse_stats`
+and integer `peak_vadj` sums. Real-device D4 0x00 results: 绵羊 pastel+brick
+SW=9000, 真人近景 natural+brick SW=9000, sunset natural+brick16 got
+68CA (edge 18.77% was green under edge<=22%) while manual sunset
+brick-low +-8 got SW=9000 (edge 14.72%) and clean physical-photo
+face/hair; thresholds kept per requested table, policy follow-up
+noted in README.md. **v0.14.5 remains withdrawn.**
+
+v0.14.10 summary retained below for history:
+
+Historical bundled writer (v0.14.10): **nova-write v0.6.18**. Current default web mode is
 edge-gated `hdiff`, with 1×4 `brick` fallback and four presets
 (自然/动漫/淡彩/水墨); palette penalty is PAL_SAT `[0,0,230,220]`,
 SAT_W `[1.2,1.2,2.3,1.8]`. Power warnings use 64-row `peakVAdj` +
@@ -18,7 +41,7 @@ the 8%/12% vAdj warning tiers.
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.18` as a subprocess with `--events`
+bundled `nova-write v0.6.19` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
 isolated from GUI risk. (Earlier release history follows.)
 v0.14.9 / nova-write v0.6.17
@@ -238,7 +261,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.14.10_arm64.deb
+sudo dpkg -i nova-case-app-v0.14.11_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```

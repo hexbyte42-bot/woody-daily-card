@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.18 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.19 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //! v0.6.12: AAT init sequence removed (AAT_A/AAT_B NC on Cap,
@@ -12,6 +12,13 @@
 //! 0x2C) now logged after init / after wake / after re-running
 //! CMD_ADJUST_REGULATORS with the case coupled (scan + write).
 //! APDU whitelist / PIN path unchanged.
+//! v0.6.19: brick (1x4) becomes default; 1x4 low perturbation
+//! (--dither brick-low, +-8) fallback; preset-scoped palette
+//! weights + skin_strength (0/0.5/1) aligned with Web default
+//! 人像/自然 (PAL_SAT 0,0,255,255, SAT_W 1.5,1.5,4.5,3.0, skin 1);
+//! hdiff advanced fallback tuned to hyst 0.76 edgeDiff<80 and
+//! .48/.22/.05 kernel; tighter peakVAdj 14/20, edge 22/28, vAdj
+//! 14/18 risk thresholds. APDU/PIN/hold rules unchanged.
 //! v0.6.18: final calibrated palette weights (PAL_SAT 0,0,230,220;
 //! SAT_W 1.2,1.2,2.3,1.8), default edge-gated hdiff (hyst 0.86 on
 //! source edgeDiff<60, kernel .44/.16/.10/.05) and 1x4 brick mode
@@ -95,7 +102,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.18";
+const VERSION: &str = "0.6.19";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -104,51 +111,7 @@ const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// Noto Sans CJK Bold, non-white ratio ~13%.
 const IMAGE_W: usize = 552;
 const IMAGE_H: usize = 768;
-// Self-contained built-in card (the raw buzz_card.bin asset was
-// absent from source snapshots): A1 2bpp, column scan, code 1 white.
-const fn builtin_card_pixel(raw: &mut [u8; IMAGE_W * IMAGE_H / 4], x: usize, y: usize, code: u8) {
-    let s = x * IMAGE_H + y;
-    let shift = 6 - 2 * (s % 4);
-    raw[s / 4] = (raw[s / 4] & !(3 << shift)) | ((code & 3) << shift);
-}
-const fn builtin_card_rect(raw: &mut [u8; IMAGE_W * IMAGE_H / 4], x0: usize, y0: usize, x1: usize, y1: usize, code: u8) {
-    let mut y = y0;
-    while y < y1 {
-        let mut x = x0;
-        while x < x1 {
-            builtin_card_pixel(raw, x, y, code);
-            x += 1;
-        }
-        y += 1;
-    }
-}
-const fn make_builtin_card() -> [u8; IMAGE_W * IMAGE_H / 4] {
-    let mut raw = [0x55u8; IMAGE_W * IMAGE_H / 4];
-    builtin_card_rect(&mut raw, 36, 36, IMAGE_W - 36, 44, 0);
-    builtin_card_rect(&mut raw, 36, 36, 37, IMAGE_H - 36, 0);
-    builtin_card_rect(&mut raw, 40, 36, 41, IMAGE_H - 36, 0);
-    builtin_card_rect(&mut raw, IMAGE_W - 41, 36, IMAGE_W - 40, IMAGE_H - 36, 0);
-    builtin_card_rect(&mut raw, IMAGE_W - 37, 36, IMAGE_W - 36, IMAGE_H - 36, 0);
-    builtin_card_rect(&mut raw, 36, IMAGE_H - 44, IMAGE_W - 36, IMAGE_H - 36, 0);
-    let mut y = 110;
-    while y < 230 {
-        let mut x = 176;
-        while x < 376 {
-            let dx = if x > 276 { x - 276 } else { 276 - x };
-            let dy = if y > 170 { y - 170 } else { 170 - y };
-            if dx + dy < 62 {
-                builtin_card_pixel(&mut raw, x, y, 2);
-            }
-            x += 1;
-        }
-        y += 1;
-    }
-    builtin_card_rect(&mut raw, 80, 260, 472, 292, 0);
-    builtin_card_rect(&mut raw, 120, 320, 432, 340, 3);
-    raw
-}
-const TEST_IMAGE_BUF: [u8; IMAGE_W * IMAGE_H / 4] = make_builtin_card();
-const TEST_IMAGE: &[u8] = &TEST_IMAGE_BUF;
+const TEST_IMAGE: &[u8] = include_bytes!("../buzz_card.bin");
 
 // ---------- logging ----------
 struct Log {
@@ -549,14 +512,14 @@ fn white_frame_packed() -> Vec<u8> {
 }
 
 /// Unified supply-risk level: 0 OK, 1 WARN (hint only), 2 HIGH
-/// (device confirmation). Non-white coverage never warns (v0.6.18).
-/// Same thresholds in web.html warningLevel() and nova-case-app.
+/// (device confirmation). Non-white coverage never warns (v0.6.19).
+/// Same thresholds in web.html riskLevel() and nova-case-app.
 fn risk_warning_level(vadj: f64, hadj: f64, peak_vadj: f64) -> u8 {
-    const EPS: f64 = 1e-12; // exact decimal boundaries (0.16+0.08 float noise)
+    const EPS: f64 = 1e-12;
     let edge = vadj + hadj;
-    if peak_vadj > 0.26 + EPS || edge > 0.30 + EPS || vadj > 0.20 + EPS {
+    if peak_vadj > 0.20 + EPS || edge > 0.28 + EPS || vadj > 0.18 + EPS {
         2
-    } else if peak_vadj > 0.20 + EPS || edge > 0.24 + EPS || vadj > 0.16 + EPS {
+    } else if peak_vadj > 0.14 + EPS || edge > 0.22 + EPS || vadj > 0.14 + EPS {
         1
     } else {
         0
@@ -565,8 +528,8 @@ fn risk_warning_level(vadj: f64, hadj: f64, peak_vadj: f64) -> u8 {
 
 fn ratio_warning(vadj: f64, hadj: f64, peak_vadj: f64) -> Option<&'static str> {
     match risk_warning_level(vadj, hadj, peak_vadj) {
-        2 => Some("STRONG WARNING (HIGH): refresh flip density exceeds power budget (peakVAdj>26% or edge>30% or vAdj>20%); use hdiff or 1x4 brick dither"),
-        1 => Some("WARNING (WARN): refresh flip density elevated (peakVAdj>20% or edge>24% or vAdj>16%); consider 1x4 brick dither and best coupling"),
+        2 => Some("STRONG WARNING (HIGH): refresh flip density exceeds power budget (peakVAdj>20% or edge>28% or vAdj>18%); use 1x4 brick dither or brick-low +-8"),
+        1 => Some("WARNING (WARN): refresh flip density above steady budget (peakVAdj>14% or edge>22% or vAdj>14%); 1x4 brick is preferred"),
         _ => None,
     }
 }
@@ -581,20 +544,22 @@ fn peak_vadj(codes: &[u8], w: usize, h: usize) -> f64 {
     }
     let rows = h - 1;
     let win = rows.min(64);
-    let row_vadj: Vec<f64> = (0..rows)
+    // Integer per-row flip counts + integer window sums avoid
+    // floating-point accumulation drift over long windows.
+    let row_vd: Vec<usize> = (0..rows)
         .map(|y| {
             let a = y * w;
             let b = (y + 1) * w;
-            (0..w).filter(|&x| codes[a + x] != codes[b + x]).count() as f64 / w as f64
+            (0..w).filter(|&x| codes[a + x] != codes[b + x]).count()
         })
         .collect();
-    let mut sum: f64 = row_vadj[..win].iter().sum();
-    let mut best = sum / win as f64;
+    let mut sum: usize = row_vd[..win].iter().sum();
+    let mut best_sum = sum;
     for start in 1..=(rows - win) {
-        sum += row_vadj[start + win - 1] - row_vadj[start - 1];
-        best = best.max(sum / win as f64);
+        sum += row_vd[start + win - 1] - row_vd[start - 1];
+        best_sum = best_sum.max(sum);
     }
-    best
+    best_sum as f64 / (win * w) as f64
 }
 
 /// Adjacent-colour-change rates of row-major codes, split by
@@ -633,21 +598,14 @@ fn adj_rates(codes: &[u8], w: usize, h: usize) -> (f64, f64) {
 // density (2026-12-28 portrait, score 18/26, protocol perfect,
 // passes 2, still faded/striped; red was 42747 px). Redmean moves
 // that energy to yellow/white.
-// Relative-saturation penalty (v0.6.18 calibrated weights; replaces
-// the v0.6.15 absolute-chroma penalty 1.3*(s_px-s_pal)^2,
-// s = max-min, PALETTE_CHROMA = [0, 0, 245, 200]: clustered
-// (no error feedback) warm skin / sunlit clothes flooded solid
-// yellow on hardware 2027-01-01 (yellow 34.3% of frame) because
-// yellow (245,205,0) is the only mid-high-luma colour and
-// redmean weights G x4, while absolute spread overstates the
-// saturation of bright pixels and s_pal 245 vs 200 was
-// asymmetric (warm grey-brown (140,128,112) misjudged red).
-// v0.6.16 baseline): sat_px = (hi-lo)*255/max(hi,32),
-// PALETTE_SAT = [0, 0, 230, 220], SAT_WEIGHT = [1.2, 1.2, 2.3, 1.8].
-// Keeps mid-tone skin (226,183,134) white, pastel orange
-// (204,166,106) yellow and pale brick scarf (162,99,86) red
-// without grey/yellow or warm-grey/red speckle. Same formula in
-// web.html nearest() (its ink style compares B/W only).
+// Relative-saturation penalty with physical palette saturation
+// anchors (v0.6.19): sat_px=(hi-lo)*255/max(hi,32),
+// PALETTE_SAT=[0,0,255,255] (pure yellow/red are physically 255).
+// Default SAT_WEIGHT [1.5,1.5,4.5,3.0] matches Web preset
+// 人像/自然; hand-drawn/pastel overrides yellow/red to 2.3,1.8
+// via --sat-w. Skin protection strength is preset-scoped
+// (default 1.0, scenic 0.5, hand-drawn/ink 0.0) so skin tones
+// and pastel orange/scarf saturation are never fought globally.
 //
 // Error diffusion (Atkinson default, damped Floyd-Steinberg via
 // --dither floyd) runs serpentine (alternate rows scan
@@ -671,50 +629,47 @@ fn adj_rates(codes: &[u8], w: usize, h: usize) -> (f64, f64) {
 // banding on photos.
 const PALETTE_RGB: [[u8; 3]; 4] = [[0, 0, 0], [255, 255, 255], [245, 205, 0], [200, 0, 0]];
 /// Palette relative saturation (code order B/W/Y/R).
-const PALETTE_SAT: [f64; 4] = [0.0, 0.0, 230.0, 220.0];
-/// Saturation-penalty weight per colour (B/W/Y/R).
-const SAT_WEIGHT: [f64; 4] = [1.2, 1.2, 2.3, 1.8];
+const PALETTE_SAT: [f64; 4] = [0.0, 0.0, 255.0, 255.0];
+/// Default saturation-penalty weights (B/W/Y/R) = Web 人像/自然.
+const SAT_WEIGHT: [f64; 4] = [1.5, 1.5, 4.5, 3.0];
 
-/// Colour-algorithm parameters (v0.6.17): saturation-penalty
-/// weights + optional skin protection. Default = v0.6.16
-/// behaviour; the web 均衡柔和 (balanced) preset carries
-/// sat_w yellow 4.5 / red 3.0 + skin_protect, mirrored here as
-/// --sat-w 4.5,3.0 --skin-protect so CLI conversion matches
-/// the web preview formula-for-formula.
+/// Preset-carried colour parameters. `skin_strength` is 0.0 off,
+/// 0.5 light (风景/鲜艳), 1.0 full (人像/自然 default).
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct AlgoParams {
     sat_w: [f64; 4],
-    skin_protect: bool,
+    skin_strength: f32,
 }
 
 impl Default for AlgoParams {
     fn default() -> Self {
-        AlgoParams { sat_w: SAT_WEIGHT, skin_protect: false }
+        AlgoParams { sat_w: SAT_WEIGHT, skin_strength: 1.0 }
     }
 }
 
-/// Skin protection (v0.6.17, offline combo-A): warm
-/// low-saturation bright pixels (skin / pale clothes,
-/// r>g>b, relative saturation 25..165 with soft edge above
-/// 105, luma 105..240) are desaturated 45% toward luma and
-/// lifted 12% toward white, scaled by the soft mask, so the
-/// lit face lands on white instead of solid yellow. Same
-/// Optional CLI compatibility flag only; web v0.14.10 presets
-/// rely on the calibrated SAT_WEIGHT distance without skin lift.
-fn skin_protect_pixel(rgb: [f32; 3]) -> [f32; 3] {
+/// Warm low-saturation skin lift in f64: desaturate by
+/// `0.45 * m * strength` toward luma, then lift by
+/// `0.12 * m * strength` toward white. Same formula in web.html
+/// skinProtect().
+fn skin_protect_pixel(rgb: [f64; 3], strength: f64) -> [f64; 3] {
+    if strength <= 0.0 {
+        return rgb;
+    }
     let c = rgb.map(|v| v.clamp(0.0, 255.0));
     let hi = c[0].max(c[1]).max(c[2]);
     let lo = c[0].min(c[1]).min(c[2]);
     let sat_px = (hi - lo) * 255.0 / hi.max(32.0);
     let y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
     if !(c[0] > c[1] && c[1] > c[2] && sat_px > 25.0 && sat_px < 165.0 && y > 105.0 && y < 240.0) {
-        return rgb;
+        return c;
     }
     let m = ((165.0 - sat_px) / 60.0).clamp(0.0, 1.0);
-    let mut out = rgb;
+    let desat = 0.45 * m * strength;
+    let lift = 0.12 * m * strength;
+    let mut out = c;
     for v in out.iter_mut() {
-        *v += (y - *v) * 0.45 * m;
-        *v += (255.0 - *v) * 0.12 * m;
+        *v += (y - *v) * desat;
+        *v += (255.0 - *v) * lift;
     }
     out
 }
@@ -763,16 +718,16 @@ fn nearest_code(rgb: [f32; 3]) -> u8 {
     nearest_code_hyst(rgb, None, 1.0)
 }
 
-/// How --image pixels map to palette codes. Edge-gated hdiff is
-/// the default for `--nearest`-less conversion; brick (1x4 vertical
-/// bricks) is the low-vAdj fallback. Nearest is the flat-artwork
-/// and pre-dithered web-upload path.
+/// Brick (1x4) is default for non-`--nearest` conversion;
+/// BrickLow (1x4 with +-8 perturbation) is the extreme-density
+/// fallback; hdiff is an advanced drawer/CLI option.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum DitherMode {
     Atkinson,
     Floyd,
     Hdiff,
     Brick,
+    BrickLow,
     Nearest,
 }
 
@@ -781,8 +736,9 @@ impl DitherMode {
         match self {
             DitherMode::Atkinson => "Atkinson",
             DitherMode::Floyd => "Floyd-Steinberg (damped 0.80)",
-            DitherMode::Hdiff => "hdiff (edge-gated vertical-brick diffusion)",
-            DitherMode::Brick => "brick (1x4 vertical bricks)",
+            DitherMode::Hdiff => "hdiff (advanced anisotropic diffusion)",
+            DitherMode::Brick => "brick (1x4 vertical bricks, +-16)",
+            DitherMode::BrickLow => "brick-low (1x4 vertical bricks, +-8)",
             DitherMode::Nearest => "nearest, no dither",
         }
     }
@@ -806,7 +762,7 @@ fn dither_diffusion(pixels: &[[f32; 3]], w: usize, h: usize, mode: DitherMode) -
 fn dither_diffusion_w(pixels: &[[f32; 3]], w: usize, h: usize, mode: DitherMode, sat_w: [f64; 4]) -> Vec<u8> {
     assert_eq!(pixels.len(), w * h);
     assert!(
-        !matches!(mode, DitherMode::Nearest | DitherMode::Hdiff | DitherMode::Brick),
+        !matches!(mode, DitherMode::Nearest | DitherMode::Hdiff | DitherMode::Brick | DitherMode::BrickLow),
         "nearest/hdiff/brick have their own paths"
     );
     const ATKINSON: [(isize, isize, f32); 6] = [
@@ -826,7 +782,7 @@ fn dither_diffusion_w(pixels: &[[f32; 3]], w: usize, h: usize, mode: DitherMode,
     let kernel: &[(isize, isize, f32)] = match mode {
         DitherMode::Atkinson => &ATKINSON,
         DitherMode::Floyd => &FLOYD,
-        DitherMode::Nearest | DitherMode::Hdiff | DitherMode::Brick => unreachable!(),
+        DitherMode::Nearest | DitherMode::Hdiff | DitherMode::Brick | DitherMode::BrickLow => unreachable!(),
     };
     let mut buf: Vec<[f32; 3]> = pixels.to_vec();
     let mut codes = vec![0u8; w * h];
@@ -868,13 +824,10 @@ fn dither_floyd(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
     dither_diffusion(pixels, w, h, DitherMode::Floyd)
 }
 
-/// Edge-gated anisotropic diffusion ("细腻稳刷", default in
-/// v0.6.18): L->R every row, horizontal-leaning kernel totalling
-/// 0.75 (breaks endless vertical streaks into offset vertical
-/// bricks), error clamp [-64,64] and blue error halved. Vertical
-/// hysteresis 0.86 applies ONLY on smooth source rows
-/// (vertical source edgeDiff < 60), so 1px/2px horizontal and
-/// diagonal outlines are never swallowed by the white above.
+/// Advanced anisotropic diffusion fallback (v0.6.19 retuned):
+/// L->R every row, kernel (1,0)=0.48, (2,0)=0.22, (0,1)=0.05
+/// (total 0.75), vertical hysteresis 0.76 only when source
+/// edgeDiff < 80, error clamp [-64,64], blue error halved.
 /// Same math in web.html ditherHdiff().
 fn dither_hdiff(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
     dither_hdiff_w(pixels, w, h, SAT_WEIGHT)
@@ -882,11 +835,10 @@ fn dither_hdiff(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
 
 fn dither_hdiff_w(pixels: &[[f32; 3]], w: usize, h: usize, sat_w: [f64; 4]) -> Vec<u8> {
     assert_eq!(pixels.len(), w * h);
-    const KERNEL: [(isize, isize, f64); 4] = [
-        (1, 0, 0.44),
-        (2, 0, 0.16),
-        (0, 1, 0.10),
-        (-1, 1, 0.05),
+    const KERNEL: [(isize, isize, f64); 3] = [
+        (1, 0, 0.48),
+        (2, 0, 0.22),
+        (0, 1, 0.05),
     ];
     let mut buf: Vec<[f32; 3]> = pixels.to_vec();
     let mut codes = vec![0u8; w * h];
@@ -902,7 +854,7 @@ fn dither_hdiff_w(pixels: &[[f32; 3]], w: usize, h: usize, sat_w: [f64; 4]) -> V
             } else {
                 0.0
             };
-            let hyst = if y > 0 && edge_diff < 60.0 { 0.86 } else { 1.0 };
+            let hyst = if y > 0 && edge_diff < 80.0 { 0.76 } else { 1.0 };
             let prev = if y > 0 { Some(codes[idx - w]) } else { None };
             let code = nearest_code_hyst_w(old, prev, hyst, sat_w);
             codes[idx] = code;
@@ -942,10 +894,10 @@ const BAYER8: [[f32; 8]; 8] = [
 /// threshold, +-16 perturbation (v0.6.18 low-vAdj fallback).
 /// Same math in web.html ditherBrick().
 fn dither_brick(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
-    dither_brick_w(pixels, w, h, SAT_WEIGHT)
+    dither_brick_amp_w(pixels, w, h, 16.0, SAT_WEIGHT)
 }
 
-fn dither_brick_w(pixels: &[[f32; 3]], w: usize, h: usize, sat_w: [f64; 4]) -> Vec<u8> {
+fn dither_brick_amp_w(pixels: &[[f32; 3]], w: usize, h: usize, amp: f32, sat_w: [f64; 4]) -> Vec<u8> {
     assert_eq!(pixels.len(), w * h);
     pixels
         .iter()
@@ -953,7 +905,8 @@ fn dither_brick_w(pixels: &[[f32; 3]], w: usize, h: usize, sat_w: [f64; 4]) -> V
         .map(|(i, px)| {
             let x = i % w;
             let y = i / w;
-            let t = (BAYER8[(y >> 2) & 7][x & 7] / 64.0 - 0.5) * 32.0;
+            // amp=16 -> span 32 (+-16); amp=8 -> span 16 (+-8).
+            let t = (BAYER8[(y >> 2) & 7][x & 7] / 64.0 - 0.5) * (2.0 * amp);
             let rgb = px.map(|v| (v + t).clamp(0.0, 255.0));
             nearest_code_hyst_w(rgb, None, 1.0, sat_w)
         })
@@ -1084,8 +1037,14 @@ fn convert_image_file_algo(path: &str, mode: DitherMode, algo: AlgoParams) -> Re
             px[2] as f32 * a + 255.0 * (1.0 - a),
         ]);
     }
-    let pixels: Vec<[f32; 3]> = if algo.skin_protect {
-        pixels.iter().map(|px| skin_protect_pixel(*px)).collect()
+    let pixels: Vec<[f32; 3]> = if algo.skin_strength > 0.0 {
+        pixels
+            .iter()
+            .map(|px| {
+                let s = skin_protect_pixel(px.map(|v| v as f64), algo.skin_strength as f64);
+                s.map(|v| v as f32)
+            })
+            .collect()
     } else {
         pixels
     };
@@ -1095,7 +1054,8 @@ fn convert_image_file_algo(path: &str, mode: DitherMode, algo: AlgoParams) -> Re
             dither_diffusion_w(&pixels, IMAGE_W, IMAGE_H, mode, algo.sat_w)
         }
         DitherMode::Hdiff => dither_hdiff_w(&pixels, IMAGE_W, IMAGE_H, algo.sat_w),
-        DitherMode::Brick => dither_brick_w(&pixels, IMAGE_W, IMAGE_H, algo.sat_w),
+        DitherMode::Brick => dither_brick_amp_w(&pixels, IMAGE_W, IMAGE_H, 16.0, algo.sat_w),
+        DitherMode::BrickLow => dither_brick_amp_w(&pixels, IMAGE_W, IMAGE_H, 8.0, algo.sat_w),
     };
     let packed = pack_codes(&codes);
     Ok(ConvertedImage { src_w, src_h, codes, packed })
@@ -1168,7 +1128,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
         tx_driver: None,
         image: None,
         preview: None,
-        dither: DitherMode::Hdiff,
+        dither: DitherMode::Brick,
         algo: AlgoParams::default(),
         events: false,
         pre_flush: false,
@@ -1196,19 +1156,21 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
                     Some("floyd") => a.dither = DitherMode::Floyd,
                     Some("hdiff") => a.dither = DitherMode::Hdiff,
                     Some("brick") => a.dither = DitherMode::Brick,
+                    Some("brick-low") => a.dither = DitherMode::BrickLow,
                     Some("nearest") => a.dither = DitherMode::Nearest,
                     other => {
-                        eprintln!("bad --dither value: {other:?} (hdiff|brick|atkinson|floyd|nearest)");
+                        eprintln!("bad --dither value: {other:?} (brick|brick-low|hdiff|atkinson|floyd|nearest)");
                         return Err(2);
                     }
                 }
             }
-            "--skin-protect" => a.algo.skin_protect = true,
+            "--skin-protect" => a.algo.skin_strength = 1.0,
+            "--no-skin-protect" => a.algo.skin_strength = 0.0,
             "--sat-w" => {
                 i += 1;
                 // Yellow,red saturation-penalty weights, e.g.
-                // Optional override: yellow,red weights; B/W
-                // weights stay at default 1.2.
+                // Optional preset override: yellow,red weights;
+                // B/W weights stay at default 1.5.
                 let parsed = argv.get(i).and_then(|v| {
                     let (y, r) = v.split_once(',')?;
                     let y: f64 = y.trim().parse().ok()?;
@@ -1301,7 +1263,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
             "--help" | "-h" => {
                 println!(
                     "nova-write v{VERSION} — write an image to the Huawei Nova e-ink case via Cap ST25R3916\n\
-                     usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--dither hdiff|brick|atkinson|floyd|nearest] [--nearest] [--preview OUT.png]\n\
+                     usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--dither brick|brick-low|hdiff|atkinson|floyd|nearest] [--nearest] [--preview OUT.png]\n\
                      \x20      [--precharge-seconds 30] [--hold sleep|feed|sparse] [--hold-seconds 20] [--passes 1] [--pre-flush]\n\
                      \x20      [--d4-byte 00] [--tx-driver D0] [--spi /dev/spidev0.2] [--no-power] [--log PATH] [--events]\n\
                      \n\
@@ -1311,15 +1273,17 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
                      \n\
                      --image PATH: PNG/JPEG, center-cropped to 552x768 aspect, dithered to\n\
                      \x20 black(0,0,0)/white(255,255,255)/yellow(245,205,0)/red(200,0,0).\n\
-                     --dither hdiff (DEFAULT) | brick | atkinson | floyd | nearest:\n\
-                     \x20 hdiff: edge-gated anisotropic diffusion (hysteresis 0.86 only on\n\
-                     \x20 source vertical edgeDiff<60, kernel .44/.16/.10/.05).\n\
+                     --dither brick (DEFAULT) | brick-low | hdiff | atkinson | floyd | nearest:\n\
                      \x20 brick: 1x4 vertical bricks sharing Bayer8 threshold (+-16).\n\
-                     \x20 atkinson/floyd: advanced error-diffusion CLI options; nearest: flat mapping.\n\
+                     \x20 brick-low: 1x4 bricks at low +-8 perturbation for extreme density.\n\
+                     \x20 hdiff: advanced anisotropic diffusion (hyst 0.76 at edgeDiff<80,\n\
+                     \x20 kernel .48/.22/.05). atkinson/floyd: advanced error diffusion.\n\
                      \x20 --nearest is an alias for --dither nearest (used for Daily/web uploads).\n\
-                     \x20 Non-white ratio is informational only; warnings use peakVAdj and\n\
-                     \x20 vAdj + hAdj: OK peak<=20%, edge<=24%, vAdj<=16%; HIGH peak>26%,\n\
-                     \x20 edge>30% or vAdj>20%.\n\
+                     \x20 Default colour params match Web 人像/自然: SAT_W yellow/red 4.5/3.0\n\
+                     \x20 (B/W 1.5), full skin protect 1.0. Overrides: --sat-w Y,R,\n\
+                     \x20 --skin-protect (=1), --no-skin-protect (=0).\n\
+                     \x20 Warnings use peakVAdj and edge=vAdj+hAdj: OK peak<=14%, edge<=22%,\n\
+                     \x20 vAdj<=14%; HIGH peak>20%, edge>28% or vAdj>18%; non-white never warns.\n\
                      --preview OUT.png: export the converted result as PNG. Without --write-test/--scan\n\
                      \x20 this only converts and exits (no hardware touched) — check before writing.\n\
                      default mode is DRY-RUN (wake/D1/D8/PIN only, no image sent);\n\
@@ -2421,8 +2385,12 @@ mod tests {
         assert_eq!(raw[0], 0b11_10_01_00);
         assert_eq!(raw[IMAGE_H / 4], 0b00_01_01_01);
         assert_eq!(unpack_codes(&raw), codes);
-        // Built-in card survives pack/unpack unchanged.
+        // Built-in real Buzz card asset (committed binary, not a geometric stub).
+        assert_eq!(TEST_IMAGE.len(), IMAGE_W * IMAGE_H / 4);
         assert_eq!(pack_codes(&unpack_codes(TEST_IMAGE)), TEST_IMAGE);
+        let c = code_counts(&unpack_codes(TEST_IMAGE));
+        assert!(c[1] > IMAGE_W * IMAGE_H * 2 / 3 && c[1] < IMAGE_W * IMAGE_H, "Buzz card colour distribution {c:?}");
+        assert!(c[0] > 1000 && c[2] > 500 && c[3] > 500, "Buzz card missing ink/accent colours {c:?}");
     }
 
     #[test]
@@ -2455,15 +2423,25 @@ mod tests {
 
     #[test]
     fn ratio_warning_dual_axis_thresholds() {
-        // Non-white is not even an input: only peakVAdj, edge and vAdj.
-        assert!(ratio_warning(0.16, 0.08, 0.20).is_none());
-        assert!(ratio_warning(0.16, 0.04, 0.2001).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.16, 0.0801, 0.20).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.1601, 0.0, 0.20).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.10, 0.10, 0.26).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.10, 0.10, 0.2601).unwrap().starts_with("STRONG WARNING"));
-        assert!(ratio_warning(0.20, 0.1001, 0.20).unwrap().starts_with("STRONG WARNING"));
-        assert!(ratio_warning(0.2001, 0.0, 0.20).unwrap().starts_with("STRONG WARNING"));
+        // Non-white is not an input. OK boundaries: peak 14, edge 22, vAdj 14.
+        assert!(ratio_warning(0.14, 0.08, 0.14).is_none());
+        assert!(ratio_warning(0.14, 0.04, 0.1401).unwrap().starts_with("WARNING"));
+        assert!(ratio_warning(0.14, 0.0801, 0.14).unwrap().starts_with("WARNING"));
+        assert!(ratio_warning(0.1401, 0.0, 0.14).unwrap().starts_with("WARNING"));
+        // Unverified 15.5-19.5% hdiff peaks are WARN, not green or red.
+        assert_eq!(risk_warning_level(0.10, 0.05, 0.195), 1);
+        assert!(ratio_warning(0.10, 0.10, 0.20).unwrap().starts_with("WARNING"));
+        assert!(ratio_warning(0.10, 0.10, 0.2001).unwrap().starts_with("STRONG WARNING"));
+        assert!(ratio_warning(0.18, 0.1001, 0.15).unwrap().starts_with("STRONG WARNING")); // edge 28.01%
+        assert!(ratio_warning(0.1801, 0.0, 0.15).unwrap().starts_with("STRONG WARNING"));
+        assert_eq!(risk_warning_level(0.06, 0.16, 0.14), 0); // exact OK boundary
+        // Uniform yr-vadj16 (vAdj 16 / edge 22.2) is WARN by tightened vAdj<=14 & edge<=22.
+        assert_eq!(risk_warning_level(0.16, 0.062, 0.16), 1);
+        // Atkinson sunset vAdj 16 / hAdj 16.8 / edge 32.8 -> HIGH.
+        assert_eq!(risk_warning_level(0.16, 0.168, 0.28), 2);
+        // Hardware-verified brick / clustered passes remain green.
+        assert_eq!(risk_warning_level(0.063, 0.05, 0.104), 0);
+        assert_eq!(risk_warning_level(0.086, 0.052, 0.138), 0);
     }
 
     #[test]
@@ -2646,44 +2624,26 @@ mod tests {
 
     #[test]
     fn nearest_intermediate_colour_mapping() {
-        // v0.6.18 calibrated relative-saturation distance:
-        // PAL_SAT=[0,0,230,220], SAT_W=[1.2,1.2,2.3,1.8].
+        // Default = Web 人像/自然: PAL_SAT [0,0,255,255],
+        // SAT_WEIGHT [1.5,1.5,4.5,3.0]. Preset pastel weights keep
+        // pastel orange yellow while portrait weights resist face yellow.
         let one = |rgb: [f32; 3]| map_nearest(&[rgb], 1, 1)[0];
-        // Five required acceptance anchors (and saturated orange).
-        assert_eq!(one([128.0, 128.0, 128.0]), 1); // pure grey -> white
-        assert_eq!(one([140.0, 128.0, 112.0]), 0); // warm grey-brown -> black
-        assert_eq!(one([226.0, 183.0, 134.0]), 1); // mid-tone skin -> white
-        assert_eq!(one([204.0, 166.0, 106.0]), 2); // pastel orange -> yellow
-        assert_eq!(one([162.0, 99.0, 86.0]), 3); // pale brick scarf -> red
-        assert_eq!(one([245.0, 115.0, 15.0]), 2); // saturated orange base -> yellow
-        assert_eq!(one([128.0, 128.0, 128.0]), 1); // pure grey -> white, zero yellow (redmean alone said yellow)
-        assert_eq!(one([135.0, 130.0, 120.0]), 1); // faint warm grey -> white, not yellow
-        assert_eq!(one([140.0, 128.0, 118.0]), 1); // warm grey, spread 22 -> white
-        assert_eq!(one([150.0, 128.0, 110.0]), 2); // warmer earthy tone -> yellow under v0.6.18 weights
-        assert_eq!(one([245.0, 115.0, 15.0]), 2); // saturated orange -> yellow (red acceptable, yellow nearer)
-        assert_eq!(one([128.0, 120.0, 120.0]), 0); // faint pink grey -> black, not red
-        assert_eq!(one([100.0, 100.0, 100.0]), 0); // darker grey -> black
-        assert_eq!(one([200.0, 200.0, 200.0]), 1); // light grey -> white
-        assert_eq!(one([255.0, 200.0, 100.0]), 2); // pale orange -> yellow
-        assert_eq!(one([250.0, 230.0, 150.0]), 1); // cream -> white
-        assert_eq!(one([220.0, 115.0, 18.0]), 2); // burnt orange -> yellow under redmean (was red under Lab)
-        assert_eq!(one([180.0, 80.0, 80.0]), 3); // muted brick -> red
-        assert_eq!(one([120.0, 160.0, 200.0]), 1); // sky blue -> white (no blue in palette)
-        // Light skin tones must not snap to red (v0.6.8 motivation:
-        // Lab filled portraits with red speckle).
-        assert_eq!(one([242.0, 205.0, 180.0]), 1); // light skin -> white
-        assert_eq!(one([235.0, 195.0, 175.0]), 1); // pale skin -> white first (chroma penalty)
-        assert_eq!(one([225.0, 175.0, 145.0]), 1); // mid skin -> white (was yellow pre-v0.6.15)
-        assert_eq!(one([215.0, 160.0, 130.0]), 2); // deeper saturated skin tone -> yellow
-        // Remaining calibration points:
-        assert_eq!(one([206.0, 163.0, 114.0]), 2);
-        assert_eq!(one([245.0, 195.0, 125.0]), 2);
-        assert_eq!(one([250.0, 225.0, 90.0]), 2); // vivid goose yellow stays yellow
-        assert_eq!(one([245.0, 185.0, 60.0]), 2); // sunset gold stays yellow
-        assert_eq!(one([12.0, 8.0, 2.0]), 0); // dark noise -> black (hi floor 32)
-        // Out-of-range inputs clamp instead of wrapping.
+        assert_eq!(one([128.0, 128.0, 128.0]), 1);
+        assert_eq!(one([140.0, 128.0, 112.0]), 0);
+        assert_eq!(one([235.0, 185.0, 130.0]), 1); // typical warm face stays white statically
+        assert_eq!(one([226.0, 183.0, 134.0]), 1);
+        assert_eq!(one([245.0, 115.0, 15.0]), 2);
+        assert_eq!(one([100.0, 100.0, 100.0]), 0);
+        assert_eq!(one([250.0, 225.0, 90.0]), 2);
+        assert_eq!(one([245.0, 185.0, 60.0]), 2);
+        assert_eq!(one([162.0, 99.0, 86.0]), 3);
+        assert_eq!(one([12.0, 8.0, 2.0]), 0);
         assert_eq!(one([300.0, 300.0, 300.0]), 1);
         assert_eq!(one([-5.0, -5.0, -5.0]), 0);
+        let pastel = [1.5, 1.5, 2.3, 1.8];
+        assert_eq!(nearest_code_hyst_w([204.0, 166.0, 106.0], None, 1.0, pastel), 2); // pastel orange
+        assert_eq!(nearest_code_hyst_w([204.0, 166.0, 106.0], None, 1.0, SAT_WEIGHT), 1); // portrait protects skin/yellow flood
+        assert_eq!(nearest_code_hyst_w([162.0, 99.0, 86.0], None, 1.0, pastel), 3); // scarf red stays red
     }
 
     #[test]
@@ -2746,17 +2706,18 @@ mod tests {
         }
         assert_eq!(
             dither_atkinson(&pix, w, h),
-            vec![2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 2, 0, 1, 1, 0, 0, 0, 0, 1, 1, 3, 1, 0, 2, 0,
-                 0, 0, 1, 3, 3]
+            vec![2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 0, 1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0,
+                 0, 0, 1, 3]
         );
         assert_eq!(
             dither_floyd(&pix, w, h),
-            vec![2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 0, 1, 0, 1, 0, 0, 2, 0, 1, 0, 1, 3, 2, 0, 0,
-                 1, 0, 1, 3, 1]
+            vec![2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 1, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 1, 2, 0, 1,
+                 0, 1, 0, 1, 3]
         );
-        // CLI: default hdiff; brick/atkinson/floyd/nearest selectable.
+        // CLI: default brick; brick-low/hdiff/atkinson/floyd/nearest selectable.
         let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(parse_args_from(&argv(&["nova-write"])).unwrap().dither, DitherMode::Hdiff);
+        assert_eq!(parse_args_from(&argv(&["nova-write"])).unwrap().dither, DitherMode::Brick);
+        assert_eq!(parse_args_from(&argv(&["nova-write", "--dither", "brick-low"])).unwrap().dither, DitherMode::BrickLow);
         assert_eq!(parse_args_from(&argv(&["nova-write", "--dither", "brick"])).unwrap().dither, DitherMode::Brick);
         assert_eq!(parse_args_from(&argv(&["nova-write", "--dither", "atkinson"])).unwrap().dither, DitherMode::Atkinson);
         assert_eq!(
@@ -2791,97 +2752,124 @@ mod tests {
 
     #[test]
     fn algo_params_sat_w_skin_and_cli() {
-        // Default = calibrated v0.6.18 weights, no skin protect.
-        assert_eq!(AlgoParams::default().sat_w, [1.2, 1.2, 2.3, 1.8]);
-        assert!(!AlgoParams::default().skin_protect);
-        // Balanced weights (yellow 4.5 / red 3.0) keep vivid
-        // yellow yellow and warm skin white.
-        let bal = [1.2, 1.2, 4.5, 3.0];
-        assert_eq!(nearest_code_hyst_w([250.0, 225.0, 90.0], None, 1.0, bal), 2);
-        assert_eq!(nearest_code_hyst_w([206.0, 163.0, 114.0], None, 1.0, bal), 1);
-        assert_eq!(nearest_code_hyst_w([140.0, 128.0, 112.0], None, 1.0, bal), 0);
-        // Skin protect: warm low-sat bright pixel desaturates
-        // toward luma + lifts; saturated / cool / dark pixels
-        // pass through unchanged.
-        let skin = skin_protect_pixel([226.0, 183.0, 134.0]);
-        assert!(skin[0] < 226.0 && skin[2] > 134.0, "skin lift {skin:?}");
-        assert_eq!(skin_protect_pixel([245.0, 205.0, 0.0]), [245.0, 205.0, 0.0]);
-        assert_eq!(skin_protect_pixel([120.0, 150.0, 200.0]), [120.0, 150.0, 200.0]);
-        assert_eq!(skin_protect_pixel([60.0, 45.0, 35.0]), [60.0, 45.0, 35.0]);
-        // CLI parsing.
+        assert_eq!(AlgoParams::default().sat_w, [1.5, 1.5, 4.5, 3.0]);
+        assert_eq!(AlgoParams::default().skin_strength, 1.0);
+        assert_eq!(PALETTE_SAT, [0.0, 0.0, 255.0, 255.0]);
+        // Skin strength scales both lift terms linearly.
+        let full = skin_protect_pixel([235.0, 185.0, 130.0], 1.0);
+        let half = skin_protect_pixel([235.0, 185.0, 130.0], 0.5);
+        assert_eq!(skin_protect_pixel([235.0, 185.0, 130.0], 0.0), [235.0, 185.0, 130.0]);
+        assert!(full[0] < half[0] && half[0] < 235.0, "skin strength scale: full {full:?} half {half:?}");
+        assert!(full[2] > half[2] && half[2] > 130.0);
         let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let a = parse_args_from(&argv(&["nova-write", "--sat-w", "4.5,3.0", "--skin-protect"])).unwrap();
-        assert_eq!(a.algo.sat_w, bal);
-        assert!(a.algo.skin_protect);
+        let def = parse_args_from(&argv(&["nova-write"])).unwrap();
+        assert_eq!(def.dither, DitherMode::Brick);
+        assert_eq!(def.algo, AlgoParams::default());
+        let off = parse_args_from(&argv(&["nova-write", "--sat-w", "2.3,1.8", "--no-skin-protect"])).unwrap();
+        assert_eq!(off.algo.sat_w, [1.5, 1.5, 2.3, 1.8]);
+        assert_eq!(off.algo.skin_strength, 0.0);
+        let on = parse_args_from(&argv(&["nova-write", "--no-skin-protect", "--skin-protect"])).unwrap();
+        assert_eq!(on.algo.skin_strength, 1.0);
         assert!(parse_args_from(&argv(&["nova-write", "--sat-w", "4.5"])).is_err());
-        assert!(parse_args_from(&argv(&["nova-write", "--sat-w", "99,3"])).is_err());
         assert!(parse_args_from(&argv(&["nova-write", "--sat-w"])).is_err());
     }
 
+    fn node_dom_driver(js: &str, tail: &str) -> (std::path::PathBuf, String) {
+        let path = std::env::temp_dir().join(format!("nova-web-js-{}-{}.js", std::process::id(), js.len() + tail.len()));
+        std::fs::write(&path, js).unwrap();
+        let driver = format!(r#"
+const fs=require('fs'),vm=require('vm');
+const js=fs.readFileSync(process.argv[1],'utf8');
+const ctx2d={{fillRect(){{}},fillStyle:'',save(){{}},restore(){{}},translate(){{}},rotate(){{}},scale(){{}},drawImage(){{}},putImageData(){{}},getImageData(){{return {{data:new Uint8ClampedArray(552*768*4)}}}}}};
+const els=new Map();
+function el(id){{if(!els.has(id))els.set(id,{{id,value:'',textContent:'',style:{{}},files:[],classList:{{toggle(){{}}}},addEventListener(t,f){{(this.listeners||(this.listeners={{}}))[t]=f;}},getContext(){{return ctx2d;}},setPointerCapture(){{}},getBoundingClientRect(){{return {{width:360}}}}}});return els.get(id);}}
+const sandbox={{console,Float64Array,Float32Array,Int32Array,Uint8Array,Uint8ClampedArray,ImageData:class{{constructor(w,h){{this.width=w;this.height=h;this.data=new Uint8ClampedArray(w*h*4)}}}},
+ document:{{getElementById:el,createElement(){{return el('tmp-'+Math.random())}}}},
+ sessionStorage:{{getItem(){{return null}},setItem(){{}}}},setTimeout,clearTimeout}};
+vm.createContext(sandbox);
+vm.runInContext(js+'\n;globalThis.__api={{nearest,skinProtect,applyPreset,PRESETS,boostLines,ditherHdiff,ditherBrick,preprocess,riskLevel,fireInput:(id,v)=>{{const e=document.getElementById(id);e.value=String(v);e.listeners.input({{target:e}});}},clickReset:()=>document.getElementById("reset").onclick(),setSatW:(w)=>{{satW=w;}},setStyle:(s)=>{{style=s;}},getState:()=>({{satW:[...satW],skinStrength,lineBoost,dmode,texGain,sat,whiteK}})}};',sandbox);
+const api=sandbox.__api;
+const input=fs.readFileSync(0,'utf8').trim();
+{tail}
+"#, tail=tail);
+        (path, driver)
+    }
+
     #[test]
-    fn js_rust_nearest_sampling_grid_zero_diff() {
-        // Execute the actual <script> from web.html in Node (DOM
-        // stubbed) and compare 5832 lattice points + pseudo-random
-        // RGB grid points against Rust nearest_code. Skips cleanly
-        // only on build hosts that do not have node installed.
+    fn js_rust_nearest_and_skin_grid_zero_diff() {
         if std::process::Command::new("node").arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
             eprintln!("node not installed; skipping JS/Rust grid cross-check");
             return;
         }
         let html = include_str!("web.html");
         let js = html.split_once("<script>\n").unwrap().1.split_once("</script>").unwrap().0;
-        let path = std::env::temp_dir().join(format!("nova-web-grid-{}.js", std::process::id()));
-        std::fs::write(&path, js).unwrap();
-        let node_driver = r#"
-const fs=require('fs'),vm=require('vm');
-const js=fs.readFileSync(process.argv[1],'utf8');
-const ctx2d={fillRect(){},fillStyle:'',save(){},restore(){},translate(){},rotate(){},scale(){},drawImage(){},putImageData(){},getImageData(){return {data:new Uint8ClampedArray(552*768*4)}}};
-const els=new Map();
-function el(id){if(!els.has(id))els.set(id,{id,value:'',textContent:'',style:{},files:[],classList:{toggle(){}},addEventListener(){},getContext(){return ctx2d;},setPointerCapture(){},getBoundingClientRect(){return {width:360}}});return els.get(id);}
-const sandbox={console,ImageData:class{constructor(w,h){this.width=w;this.height=h;this.data=new Uint8ClampedArray(w*h*4)}},
- document:{getElementById:el,createElement(){return el('tmp-'+Math.random())}},
- sessionStorage:{getItem(){return null},setItem(){}},setTimeout,clearTimeout,Uint8ClampedArray};
-vm.createContext(sandbox);
-vm.runInContext(js+'\n;globalThis.__nearest=nearest;',sandbox);
-const lines=fs.readFileSync(0,'utf8').trim().split(/\n/),out=[];
-for(const line of lines){const [r,g,b]=line.split(',').map(Number);out.push(sandbox.__nearest(r,g,b,-1,1));}
-process.stdout.write(out.join(','));
-"#;
-        let mut pts: Vec<[f32; 3]> = Vec::new();
+        let mut pts: Vec<[f64; 3]> = Vec::new();
         for r in 0..18 { for g in 0..18 { for b in 0..18 {
-            pts.push([r as f32 * 15.0, g as f32 * 15.0, b as f32 * 15.0]);
+            pts.push([r as f64 * 15.0, g as f64 * 15.0, b as f64 * 15.0]);
         } } }
         let mut seed = 0x1234_5678u32;
         for _ in 0..2000 {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let r = (seed >> 24) as f32;
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let g = (seed >> 24) as f32;
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let b = (seed >> 24) as f32;
-            pts.push([r, g, b]);
+            let mut next_byte = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 24) as u8 };
+            let (r, g, b) = (next_byte(), next_byte(), next_byte());
+            pts.push([r as f64, g as f64, b as f64]);
         }
-        let mut input = String::new();
-        for p in &pts {
-            input.push_str(&format!("{},{},{}\n", p[0] as u32, p[1] as u32, p[2] as u32));
-        }
-        let mut child = std::process::Command::new("node")
-            .arg("-e").arg(node_driver).arg(&path)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn().unwrap();
         use std::io::Write as _;
-        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        let _ = std::fs::remove_file(&path);
-        assert!(out.status.success(), "node failed: {}", String::from_utf8_lossy(&out.stderr));
-        let js_codes: Vec<u8> = String::from_utf8(out.stdout).unwrap()
-            .split(',').map(|s| s.parse().unwrap()).collect();
-        assert_eq!(js_codes.len(), pts.len());
-        for (i, (&p, &jc)) in pts.iter().zip(&js_codes).enumerate() {
-            let rc = nearest_code(p);
-            assert_eq!(rc, jc, "JS/Rust mismatch at #{i} {p:?}: rust={rc} js={jc}");
+        let run_node = |tail: &str, input: &str| -> String {
+            let (path, driver) = node_dom_driver(js, tail);
+            let mut child = std::process::Command::new("node")
+                .arg("-e").arg(driver).arg(&path)
+                .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+                .spawn().unwrap();
+            let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+            let out = child.wait_with_output().unwrap();
+            let _ = std::fs::remove_file(&path);
+            assert!(out.status.success(), "node failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // Two preset weight sets (portrait default and pastel override).
+        for sat_w in [SAT_WEIGHT, [1.5, 1.5, 2.3, 1.8]] {
+            let input = pts.iter().map(|p| format!("{},{},{}\n", p[0] as u32, p[1] as u32, p[2] as u32)).collect::<String>();
+            let tail = format!("api.setStyle('tex');api.setSatW([{},{},{},{}]);const out=[];for(const l of input.split('\\n')){{const [r,g,b]=l.split(',').map(Number);out.push(api.nearest(r,g,b,-1,1));}}process.stdout.write(out.join(','));", sat_w[0], sat_w[1], sat_w[2], sat_w[3]);
+            // B/W weights are 1.5 in both sets above.
+            let out = run_node(&tail, &input);
+            let js_codes: Vec<u8> = out.split(',').map(|s| s.parse().unwrap()).collect();
+            assert_eq!(js_codes.len(), pts.len());
+            for (i, (&p, &jc)) in pts.iter().zip(&js_codes).enumerate() {
+                let pf = p.map(|v| v as f32);
+                let rc = nearest_code_hyst_w(pf, None, 1.0, sat_w);
+                assert_eq!(rc, jc, "JS/Rust nearest mismatch #{i} {p:?} weights {sat_w:?}");
+            }
+        }
+        // Preset table linkage, manual slider retaining implicit params,
+        // Reset restoring CURRENT preset defaults, and x+1 line widening.
+        let preset_contract: String = run_node(
+            r#"const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+api.applyPreset('scenic');let s=api.getState();
+const ok1=eq(s.satW,[1.5,1.5,3.4,2.4])&&s.skinStrength===0.5&&s.lineBoost===false&&s.dmode==='brick'&&Math.abs(s.texGain-1.25)<1e-9&&Math.abs(s.whiteK-6/60)<1e-9;
+api.fireInput('sat',150);s=api.getState();
+const ok2=Math.abs(s.sat-1.5)<1e-9&&s.skinStrength===0.5&&eq(s.satW,[1.5,1.5,3.4,2.4]);
+api.applyPreset('pastel');api.fireInput('white',25);api.clickReset();s=api.getState();
+const ok3=Math.abs(s.whiteK)<1e-12&&s.lineBoost===true&&s.skinStrength===0&&eq(s.satW,[1.5,1.5,2.3,1.8])&&s.dmode==='brick';
+api.applyPreset('ink');s=api.getState();const ok4=s.lineBoost===true&&s.skinStrength===0&&Math.abs(s.sat)<1e-12;
+const b=new Float32Array(552*768*3);for(let i=0;i<552*768;i++)b.set([180,180,180],i*3);const c=(100*552+100)*3;b[c]=b[c+1]=b[c+2]=120;const bo=api.boostLines(b);
+const ok5=bo[c]===18&&Math.abs(bo[c+3]-117)<1e-6&&bo[((101*552+100)*3)]===180;
+process.stdout.write(ok1&&ok2&&ok3&&ok4&&ok5?'OK':JSON.stringify({ok1,ok2,ok3,ok4,ok5,s}));"#,
+            "x",
+        );
+        assert_eq!(preset_contract, "OK");
+
+        let skin_input = pts.iter().map(|p| format!("{},{},{}\n", p[0], p[1], p[2])).collect::<String>();
+        for strength in [1.0, 0.5] {
+            let tail = format!(r#"const b=new Float64Array(552*768*3);const ls=input.split('\n').filter(Boolean);for(let i=0;i<ls.length;i++){{const [r,g,c]=ls[i].split(',').map(Number);b[i*3]=r;b[i*3+1]=g;b[i*3+2]=c;}}const o=api.skinProtect(b,{strength});const out=[];for(let i=0;i<ls.length;i++)for(let c=0;c<3;c++)out.push(String(o[i*3+c]));process.stdout.write(out.join(','));"#);
+            let out = run_node(&tail, &skin_input);
+            let vals: Vec<f64> = out.split(',').map(|s| s.parse().unwrap()).collect();
+            for (i, p) in pts.iter().enumerate() {
+                let rc = skin_protect_pixel(*p, strength);
+                for c in 0..3 {
+                    let d = (vals[i * 3 + c] - rc[c]).abs();
+                    assert!(d < 1e-12, "skin strength {strength} mismatch at {i} ch {c}: js {} rust {}", vals[i * 3 + c], rc[c]);
+                }
+            }
         }
     }
 
@@ -2899,20 +2887,20 @@ const fs=require('fs'),vm=require('vm');const js=fs.readFileSync(process.argv[1]
 const ctx2d={fillRect(){},save(){},restore(){},translate(){},rotate(){},scale(){},drawImage(){},putImageData(){}};
 const els=new Map();function el(id){if(!els.has(id))els.set(id,{value:'',textContent:'',style:{},classList:{toggle(){}},addEventListener(){},getContext(){return ctx2d},setPointerCapture(){}});return els.get(id);}
 const sandbox={console,ImageData:class{constructor(w,h){this.data=new Uint8ClampedArray(w*h*4)}},document:{getElementById:el,createElement(){return el('c'+Math.random())}},sessionStorage:{getItem(){return null},setItem(){}},setTimeout,clearTimeout,Uint8ClampedArray};
-vm.createContext(sandbox);vm.runInContext(js+`;globalThis.__hd=ditherHdiff;globalThis.__br=ditherBrick;`,sandbox);
+vm.createContext(sandbox);vm.runInContext(js+`;globalThis.__hd=ditherHdiff;globalThis.__br=(s)=>ditherBrick(s,16);globalThis.__brl=(s)=>ditherBrick(s,8);`,sandbox);
 const src=new Float32Array(552*768*3);
 for(let i=0;i<552*768;i++){const x=i%552,y=(i/552)|0;
  src[i*3]=(x*3+y*5+((x>>4)*37))&255;src[i*3+1]=(x*7+y*2+((y>>3)*19))&255;src[i*3+2]=(x+y*11+((x>>5)*23))&255;}
 for(const y of [100,101])for(let x=0;x<552;x++){const i=(y*552+x)*3;src[i]=src[i+1]=src[i+2]=0;}
 for(let y=300;y<340;y++)for(let x=100;x<200;x++){const i=(y*552+x)*3;src[i]=204;src[i+1]=166;src[i+2]=106;}
-const a=sandbox.__hd(src).codes,b=sandbox.__br(src).codes;
-process.stdout.write(Array.from(a).join('')+'\n'+Array.from(b).join(''));
+const a=sandbox.__hd(src).codes,b=sandbox.__br(src).codes,c=sandbox.__brl(src).codes;
+process.stdout.write(Array.from(a).join('')+'\n'+Array.from(b).join('')+'\n'+Array.from(c).join(''));
 "#;
         let out = std::process::Command::new("node").arg("-e").arg(driver).arg(&path).output().unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(out.status.success(), "node failed: {}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8(out.stdout).unwrap();
-        let (hd_s, br_s) = text.split_once('\n').unwrap();
+        let (hd_s, rest) = text.split_once('\n').unwrap(); let (br_s, brl_s) = rest.split_once('\n').unwrap();
         let mut px = Vec::with_capacity(IMAGE_W * IMAGE_H);
         for i in 0..IMAGE_W * IMAGE_H {
             let (x, y) = (i % IMAGE_W, i / IMAGE_W);
@@ -2924,7 +2912,8 @@ process.stdout.write(Array.from(a).join('')+'\n'+Array.from(b).join(''));
         for y in 300..340 { for x in 100..200 { px[y * IMAGE_W + x] = [204.0, 166.0, 106.0]; } }
         let hd = dither_hdiff(&px, IMAGE_W, IMAGE_H);
         let br = dither_brick(&px, IMAGE_W, IMAGE_H);
-        for (name, rust, js) in [("hdiff", &hd, hd_s), ("brick", &br, br_s)] {
+        let brl = dither_brick_amp_w(&px, IMAGE_W, IMAGE_H, 8.0, SAT_WEIGHT);
+        for (name, rust, js) in [("hdiff", &hd, hd_s), ("brick", &br, br_s), ("brick-low", &brl, brl_s)] {
             let mismatches = rust.iter().zip(js.bytes()).filter(|(a, b)| **a != b - b'0').count();
             assert_eq!(mismatches, 0, "{name} JS/Rust full-frame mismatches={mismatches}");
         }

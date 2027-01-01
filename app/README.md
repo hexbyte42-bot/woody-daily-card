@@ -6,10 +6,74 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.10**, nova-write **v0.6.18**.
+Current versions: nova-case-app **v0.14.11**, nova-write **v0.6.19**.
 Detailed per-version notes: see `README-app.md`.
 
-## Finalized colour, dither and power-risk spec — v0.14.10 / nova-write v0.6.18
+## Brick default + preset-scoped colour protection — v0.14.11 / nova-write v0.6.19
+
+v0.14.11 / nova-write v0.6.19 (2027-01-01) fixes the v0.14.10
+regression where global low yellow/red penalty (`2.3/1.8`) plus
+`hdiff` caused warm faces to turn yellow and sky gradients to stripe.
+All hardware/safety invariants remain unchanged: APDU whitelist
+`{D1,D8,DE,D3,D4,20 PIN}` (never DA/DB), PIN once and never auto-retry
+PIN/D3/D4, `D4 0x00` default never retried as `0x80`, never power Cap
+off on exit/panic (keep GPIO26 and ext_5v_out enabled for shared SPI0
+ST7789 INVON), `SUP_3V=0`, no AAT sequence, unprivileged `pi` with
+declarative udev/tmpfiles + systemd oneshot. v0.14.5 stays withdrawn.
+
+- **Default dither = `brick` (1×4 vertical bricks, ±16)** on Web and
+  in `nova-write`. No flat-area mixed-mode switching. `brick-low`
+  (`--dither brick-low`, ±8) is the extreme-density fallback; `hdiff`
+  moves to the Web drawer/advanced CLI with retuned kernel
+  `.48/.22/.05` and `hyst=0.76` at source `edgeDiff<80`.
+- **Four topic presets**, all with preset-carried `satW` and
+  `skinStrength` (manual sliders preserve implicit parameters;
+  Reset restores the current preset's complete defaults):
+
+  | Preset | Use | texGain / sat / white | skinStrength | lineBoost | satW (B/W,Y,R) |
+  | --- | --- | --- | --- | --- | --- |
+  | 人像/自然 (default) | portraits, anime people | 1.15 / 80% / 10 | 1.0 | off | 1.5,1.5,4.5,3.0 |
+  | 风景/鲜艳 | scenery, vivid art | 1.25 / 100% / 6 | 0.5 | off | 1.5,1.5,3.4,2.4 |
+  | 手绘/淡彩 | watercolour, pencil art | 1.15 / 145% / 0 | 0.0 | on + x+1 0.65× | 1.5,1.5,2.3,1.8 |
+  | 水墨 | B/W line/text | 1.20 / 0% / 0 | 0.0 | on + x+1 0.65× | B/W only |
+
+- **Palette/skin division**: `PALETTE_SAT=[0,0,255,255]`, B/W weight
+  1.5; `AlgoParams::default()` = yellow/red `4.5,3.0`, `skin_strength=1.0`
+  matching 人像/自然. CLI flags `--skin-protect` (1.0), `--no-skin-protect`
+  (0.0), `--sat-w Y,R` remain explicit overrides.
+- **Tighter risk tiers** (JS/Rust/GUI same; 64-row window, integer sums):
+  OK `peak<=14%, edge<=22%, vAdj<=14%`; WARN above those (hint only);
+  HIGH `peak>20%, edge>28%, vAdj>18%` (device confirm). Non-white
+  still never warns. Web status offers `切竖砖稳刷` (from hdiff) or
+  low-perturbation brick `±8` (from brick ±16) when over budget.
+- **Fixes**: restored committed `app/src/buzz_card.bin` and
+  `include_bytes!` (real Buzz card frame converted from tracked
+  `cards/2026-12-23.png`; original v0.5.0 PNG/bin is absent from all
+  git objects and device backups, so this is a genuine Buzz card but
+  not byte-identical to the lost v0.5.0 asset; binary is now committed
+  so clean checkouts never fall back to a placeholder); Home precheck chip compact
+  `pk..% ..p TAG` + `fit_end(94)`; D4 progress gated by `tot==0` so
+  pass events never flash `REFRESH 1s` or draw a full pass bar;
+  Preview header `DITHERED`/`NEAREST` + status right-aligned at x=310;
+  token-based `parse_stats` (`vadj=` cannot match `peak_vadj=`);
+  integer `peak_vadj()` window sums; `boostLines` x+1 `0.65×` widening.
+- **Offline tests** on `test-photos/` (actual `web.html` in Node with
+  pre-cropped 552×768 raster): 晚霞 natural+brick `vAdj 6.37%`,
+  `peak 10.97%`, OK (hdiff reference peaks `15.01%` and trips risk);
+  绵羊 pastel+brick `vAdj 5.75%`, `peak 10.33%`, yellow `2.1%`, red
+  `0.7%` (natural+brick yellow/red 0% as expected); 真人近景
+  natural+brick yellow `0.0%` (no global yellow skin flood), all
+  three presets/preview frames generated for device A/B.
+
+**Real-device runs on pi@192.168.1.25 (2027-01-01, D4 byte4=0x00, precharge 30s, hold35; exact Web PNGs written with `--nearest`):**
+- **晚霞 人像/自然 + brick (±16)**: `vAdj 6.37%`, `hAdj 12.40%`, `peak 10.97%`, `edge 18.77%`, 224 D3 pk -> **`D4 SW=68CA`** ~2.45s after first WTX; 3s discharge hold, no auto retry. This contradicts the proposed OK edge gate: the frame was green under `edge<=22%` yet failed power check, so status never offered `brick-low`.
+- **晚霞 人像/自然 + manual `brick-low` (±8) A/B**: `vAdj 5.51%`, `hAdj 9.21%`, `peak 9.85%`, `edge 14.72%`, 215 pk -> **`D4 SW=9000`** (~17s refresh + 5s hold). User photo `PXL_20270101_110018508.jpg` shows white-based face, yellow-orange garment, dark hair and no vertical streaks. For this horizontal-transition-rich frame `brick-low` (edge 14.72% vs 18.77%) is what made it pass. Follow-up policy choice: either preset 人像/自然 defaults to `brick-low`, or tighten the OK edge gate below ~15% for brick ±16 so WARN surfaces the `±8` button. Requested 14/22/14 and 20/28/18 table thresholds were kept unmodified in code.
+- **绵羊 手绘/淡彩 + brick (±16, lineBoost + x+1)**: `vAdj 5.75%`, `peak 10.33%`, yellow `2.1%` / red `0.7%` -> **`D4 SW=9000`** (D4 SW at 54.31s, +5s hold). User photo `PXL_20270101_105752252.MP.jpg` confirms `2027`, sheep and person outlines clear, fruit/flame accents present, scarf warm orange-red (red reads softer/oranger on panel).
+- **真人近景 人像/自然 + brick (±16)**: `vAdj 2.42%`, `hAdj 3.96%`, `peak 7.23%`, non-white `75.8%` (black `74.1%`, yellow `0%`) -> **`D4 SW=9000`** (D4 SW at 51.71s, +5s hold). User photo `PXL_20270101_105844910.jpg` confirms clean skin/shirt white base and predominantly black dark regions. Non-white 75.8% passing again proves non-white alone is not the bottleneck.
+- D4 event logs verified `cur=1 tot=1` (pass) then `cur=0 tot=0` (WTX seconds); v0.14.11 `tot==0` gate maps to `REFRESH D4` -> `REFRESH 0s` -> `REFRESH 1s` with no fake 1s flash. Installed device binaries match local cross-build SHA-256; GUI restarted cleanly on v0.14.11 and candidate frames are saved in `/home/pi/nova-images/`.
+- Optional `--precharge-seconds 15` on `web-bench-yr-vadj16.png` was **not** run because a default-preset sunset frame had already failed once and this is a separate power-margin variable; default precharge stays 30s.
+
+## Historical: Finalized colour, dither and power-risk spec — v0.14.10 / nova-write v0.6.18
 
 v0.14.10 / nova-write v0.6.18 (2027-01-01) supersedes the v0.14.9
 scene-preset and vAdj-only defaults while keeping every safety and
@@ -276,8 +340,8 @@ a bigger-antenna writer (dock) or a teardown direct-drive.
 - `src/bin/nova-write.rs` — NFC writer: private wake, D1/D8/DE/D3/D4
   APDUs (whitelist; never DA/DB — the case's factory driver is kept),
   LZO1X image transfer, silent-sleep field hold during refresh.
-  `--image` converts PNG/JPEG (`hdiff` dither by default,
-  `--dither brick`, or `--nearest` for hard palette mapping), `--scan` coupling meter,
+  `--image` converts PNG/JPEG (`brick` dither by default,
+  `--dither brick-low`/`hdiff`, or `--nearest` for hard palette mapping), `--scan` coupling meter,
   `--preview` exports the exact frame that would be written.
 - `src/main.rs` — stage-0 read-only probe (nova-probe).
 - `src/{chip,regs,hw,ext,lzo,font}.rs` — ST25R3916 driver, Cap power/
