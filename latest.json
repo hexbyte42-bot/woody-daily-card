@@ -1,24 +1,24 @@
 {
-  "date": "2026-12-31",
+  "date": "2027-01-01",
   "text": [
-    "週四多雲，最高十二度。",
-    "夜裡降到零度，風會變大。",
-    "今年最後一天，",
-    "吃好晚飯，我們明年見。"
+    "元旦放晴，最高五度。",
+    "北風很冷，出門穿厚一點。",
+    "新的一年第一天，",
+    "先睡個好覺，再慢慢開始。"
   ],
   "motif": "fireworks",
-  "weather": "cloudy",
-  "festival": "跨年",
+  "weather": "sunny",
+  "festival": "元旦",
   "seal": {
-    "dx": 8.4,
-    "dy": 0.9,
-    "angle": -2.22
+    "dx": -3.1,
+    "dy": -1.4,
+    "angle": -1.11
   },
-  "white_pct": 91.384,
-  "black_pct": 2.277,
-  "red_pct": 2.758,
+  "white_pct": 91.534,
+  "black_pct": 2.11,
+  "red_pct": 2.847,
   "yellow_pct": 1.122,
-  "non_white_pct": 8.616,
-  "non_palette_pct": 2.459,
-  "image": "cards/2026-12-31.png"
+  "non_white_pct": 8.466,
+  "non_palette_pct": 2.387,
+  "image": "cards/2027-01-01.png"
 }
