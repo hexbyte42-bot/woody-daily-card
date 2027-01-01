@@ -1,3 +1,6 @@
 __pycache__/
 app/target/
 *.deb
+*.deb.sha256
+*.log
+test-photos/
