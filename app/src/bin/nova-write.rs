@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.14 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.15 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //! v0.6.12: AAT init sequence removed (AAT_A/AAT_B NC on Cap,
@@ -12,6 +12,14 @@
 //! 0x2C) now logged after init / after wake / after re-running
 //! CMD_ADJUST_REGULATORS with the case coupled (scan + write).
 //! APDU whitelist / PIN path unchanged.
+//! v0.6.15 (Gemini review): S(WTX) timeout no longer re-multiplies
+//! WTXM in continue_chain; wait_interrupt polls with a short sleep;
+//! continuous chroma penalty (1.3*(s_px-s_pal)^2) replaces the
+//! max-min<28 low-saturation lock; serpentine error diffusion with
+//! per-channel error clamp [-64,64] and blue error halved, plus a
+//! damped (0.80) Floyd-Steinberg mode (--dither floyd, Atkinson
+//! stays default, --nearest unchanged); @EVT scan lines carry the
+//! AGC gain register (gain=<decimal raw>, 0 = no answer).
 //! v0.6.10 (Neno review): low-saturation lock in nearest_code
 //! (max-min<28 matches B/W only; neutral grey was yellow under
 //! redmean and fed yellow stripes); blocking D4 byte4=0x00 gets
@@ -62,7 +70,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.14";
+const VERSION: &str = "0.6.15";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -189,6 +197,16 @@ fn parse_ats(ats: &[u8]) -> Option<Ats> {
 
 fn fwt_ms(fwi: u8) -> u64 {
     (0.3021 * (1u64 << fwi.min(14)) as f64).ceil() as u64
+}
+
+/// Host wait for the frame after an S(WTX): FWT (floored at
+/// 200 ms) scaled by WTXM, plus 100 ms slack. Always computed
+/// from the base FWT, never from an already WTX-scaled timeout:
+/// continue_chain used to multiply its (already scaled) timeout
+/// argument by WTXM again, squaring the wait on chained WTX
+/// (v0.6.15 fix).
+fn wtx_timeout_ms(fwt_ms: u64, wtxm: u8) -> u64 {
+    fwt_ms.max(200) * wtxm.max(1) as u64 + 100
 }
 
 /// APDU INS whitelist. DA/DB (driver overwrite) deliberately absent.
@@ -323,7 +341,7 @@ impl IsoDep {
                 0xC2 => return Err(format!("{label}: R(NAK) PCB=0x{rpcb:02X}")),
                 0xE2 => { // S(WTX): PCB 0xF2 masked with 0xE2
                     let wtxm = data.get(1).copied().unwrap_or(1).max(1);
-                    timeout = (self.fwt_ms.max(200) * wtxm as u64) + 100;
+                    timeout = wtx_timeout_ms(self.fwt_ms, wtxm);
                     self.wtx_heartbeat(log);
                     log.line(&format!("  {label}: S(WTX) WTXM={wtxm}, timeout now {timeout} ms; echoing"));
                     let ex2 = chip.transceive(&[0xF2, wtxm], timeout);
@@ -365,7 +383,10 @@ impl IsoDep {
             if rpcb & 0xE2 == 0xE2 {
                 self.wtx_heartbeat(log);
                 let wtxm = frame.get(1).copied().unwrap_or(1).max(1);
-                let ex = chip.transceive(&[0xF2, wtxm], timeout * wtxm as u64);
+                // `timeout` here may already be WTX-scaled (entered
+                // via apdu()'s S(WTX) branch); recompute from the
+                // base FWT so WTXM is applied exactly once.
+                let ex = chip.transceive(&[0xF2, wtxm], wtx_timeout_ms(self.fwt_ms, wtxm));
                 let irq = ex.irq;
                 frame = ex
                     .data
@@ -482,20 +503,41 @@ fn ratio_warning(ratio: f64) -> Option<&'static str> {
 // as red, filling portraits with red speckle and raising flip
 // density (2026-12-28 portrait, score 18/26, protocol perfect,
 // passes 2, still faded/striped; red was 42747 px). Redmean moves
-// that energy to yellow/white. Low-saturation lock (v0.6.10, Neno review): under redmean a
-// neutral grey (128,128,128) sits nearer yellow than black/white,
-// so grey sky/cloud/shadow areas filled with yellow speckle and
-// fed the yellow vertical stripes. Pixels with max-min < 28 now
-// compare only black/white; yellow/red need real chroma. Same
-// rule in web.html nearest().
-// Atkinson error diffusion runs in RGB and spreads only 6/8 of
-// the error, which keeps flip density (and thus refresh current)
-// down vs Floyd-Steinberg — a power requirement, not just quality.
+// that energy to yellow/white.
+// Continuous chroma penalty (v0.6.15, Gemini review) replaces the
+// v0.6.10 hard low-saturation lock (max-min<28 -> black/white
+// only): distance += 1.3 * (s_px - s_pal)^2 with s = max-min and
+// PALETTE_CHROMA = [0, 0, 245, 200] (black/white/yellow/red).
+// Neutral greys still cannot reach yellow/red (their chroma gap
+// costs ~1.3*245^2), but the transition is now gradual instead
+// of a cliff at spread 28, and pale skin (s~60) lands on white
+// first instead of snapping to yellow. Same formula in web.html
+// nearest() (its ink style still restricts to black/white there).
+//
+// Error diffusion (Atkinson default, damped Floyd-Steinberg via
+// --dither floyd) runs serpentine (alternate rows scan
+// right-to-left with the kernel mirrored in x), spreads the
+// per-channel error clamped to [-64, 64] (so one saturated pixel
+// cannot shove its neighbours across the palette), and halves
+// the blue-channel error before spreading (the palette has no
+// blue; full blue error only manufactures yellow/red speckle).
+// Definition, identical in web.html dither(): err_c =
+// clamp(old_c - pal_c, -64, 64) per channel, then err_blue *= 0.5,
+// then each neighbour gains err * kernel_weight. Atkinson weights
+// are 1/8 to 6 neighbours (spreads 6/8 of the error, keeping flip
+// density -- and thus refresh current -- down vs Floyd-Steinberg:
+// a power requirement, not just quality); Floyd-Steinberg weights
+// are the classic 7/16, 3/16, 5/16, 1/16 scaled by 0.80 damping
+// (spreads 80% of the clamped error).
 // --nearest (v0.6.3) skips diffusion entirely: each pixel maps to
-// its redmean-nearest palette colour, so flat-colour artwork (the
-// daily card) stays flat — no halftone speckle in solid areas and
-// typically fewer D3 packets — at the cost of banding on photos.
+// its nearest palette colour, so flat-colour artwork (the daily
+// card, web-uploaded images) stays flat -- no halftone speckle in
+// solid areas and typically fewer D3 packets -- at the cost of
+// banding on photos.
 const PALETTE_RGB: [[u8; 3]; 4] = [[0, 0, 0], [255, 255, 255], [245, 205, 0], [200, 0, 0]];
+/// Palette chroma (max-min per colour, code order B/W/Y/R).
+const PALETTE_CHROMA: [f32; 4] = [0.0, 0.0, 245.0, 200.0];
+const CHROMA_PENALTY: f32 = 1.3;
 
 /// Redmean distance (squared): R/B weights depend on the mean red
 /// level, G weight fixed at 4. Same formula in web.html nearest().
@@ -510,12 +552,12 @@ fn redmean_dist(rgb: [f32; 3], pal: [u8; 3]) -> f32 {
 fn nearest_code(rgb: [f32; 3]) -> u8 {
     let hi = rgb[0].max(rgb[1]).max(rgb[2]);
     let lo = rgb[0].min(rgb[1]).min(rgb[2]);
-    // Low-saturation lock: near-neutral pixels only match B/W.
-    let n = if hi - lo < 28.0 { 2 } else { 4 };
+    let s_px = hi - lo;
     let mut best = 0u8;
     let mut best_d = f32::INFINITY;
-    for (i, p) in PALETTE_RGB.iter().enumerate().take(n) {
-        let d = redmean_dist(rgb, *p);
+    for (i, p) in PALETTE_RGB.iter().enumerate() {
+        let ds = s_px - PALETTE_CHROMA[i];
+        let d = redmean_dist(rgb, *p) + CHROMA_PENALTY * ds * ds;
         if d < best_d {
             best_d = d;
             best = i as u8;
@@ -524,34 +566,83 @@ fn nearest_code(rgb: [f32; 3]) -> u8 {
     best
 }
 
-/// Atkinson dither an RGB buffer (row-major, values 0..=255) to
-/// palette codes (row-major). Kernel (each err/8):
+/// How --image pixels map to palette codes. Atkinson is the
+/// default; Nearest is the flat-artwork path (--nearest, also
+/// what the GUI uses for web-uploaded images).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DitherMode {
+    Atkinson,
+    Floyd,
+    Nearest,
+}
+
+impl DitherMode {
+    fn label(self) -> &'static str {
+        match self {
+            DitherMode::Atkinson => "Atkinson",
+            DitherMode::Floyd => "Floyd-Steinberg (damped 0.80)",
+            DitherMode::Nearest => "nearest, no dither",
+        }
+    }
+}
+
+/// Serpentine error diffusion of an RGB buffer (row-major, values
+/// 0..=255) to palette codes (row-major). Kernels (dx, dy, weight)
+/// for a left-to-right row; right-to-left rows mirror dx:
+/// Atkinson (weight 1/8 each):
 ///        X  1  2
 ///     -1 0  1        (row below)
 ///        0               (two rows below)
-fn dither_atkinson(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
+/// Floyd-Steinberg damped 0.80: (1,0)=7/16*0.8, (-1,1)=3/16*0.8,
+/// (0,1)=5/16*0.8, (1,1)=1/16*0.8.
+/// Error per channel is clamped to [-64, 64] and the blue error
+/// halved before spreading (see the palette comment above).
+fn dither_diffusion(pixels: &[[f32; 3]], w: usize, h: usize, mode: DitherMode) -> Vec<u8> {
     assert_eq!(pixels.len(), w * h);
+    assert!(mode != DitherMode::Nearest, "nearest has no diffusion");
+    const ATKINSON: [(isize, isize, f32); 6] = [
+        (1, 0, 0.125),
+        (2, 0, 0.125),
+        (-1, 1, 0.125),
+        (0, 1, 0.125),
+        (1, 1, 0.125),
+        (0, 2, 0.125),
+    ];
+    const FLOYD: [(isize, isize, f32); 4] = [
+        (1, 0, 7.0 / 16.0 * 0.80),
+        (-1, 1, 3.0 / 16.0 * 0.80),
+        (0, 1, 5.0 / 16.0 * 0.80),
+        (1, 1, 1.0 / 16.0 * 0.80),
+    ];
+    let kernel: &[(isize, isize, f32)] = match mode {
+        DitherMode::Atkinson => &ATKINSON,
+        DitherMode::Floyd => &FLOYD,
+        DitherMode::Nearest => unreachable!(),
+    };
     let mut buf: Vec<[f32; 3]> = pixels.to_vec();
     let mut codes = vec![0u8; w * h];
-    const KERNEL: [(isize, isize); 6] = [(1, 0), (2, 0), (-1, 1), (0, 1), (1, 1), (0, 2)];
     for y in 0..h {
-        for x in 0..w {
+        // Serpentine: odd rows scan right-to-left, kernel mirrored.
+        let dir: isize = if y % 2 == 0 { 1 } else { -1 };
+        for xi in 0..w {
+            let x = if dir > 0 { xi } else { w - 1 - xi };
             let idx = y * w + x;
             let old = buf[idx].map(|c| c.clamp(0.0, 255.0));
             let code = nearest_code(old);
             codes[idx] = code;
             let pal = PALETTE_RGB[code as usize];
-            let err = [
-                (old[0] - pal[0] as f32) / 8.0,
-                (old[1] - pal[1] as f32) / 8.0,
-                (old[2] - pal[2] as f32) / 8.0,
+            let mut err = [
+                (old[0] - pal[0] as f32).clamp(-64.0, 64.0),
+                (old[1] - pal[1] as f32).clamp(-64.0, 64.0),
+                (old[2] - pal[2] as f32).clamp(-64.0, 64.0),
             ];
-            for (dx, dy) in KERNEL {
-                let (nx, ny) = (x as isize + dx, y as isize + dy);
+            err[2] *= 0.5; // blue softening: palette has no blue
+            for &(dx, dy, weight) in kernel {
+                let (nx, ny) = (x as isize + dx * dir, y as isize + dy);
                 if nx >= 0 && (nx as usize) < w && ny >= 0 && (ny as usize) < h {
                     let n = &mut buf[ny as usize * w + nx as usize];
                     for c in 0..3 {
-                        n[c] += err[c];
+                        n[c] += err[c] * weight;
                     }
                 }
             }
@@ -560,8 +651,16 @@ fn dither_atkinson(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
     codes
 }
 
+fn dither_atkinson(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
+    dither_diffusion(pixels, w, h, DitherMode::Atkinson)
+}
+
+fn dither_floyd(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
+    dither_diffusion(pixels, w, h, DitherMode::Floyd)
+}
+
 /// No-dither mapping (--nearest): each pixel independently to its
-/// Redmean-nearest palette code. Solid areas stay a single code
+/// nearest palette code. Solid areas stay a single code
 /// (zero speckle); intermediate colours snap to the nearest of the
 /// four, with no error carried to neighbours.
 fn map_nearest(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
@@ -632,9 +731,9 @@ struct ConvertedImage {
 
 /// Decode PNG/JPEG (EXIF orientation applied, alpha composited over
 /// white), center-crop to panel aspect, resize to 552x768 (Lanczos3),
-/// map to the four colours (Atkinson dither, or redmean nearest with
-/// no diffusion when `nearest`), pack the A1 frame.
-fn convert_image_file(path: &str, nearest: bool) -> Result<ConvertedImage, String> {
+/// map to the four colours per `mode` (Atkinson default, damped
+/// Floyd-Steinberg, or nearest with no diffusion), pack the frame.
+fn convert_image_file(path: &str, mode: DitherMode) -> Result<ConvertedImage, String> {
     use image::{DynamicImage, ImageDecoder, ImageReader};
     let reader = ImageReader::open(path)
         .map_err(|e| format!("cannot open --image {path}: {e}"))?
@@ -676,10 +775,11 @@ fn convert_image_file(path: &str, nearest: bool) -> Result<ConvertedImage, Strin
             px[2] as f32 * a + 255.0 * (1.0 - a),
         ]);
     }
-    let codes = if nearest {
-        map_nearest(&pixels, IMAGE_W, IMAGE_H)
-    } else {
-        dither_atkinson(&pixels, IMAGE_W, IMAGE_H)
+    let codes = match mode {
+        DitherMode::Nearest => map_nearest(&pixels, IMAGE_W, IMAGE_H),
+        DitherMode::Atkinson | DitherMode::Floyd => {
+            dither_diffusion(&pixels, IMAGE_W, IMAGE_H, mode)
+        }
     };
     let packed = pack_codes(&codes);
     Ok(ConvertedImage { src_w, src_h, codes, packed })
@@ -724,7 +824,7 @@ struct Args {
     tx_driver: Option<u8>,
     image: Option<String>,
     preview: Option<String>,
-    nearest: bool,
+    dither: DitherMode,
     events: bool,
     pre_flush: bool, // all-white D3+D4+hold before target (v0.6.9)
 }
@@ -751,7 +851,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
         tx_driver: None,
         image: None,
         preview: None,
-        nearest: false,
+        dither: DitherMode::Atkinson,
         events: false,
         pre_flush: false,
     };
@@ -770,7 +870,19 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
                 a.log_path = argv.get(i).cloned();
             }
             "--write-test" => a.write_test = true,
-            "--nearest" => a.nearest = true,
+            "--nearest" => a.dither = DitherMode::Nearest,
+            "--dither" => {
+                i += 1;
+                match argv.get(i).map(|s| s.as_str()) {
+                    Some("atkinson") => a.dither = DitherMode::Atkinson,
+                    Some("floyd") => a.dither = DitherMode::Floyd,
+                    Some("nearest") => a.dither = DitherMode::Nearest,
+                    other => {
+                        eprintln!("bad --dither value: {other:?} (atkinson|floyd|nearest)");
+                        return Err(2);
+                    }
+                }
+            }
             "--pre-flush" => a.pre_flush = true,
             "--events" => a.events = true,
             "--scan" => a.scan = true,
@@ -844,7 +956,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
             "--help" | "-h" => {
                 println!(
                     "nova-write v{VERSION} — write an image to the Huawei Nova e-ink case via Cap ST25R3916\n\
-                     usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--nearest] [--preview OUT.png]\n\
+                     usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--dither atkinson|floyd|nearest] [--nearest] [--preview OUT.png]\n\
                      \x20      [--precharge-seconds 30] [--hold sleep|feed|sparse] [--hold-seconds 20] [--passes 1] [--pre-flush]\n\
                      \x20      [--d4-byte 80] [--tx-driver D0] [--spi /dev/spidev0.2] [--no-power] [--log PATH] [--events]\n\
                      \n\
@@ -854,9 +966,14 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
                      \n\
                      --image PATH: PNG/JPEG, center-cropped to 552x768 aspect, Atkinson-dithered to\n\
                      \x20 black(0,0,0)/white(255,255,255)/yellow(245,205,0)/red(200,0,0) (redmean nearest).\n\
-                     --nearest: no dithering — each pixel maps to its redmean-nearest palette colour.\n\
-                     \x20 For flat-colour artwork (daily card): solid areas stay solid, no speckle,\n\
-                     \x20 typically fewer D3 packets. Photos band; default Atkinson stays better there.\n\
+                     --dither atkinson (DEFAULT) | floyd | nearest: error-diffusion mode.\n\
+                     \x20 atkinson: serpentine, spreads 6/8 of the clamped error (lowest flip\n\
+                     \x20 density / refresh current). floyd: Floyd-Steinberg damped 0.80, finer\n\
+                     \x20 halftone at higher flip density. nearest: no dithering.\n\
+                     --nearest: alias for --dither nearest — each pixel maps to its nearest\n\
+                     \x20 palette colour. For flat-colour artwork (daily card, web uploads):\n\
+                     \x20 solid areas stay solid, no speckle, typically fewer D3 packets.\n\
+                     \x20 Photos band; default Atkinson stays better there.\n\
                      \x20 Applies to --image conversion, so --preview shows exactly what is written.\n\
                      \x20 Without --image the built-in Buzz card is sent. Non-white ratio is printed:\n\
                      \x20 >41% coverage note, >70% strong warning (refresh may starve, 68CA).\n\
@@ -1051,6 +1168,7 @@ fn run_scan<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log) {
         let rate = (window.iter().filter(|&&b| b).count() * 100 / window.len()) as u32;
         let elapsed = start.elapsed().as_secs_f64();
         let mut cur_score: i32 = -1;
+        let mut cur_gain: u8 = 0; // AGC gain-reduction raw; 0 = no answer
         let line = if answered {
             let rssi = chip.read_register(regs::REG_RSSI_DISPLAY).unwrap_or(0);
             let gain = chip.read_register(regs::REG_GAIN_REDUCTION_STATE).unwrap_or(0);
@@ -1058,6 +1176,7 @@ fn run_scan<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log) {
             let (am, pm) = (rssi >> 4, rssi & 0x0F);
             let score = rssi_score(rssi);
             cur_score = score as i32;
+            cur_gain = gain;
             let better = match peak {
                 None => true,
                 Some((ps, pr, _, _)) => score > ps || (score == ps && rate > pr),
@@ -1089,7 +1208,7 @@ fn run_scan<B: chip::Bus>(chip: &mut Chip<B>, log: &mut Log) {
             // machine-readable twin of the meter line for the GUI
             let pk = peak.map(|(ps, _, _, _)| ps).unwrap_or(0);
             log.event(&format!(
-                "scan score={cur_score} rate={rate} peak={pk} round={round}"
+                "scan score={cur_score} rate={rate} peak={pk} round={round} gain={cur_gain}"
             ));
         }
         let spent = t0.elapsed();
@@ -1398,13 +1517,13 @@ fn run() -> Result<(), i32> {
     // Image selection + conversion + compression plan (before hardware).
     assert_eq!(TEST_IMAGE.len(), IMAGE_W * IMAGE_H / 4);
     let (image_label, codes, packed): (String, Vec<u8>, Vec<u8>) = match &args.image {
-        Some(path) => match convert_image_file(path, args.nearest) {
+        Some(path) => match convert_image_file(path, args.dither) {
             Ok(c) => {
                 let label = format!(
                     "--image {path} ({}x{} -> center-crop/resize {IMAGE_W}x{IMAGE_H}, {})",
                     c.src_w,
                     c.src_h,
-                    if args.nearest { "nearest, no dither" } else { "Atkinson" }
+                    args.dither.label()
                 );
                 (label, c.codes, c.packed)
             }
@@ -1482,7 +1601,7 @@ fn run() -> Result<(), i32> {
             }
         }
         if preview_only {
-            log.line("RESULT: PREVIEW_OK — check the PNG, then write with: --write-test (same --image, same --nearest if used) at the best coupling spot, defaults precharge 30 s / hold sleep / 1 pass");
+            log.line("RESULT: PREVIEW_OK — check the PNG, then write with: --write-test (same --image, same --dither/--nearest if used) at the best coupling spot, defaults precharge 30 s / hold sleep / 1 pass");
             return Ok(());
         }
     }
@@ -1939,9 +2058,10 @@ mod tests {
         assert!(solid([0.0, 0.0, 0.0]).iter().all(|&c| c == 0));
         assert!(solid([200.0, 0.0, 0.0]).iter().all(|&c| c == 3));
         assert!(solid([245.0, 205.0, 0.0]).iter().all(|&c| c == 2));
-        // Mid grey halftones pure black/white: low-saturation
-        // lock (v0.6.10) keeps neutral greys out of yellow/red
-        // (redmean alone judged grey 128 nearer yellow).
+        // Mid grey halftones pure black/white: the chroma penalty
+        // (v0.6.15; v0.6.10 hard lock before it) keeps neutral
+        // greys out of yellow/red (redmean alone judged grey 128
+        // nearer yellow).
         let grey = solid([128.0, 128.0, 128.0]);
         let counts = code_counts(&grey);
         assert_eq!(counts[2] + counts[3], 0, "grey colour speckle {counts:?}");
@@ -1985,7 +2105,7 @@ mod tests {
             }
         }
         img.save_with_format(&src, image::ImageFormat::Png).unwrap();
-        let c = convert_image_file(src.to_str().unwrap(), false).unwrap();
+        let c = convert_image_file(src.to_str().unwrap(), DitherMode::Atkinson).unwrap();
         assert_eq!((c.src_w, c.src_h), (800, 600));
         assert_eq!(c.codes.len(), IMAGE_W * IMAGE_H);
         assert_eq!(c.packed.len(), 105984);
@@ -2019,7 +2139,7 @@ mod tests {
         let mut img = image::RgbImage::from_pixel(552, 768, image::Rgb(PALETTE_RGB[1]));
         img.put_pixel(100, 200, image::Rgb(PALETTE_RGB[3]));
         img.save_with_format(&src, image::ImageFormat::Png).unwrap();
-        let c = convert_image_file(src.to_str().unwrap(), true).unwrap();
+        let c = convert_image_file(src.to_str().unwrap(), DitherMode::Nearest).unwrap();
         let counts = code_counts(&c.codes);
         assert_eq!(counts[3], 1, "red count {}", counts[3]);
         assert_eq!(c.codes[200 * IMAGE_W + 100], 3);
@@ -2063,13 +2183,15 @@ mod tests {
 
     #[test]
     fn nearest_intermediate_colour_mapping() {
-        // Redmean-nearest expectations for in-between colours
-        // (v0.6.8; distances are not close calls for any of these).
+        // Redmean + chroma-penalty expectations (v0.6.15:
+        // d += 1.3*(s_px-s_pal)^2, s=max-min, chroma [0,0,245,200];
+        // replaces the v0.6.10 max-min<28 hard lock).
         let one = |rgb: [f32; 3]| map_nearest(&[rgb], 1, 1)[0];
-        assert_eq!(one([128.0, 128.0, 128.0]), 1); // mid grey -> white (low-sat lock; redmean alone said yellow)
-        // Low-saturation lock boundary (max-min < 28 -> B/W only):
-        assert_eq!(one([140.0, 128.0, 118.0]), 1); // warm grey, spread 22 -> white, not yellow
-        assert_eq!(one([150.0, 128.0, 110.0]), 2); // spread 40 -> yellow unlocked
+        assert_eq!(one([128.0, 128.0, 128.0]), 1); // pure grey -> white, zero yellow (redmean alone said yellow)
+        assert_eq!(one([135.0, 130.0, 120.0]), 1); // faint warm grey -> white, not yellow
+        assert_eq!(one([140.0, 128.0, 118.0]), 1); // warm grey, spread 22 -> white
+        assert_eq!(one([150.0, 128.0, 110.0]), 2); // spread 40 -> yellow
+        assert_eq!(one([245.0, 115.0, 15.0]), 2); // saturated orange -> yellow (red acceptable, yellow nearer)
         assert_eq!(one([128.0, 120.0, 120.0]), 0); // faint pink grey -> black, not red
         assert_eq!(one([100.0, 100.0, 100.0]), 0); // darker grey -> black
         assert_eq!(one([200.0, 200.0, 200.0]), 1); // light grey -> white
@@ -2081,10 +2203,92 @@ mod tests {
         // Light skin tones must not snap to red (v0.6.8 motivation:
         // Lab filled portraits with red speckle).
         assert_eq!(one([242.0, 205.0, 180.0]), 1); // light skin -> white
-        assert_eq!(one([225.0, 175.0, 145.0]), 2); // mid skin -> yellow, not red
-        assert_eq!(one([215.0, 160.0, 130.0]), 2);
+        assert_eq!(one([235.0, 195.0, 175.0]), 1); // pale skin -> white first (chroma penalty)
+        assert_eq!(one([225.0, 175.0, 145.0]), 1); // mid skin -> white (was yellow pre-v0.6.15)
+        assert_eq!(one([215.0, 160.0, 130.0]), 2); // deeper skin -> yellow, still not red
         // Out-of-range inputs clamp instead of wrapping.
         assert_eq!(one([300.0, 300.0, 300.0]), 1);
         assert_eq!(one([-5.0, -5.0, -5.0]), 0);
+    }
+
+    #[test]
+    fn wtx_timeout_applies_wtxm_once() {
+        // Base FWT from the real ATS (FWI=10 -> 310 ms).
+        assert_eq!(wtx_timeout_ms(310, 1), 410);
+        assert_eq!(wtx_timeout_ms(310, 10), 3200);
+        // Chained WTX recomputes from base FWT: the old
+        // continue_chain multiplied the already-scaled 3200 by
+        // WTXM again (32000); the helper must not.
+        assert_eq!(wtx_timeout_ms(310, 10), 3200);
+        // FWT floor 200 ms, WTXM floor 1.
+        assert_eq!(wtx_timeout_ms(50, 3), 700);
+        assert_eq!(wtx_timeout_ms(310, 0), 410);
+    }
+
+    #[test]
+    fn dither_modes_grey_orange_and_arg() {
+        // Both diffusion modes keep neutral/warm grey pure B/W and
+        // saturated orange in yellow/red only.
+        for mode in [DitherMode::Atkinson, DitherMode::Floyd] {
+            let grey = dither_diffusion(&vec![[128.0, 128.0, 128.0]; 64 * 64], 64, 64, mode);
+            let c = code_counts(&grey);
+            assert_eq!(c[2] + c[3], 0, "{mode:?} grey colour speckle {c:?}");
+            assert!(c[0] > 0 && c[1] > 0, "{mode:?} grey should halftone {c:?}");
+            let warm = dither_diffusion(&vec![[135.0, 130.0, 120.0]; 64 * 64], 64, 64, mode);
+            let c = code_counts(&warm);
+            assert_eq!(c[2] + c[3], 0, "{mode:?} warm grey speckle {c:?}");
+            let orange = dither_diffusion(&vec![[245.0, 115.0, 15.0]; 64 * 64], 64, 64, mode);
+            let c = code_counts(&orange);
+            assert_eq!(c[0] + c[1], 0, "{mode:?} orange B/W speckle {c:?}");
+            assert!(c[2] > 0 && c[3] > 0, "{mode:?} orange should mix Y/R {c:?}");
+            // Solid palette colours stay exact in both modes.
+            assert!(dither_diffusion(&vec![[255.0, 255.0, 255.0]; 64], 8, 8, mode)
+                .iter()
+                .all(|&c| c == 1));
+        }
+        // Error clamp [-64,64]: (130,130,130)->white has raw error
+        // -125/channel; clamped, the neighbour only drops by 8
+        // (Atkinson 1/8) to 132 and stays white. Unclamped it
+        // would drop ~15.6 to ~124 and flip black.
+        assert_eq!(
+            dither_atkinson(&[[130.0, 130.0, 130.0], [140.0, 140.0, 140.0]], 2, 1),
+            vec![1, 1]
+        );
+        // Serpentine scan + clamp + blue halving + kernel weights,
+        // pinned exactly on an 8x4 gradient (odd rows right-to-left
+        // with mirrored kernel; a plain left-to-right scan differs).
+        let (w, h) = (8usize, 4usize);
+        let mut pix = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                pix.push([
+                    30.0 + 25.0 * x as f32,
+                    200.0 - 30.0 * y as f32,
+                    60.0 + 15.0 * x as f32,
+                ]);
+            }
+        }
+        assert_eq!(
+            dither_atkinson(&pix, w, h),
+            vec![2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 0, 2, 2, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1, 3, 0, 0,
+                 0, 0, 0, 1, 3, 3]
+        );
+        assert_eq!(
+            dither_floyd(&pix, w, h),
+            vec![2, 2, 2, 2, 1, 1, 1, 1, 0, 2, 0, 2, 0, 1, 0, 1, 0, 2, 0, 1, 0, 1, 1, 3, 0, 0,
+                 0, 0, 1, 0, 3, 1]
+        );
+        // CLI: default Atkinson, --dither floyd/nearest, --nearest alias.
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_args_from(&argv(&["nova-write"])).unwrap().dither, DitherMode::Atkinson);
+        assert_eq!(
+            parse_args_from(&argv(&["nova-write", "--dither", "floyd"])).unwrap().dither,
+            DitherMode::Floyd
+        );
+        assert_eq!(
+            parse_args_from(&argv(&["nova-write", "--nearest"])).unwrap().dither,
+            DitherMode::Nearest
+        );
+        assert!(parse_args_from(&argv(&["nova-write", "--dither", "bayer"])).is_err());
     }
 }

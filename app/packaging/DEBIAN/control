@@ -1,30 +1,27 @@
 Package: nova-case
-Version: 0.14.5
+Version: 0.14.7
 Architecture: arm64
 Maintainer: Buzz <buzz@localhost>
 Section: APPLaunch
 Depends: libc6
 Recommends: curl | wget, fonts-dejavu-core
 Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
- GUI app v0.14.5 (Cap power-off hardening: GPIO26 driven low before release, ext_5v_out off-write retried, GUI forces ext_5v_out=0 on exit/panic; suspect for washed-out LCD after repeated 5V-mode writes 2026-12-29, reboot recovered; v0.14.4 AAT init sequence removed: AAT pins NC on Cap, no varactors, AAT_EN/RESISTIVE_AM wrap/0x26/0x27 tuning writes redundant, no behaviour change expected; README adds 5V full-drive first-test precautions: wired USB-C first, feel Cap temp, precharge 15-20s or --tx-driver D1/D2 if hot, scan score/gain; v0.14.3 SUP_3V cleared: Cap schematic feeds ST25R3916 VDD from +5V, sup3V=1 is 2.4-3.6V only, regulators likely clamped; regulator_display 0x2C logged after init/wake/adjust, CMD_ADJUST_REGULATORS re-run coupled; awaiting device check of score/D4 0x00 68CA/stripes; v0.14.2 pre-flush default OFF, Daily does not need it, Params toggle kept; Daily-recipe defaults: precharge30/hold35/passes1/D4 0x80, existing config kept, D4 0x00 diag-only always 68CA on Cap; v0.14.0 Neno review: low-saturation B/W lock JS+Rust, clustered steady web dither default, vAdj/hAdj stat with vAdj<8% target, Float32 web preprocess; v0.13.6 Bayer amplitude slider; v0.13.5 Bayer steady + adj rate; v0.13.4 pre-flush; colour distance CIELAB->redmean weighted RGB JS+Rust, web saturation default 85%, ink style B/W-only palette; v0.13.2 web saturation 0-150% + white-field 0-60 sliders; v0.13.1 web style presets orig/texture-LOMO/ink + gain slider, stepwise-halving downscale, palette yellow245,205,0/red200,0,0, relaxed non-white tiers >41 note/>70 strong; v0.13.0 Web upload mode: embedded LAN HTTP server :8080, pairing code, phone-browser crop + Atkinson dither preview, web-*.png saved and written --nearest, device-confirmed; Hold time param 20/30/35/40/50s default 35
- persisted in config.toml for faded/top-ghost writes; blocking
- 500ms pipe drain after child exit so
- final RESULT/@EVT cannot be lost to a race; Stopping RF title
- latched, no post-SIGKILL flash; LOW POWER/FAILED D4 pill;
- Stopping RF without do-not-move; NFC status short-circuit while
- RF on; abort triggers once; WRITE DONE green only on D4
- SW=9000, 68CA amber LOW POWER, no-answer red FAILED; abort grace
- 2.8s; daily nearest write + dual-source Daily fetch with
- github.io mirror fallback; zoom viewer V, FXZC arrows)
- (unprivileged UI in /usr/bin, like zero-cellular): write +
- coupling scan modes, expert-locked params, dither preview with
- dual-dimension warnings, phase write screen with long-Esc abort,
- on-screen log with optional save. Bundles nova-write v0.6.13 (AAT cleanup; v0.6.11 SUP_3V 5V mode + regulator log/adjust; v0.6.10 WTX heartbeats + 5s hold after blocking D4 0x00, flush-send/flush-hold events)
- protocol core (--hold-seconds sleep-hold length; abort-cut
- transceive returns abort sentinel /
- exit 130, not no-answer; run()->Result so Chip/Power Drop always
- runs and ext_5v_out turns off; WTX/Sparse/Feed abort checks;
- exact-size
- image skips crop/resize; --nearest, --events, SIGTERM field-off;
- APDU/PIN unchanged). Device access via declarative udev group
- rules + idempotent systemd overlay oneshot; no sudo/setuid.
+ GUI app v0.14.7 / nova-write v0.6.15 (2027-01-01, Gemini review):
+ continuous-chroma redmean replaces hard low-saturation lock,
+ serpentine Atkinson + error clamp + blue softening, damped
+ Floyd 0.80 web dither tier, texGain default 1.30 + scene presets;
+ dirty-flag fb flush + wait_interrupt sleep (SPI0 shared with LCD);
+ Params 9-row overflow fixed, ParamRow enum, TX driver d_res steps
+ D0/D1/D2/D4, scan 16+/26 + gain/AGC; web server hardening
+ (conn cap, wrong-code delay/rotation, PNG IHDR 552x768 check,
+ atomic save, lan_ip fallback). Defaults unchanged pending
+ real-device tests: Daily recipe precharge30/hold35/passes1/
+ pre-flush OFF/D4 0x80, clustered web dither default, vAdj 8%
+ warning kept. v0.14.6: never power off Cap on exit (shared
+ SPI/power with LCD, INVON loss); v0.14.5 withdrawn, do not install.
+ v0.14.4 AAT cleanup; v0.14.3 SUP_3V cleared (5V full drive,
+ regulator_display ~4.8V verified). Unprivileged UI in /usr/bin;
+ write + coupling scan, expert-locked params, dither preview,
+ Daily fetch, web upload, on-screen log. Device access via
+ declarative udev group rules + systemd overlay oneshot;
+ no sudo/setuid. APDU whitelist/PIN-once unchanged, no DA/DB.

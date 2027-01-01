@@ -6,8 +6,42 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.4**, nova-write **v0.6.12**.
+Current versions: nova-case-app **v0.14.7**, nova-write **v0.6.15**.
 Detailed per-version notes: see `README-app.md`.
+
+## Gemini review — v0.14.7 / nova-write v0.6.15
+
+v0.14.7 (2027-01-01) lands the Gemini review of v0.14.6:
+continuous-chroma-penalty redmean (1.3*(s_px-s_pal)^2) replaces
+the hard max-min<28 low-saturation lock in JS+Rust; serpentine
+Atkinson with per-channel error clamp +-64 and blue-error
+halving; new web dither tier "原厂细腻" (damped Floyd-Steinberg
+0.80) for A/B; texGain default 1.70->1.30 + scene presets
+(人像柔和/动漫鲜艳/水墨风); dirty-flag framebuffer flush in
+write/scan UI and tiered sleep in wait_interrupt (SPI0 is shared
+with the LCD); Params expanded 9-row overflow fixed, ParamRow
+enum; TX driver options now d_res steps D0/D1/D2/D4 (0xE0 am_mod
+does nothing for NFC-A); scan hint 16+/26 with gain/AGC display;
+web server hardening (8-conn cap, wrong-code 500ms delay + code
+rotation after 5 misses, PNG IHDR 552x768 validation, atomic
+save, lan_ip getifaddrs fallback); WTX timeout no longer applies
+wtxm twice. DEBIAN/control resynced (was stuck at withdrawn
+0.14.5 — do not install v0.14.5; v0.14.6 never powers off the
+Cap on exit because it shares SPI/power with the LCD).
+
+Defaults deliberately unchanged until real-device tests:
+Daily recipe (precharge 30 s, hold 35 s, passes 1, pre-flush
+OFF, D4 byte4 0x80), clustered web dither default, vAdj 8%
+warning. **Real-device test order:** (1) D4 byte4=0x00 at 5V
+full drive — daily card first, then the previously striped
+sunset Atkinson image (does 68CA become SW=9000? stripes gone?);
+(2) Cap temperature + battery-only vs USB-C, note
+regulator_display/gain; (3) algorithm A/B on one face+hair+
+orange photo: clustered vs serpentine Atkinson vs damped Floyd
+(skin, hair, orange, stripes — watch Floyd skin red speckle);
+(4) three consecutive writes, LCD must not invert/flicker.
+Only then reconsider Atkinson-as-default, D4 0x00-as-default,
+and the vAdj threshold.
 
 ## AAT cleanup — v0.14.4 / nova-write v0.6.12
 

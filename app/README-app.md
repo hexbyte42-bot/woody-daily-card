@@ -1,11 +1,24 @@
-# NovaCase v0.14.4 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.7 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.12` as a subprocess with `--events`
+bundled `nova-write v0.6.15` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.14.4 / nova-write v0.6.12
+isolated from GUI risk. v0.14.7 / nova-write v0.6.15
+(2027-01-01, Gemini review): continuous-chroma redmean replaces
+hard low-saturation lock (JS+Rust), serpentine Atkinson +
+error clamp + blue softening, damped Floyd 0.80 web tier,
+texGain default 1.30 + scene presets, dirty-flag fb flush +
+wait_interrupt sleep (SPI0 shared with LCD), Params overflow
+fix + ParamRow enum, TX d_res steps D0/D1/D2/D4, scan 16+/26 +
+gain/AGC, web hardening (conn cap, code delay/rotation, IHDR
+check, atomic save, lan_ip fallback), WTX wtxm applied once.
+Defaults unchanged pending device tests (Daily recipe, D4 0x80,
+clustered default, vAdj 8%): test D4 0x00 daily+sunset, Cap
+temp, algorithm A/B, triple-write LCD stability first.
+v0.14.6: never power off Cap on exit (shared SPI/power, INVON);
+v0.14.5 withdrawn — do not install. v0.14.4 / nova-write v0.6.12
 (2026-12-29): AAT init sequence removed (AAT_A/AAT_B NC on Cap,
 no varactors — AAT_EN, its RESISTIVE_AM 0x80/0x00 wrap and the
 0x26/0x27 tuning writes were redundant; no behaviour change
@@ -192,7 +205,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.14.2_arm64.deb
+sudo dpkg -i nova-case-app-v0.14.7_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```

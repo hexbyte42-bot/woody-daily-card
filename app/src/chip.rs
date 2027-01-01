@@ -218,8 +218,20 @@ impl<B: Bus> Chip<B> {
 
     /// Polls the interrupt registers (the IRQ pin is not used). Returns the accumulated bits once one matches
     /// `mask`, or the bits seen so far when the timeout elapses.
+    /// Between polls it sleeps briefly instead of busy-spinning the
+    /// SPI bus (v0.6.15, Gemini review): 500 us for waits >= 30 ms
+    /// (transceive/WTX waits, hundreds of ms to seconds), 100 us
+    /// for the short 15-20 ms frames (REQA/anticollision/select/
+    /// short_frame), so short-frame wakeup latency grows by at
+    /// most ~100 us while the bus/CPU load drops sharply. The
+    /// sleep is capped at the time left to the deadline.
     pub(crate) fn wait_interrupt(&mut self, mask: u32, timeout_ms: u64) -> u32 {
         let deadline = Instant::now() + ms(timeout_ms);
+        let poll = if timeout_ms >= 30 {
+            Duration::from_micros(500)
+        } else {
+            Duration::from_micros(100)
+        };
         let mut seen = 0;
         loop {
             if let Ok(v) = self.read_interrupts() {
@@ -228,12 +240,14 @@ impl<B: Bus> Chip<B> {
                     return seen;
                 }
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return seen;
             }
             if self.abort_check.map(|f| f()).unwrap_or(false) {
                 return seen;
             }
+            sleep(poll.min(deadline - now));
         }
     }
 

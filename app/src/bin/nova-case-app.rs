@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.6 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.7 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
 //! via evdev EVIOCGRAB, and runs nova-write v0.6.14 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.7: Gemini review round — Params 9-row layout fits the
+//! card, scan/write flush only on visible change (SPI0 shared
+//! with LCD), TX driver d_res steps D0/D1/D2/D4, scan gain/AGC
+//! display, web upload hardening (conn cap, bad-code delay +
+//! code rotation, 552x768 IHDR check, atomic no-clobber save,
+//! getifaddrs LAN fallback). Daily recipe / D4 0x80 unchanged.
 //! v0.14.6 / nova-write v0.6.14: REVERTS v0.14.5 power-off
 //! hardening, which was backwards. Washed-out launcher after
 //! repeated writes = ST7789 INVON (0x21) state lost (user
@@ -164,7 +170,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.6";
+const VERSION: &str = "0.14.7";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -1434,6 +1440,54 @@ impl Default for Params {
         }
     }
 }
+/// Params rows in display order. Replaces magic row indices:
+/// the old test passed 5/6 meaning Advanced/hold-mode while
+/// intending hold/d4, so d4 (row 7) was never exercised.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ParamRow {
+    Precharge,
+    Passes,
+    HoldTime,
+    PreFlush,
+    SaveLog,
+    Advanced,
+    HoldMode,
+    D4Byte,
+    TxDriver,
+}
+impl ParamRow {
+    const ALL: [ParamRow; 9] = [
+        ParamRow::Precharge,
+        ParamRow::Passes,
+        ParamRow::HoldTime,
+        ParamRow::PreFlush,
+        ParamRow::SaveLog,
+        ParamRow::Advanced,
+        ParamRow::HoldMode,
+        ParamRow::D4Byte,
+        ParamRow::TxDriver,
+    ];
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|r| *r == self).unwrap()
+    }
+    fn from_index(idx: usize, unlocked: bool) -> Option<ParamRow> {
+        Self::ALL.get(idx).copied().filter(|r| unlocked || !r.is_expert())
+    }
+    fn is_expert(self) -> bool {
+        matches!(self, ParamRow::HoldMode | ParamRow::D4Byte | ParamRow::TxDriver)
+    }
+}
+
+/// TX_DRIVER (0x28) choices: high nibble am_mod (0xD = 13) is
+/// fixed; low nibble d_res sets driver resistance / field
+/// strength (0 = strongest). The old D8/E0 options only changed
+/// am_mod, which does not drive NFC-A field strength, so they
+/// are replaced by d_res steps. Session-only expert value (not
+/// persisted in config.toml); a legacy in-session D8/E0 snaps
+/// back into the list instead of panicking in adjust().
+const TX_DRIVER_OPTS: [Option<u8>; 5] =
+    [None, Some(0xD0), Some(0xD1), Some(0xD2), Some(0xD4)];
+
 impl Params {
     fn is_lab(&self) -> bool {
         self.hold != Hold::Sleep || self.d4_byte != 0x80 || self.tx_driver.is_some()
@@ -1443,17 +1497,21 @@ impl Params {
         self.d4_byte = 0x80;
         self.tx_driver = None;
     }
-    /// Visible param rows: 0 precharge, 1 passes, 2 hold time,
-    /// 3 pre-flush, 4 save log, 5 Advanced header, then
-    /// (unlocked) 6 hold mode, 7 d4, 8 tx.
+    /// Visible param rows: 6 regular (incl. Advanced header),
+    /// 9 with the expert layer unlocked.
     fn row_count(unlocked: bool) -> usize {
         if unlocked { 9 } else { 6 }
     }
-    fn adjust(&mut self, idx: usize, dir: i32, unlocked: bool) {
-        match idx {
-            0 => self.precharge = (self.precharge as i32 + dir * 5).clamp(15, 60) as u64,
-            1 => self.passes = (self.passes as i32 + dir).clamp(1, 5) as u32,
-            2 => {
+    fn adjust(&mut self, row: ParamRow, dir: i32, unlocked: bool) {
+        if row.is_expert() && !unlocked {
+            return;
+        }
+        match row {
+            ParamRow::Precharge => {
+                self.precharge = (self.precharge as i32 + dir * 5).clamp(15, 60) as u64
+            }
+            ParamRow::Passes => self.passes = (self.passes as i32 + dir).clamp(1, 5) as u32,
+            ParamRow::HoldTime => {
                 let i = HOLD_TIME_OPTS
                     .iter()
                     .position(|o| *o == self.hold_secs)
@@ -1461,16 +1519,21 @@ impl Params {
                 let n = HOLD_TIME_OPTS.len() as i32;
                 self.hold_secs = HOLD_TIME_OPTS[(i + dir).rem_euclid(n) as usize];
             }
-            3 => self.pre_flush = !self.pre_flush,
-            4 => self.save_log = !self.save_log,
-            6 if unlocked => self.hold = self.hold.cycle(dir),
-            7 if unlocked => self.d4_byte = if self.d4_byte == 0x80 { 0x00 } else { 0x80 },
-            8 if unlocked => {
-                let opts: [Option<u8>; 4] = [None, Some(0xD0), Some(0xD8), Some(0xE0)];
-                let i = opts.iter().position(|o| *o == self.tx_driver).unwrap() as i32;
-                self.tx_driver = opts[(i + dir).rem_euclid(4) as usize];
+            ParamRow::PreFlush => self.pre_flush = !self.pre_flush,
+            ParamRow::SaveLog => self.save_log = !self.save_log,
+            ParamRow::Advanced => {} // lock toggle lives in the key handler
+            ParamRow::HoldMode => self.hold = self.hold.cycle(dir),
+            ParamRow::D4Byte => self.d4_byte = if self.d4_byte == 0x80 { 0x00 } else { 0x80 },
+            ParamRow::TxDriver => {
+                // unwrap_or(0): legacy D8/E0 (not in the list)
+                // cycles from None instead of panicking.
+                let i = TX_DRIVER_OPTS
+                    .iter()
+                    .position(|o| *o == self.tx_driver)
+                    .unwrap_or(0) as i32;
+                let n = TX_DRIVER_OPTS.len() as i32;
+                self.tx_driver = TX_DRIVER_OPTS[(i + dir).rem_euclid(n) as usize];
             }
-            _ => {}
         }
     }
 }
@@ -1824,7 +1887,7 @@ fn wrap_line(s: &str, width: usize) -> Vec<String> {
 #[derive(Clone, PartialEq, Debug)]
 enum Evt {
     Phase { phase: String, cur: u64, tot: u64 },
-    Scan { score: i32, rate: u32, peak: u32 },
+    Scan { score: i32, rate: u32, peak: u32, gain: u32 },
     Aborted { phase: String },
 }
 fn parse_event(line: &str) -> Option<Evt> {
@@ -1837,6 +1900,9 @@ fn parse_event(line: &str) -> Option<Evt> {
             score: get("score")?.parse().ok()?,
             rate: get("rate")?.parse().ok()?,
             peak: get("peak")?.parse().ok()?,
+            // gain= (AGC gain-reduction state) added by newer
+            // nova-write; absent in old format -> 0, never fatal.
+            gain: get("gain").map(parse_gain_value).unwrap_or(0),
         });
     }
     let phase = get("phase")?.to_string();
@@ -1848,6 +1914,25 @@ fn parse_event(line: &str) -> Option<Evt> {
         cur: get("cur").and_then(|v| v.parse().ok()).unwrap_or(0),
         tot: get("tot").and_then(|v| v.parse().ok()).unwrap_or(0),
     })
+}
+
+/// AGC gain value as emitted by nova-write: decimal in @EVT,
+/// 0x-prefixed hex in the legacy status line. Garbage -> 0
+/// (treated as "no AGC reduction reported").
+fn parse_gain_value(v: &str) -> u32 {
+    let v = v.trim();
+    if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).unwrap_or(0)
+    } else {
+        v.parse().unwrap_or(0)
+    }
+}
+/// gain=0xNN field of a legacy scan status line (0 if absent).
+fn parse_scan_gain(line: &str) -> u32 {
+    line.split_whitespace()
+        .find_map(|kv| kv.strip_prefix("gain="))
+        .map(parse_gain_value)
+        .unwrap_or(0)
 }
 
 /// Parse (rate%, score, peak-str) from a legacy scan status line
@@ -2394,6 +2479,16 @@ fn chip(fb: &mut Fb, x: i32, y: i32, s: &str, col: u16) -> i32 {
     w
 }
 
+/// Params row pitch / first-row y. Unlocked 9 rows at pitch 12
+/// from y0=31: last row y=127, selection rect 125..139, inside
+/// the card (27..143) and clear of the bottom bar (148). The
+/// old y0=40 put the 9th rect at 134..148, over the card edge.
+/// Locked 6 rows keep the roomier pitch (no section header is
+/// drawn when unlocked, so y0=31 does not collide).
+fn params_layout(rows: usize) -> (i32, i32) {
+    if rows > 6 { (12, 31) } else { (13, 46) }
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Screen {
     Home,
@@ -2758,10 +2853,7 @@ impl App {
                 p.tx_driver != d.tx_driver,
             ));
         }
-        // 9 rows unlocked (v0.13.4 pre-flush row): start higher
-        // and use font-height pitch to stay inside the card
-        // (bottom 143) without glyph overlap.
-        let (pitch, y0) = if rows.len() > 6 { (12, 40) } else { (13, 46) };
+        let (pitch, y0) = params_layout(rows.len());
         for (i, (label, value, bad, non_default)) in rows.iter().enumerate() {
             let y = y0 + i as i32 * pitch;
             let selected = i == self.param_sel;
@@ -2770,7 +2862,7 @@ impl App {
                 fb.round_frame(9, y - 2, 302, pitch + 2, 4, ACCENT);
             }
             fb.text(14, y, label, if selected { TEXT_PRI } else { TEXT_SEC });
-            let shown = if selected && i != 5 {
+            let shown = if selected && i != ParamRow::Advanced.index() {
                 format!("< {value} >")
             } else {
                 value.clone()
@@ -2786,7 +2878,7 @@ impl App {
             };
             fb.text(308 - text_w(&shown, false), y, &shown, vc);
         }
-        if self.param_sel == 5 {
+        if self.param_sel == ParamRow::Advanced.index() {
             let act = if self.advanced_unlocked {
                 "Lock"
             } else if self.advanced_confirm {
@@ -3109,6 +3201,7 @@ fn draw_scan_screen(
     score: Option<i32>,
     rate: u32,
     peak: u32,
+    gain: u32,
     last: &str,
     done: bool,
 ) {
@@ -3132,7 +3225,17 @@ fn draw_scan_screen(
                 fb.round_rect(14, 92, filled, 10, 4, col);
             }
             fb.text(150, 50, &format!("answer rate {rate}%"), TEXT_PRI);
-            chip(fb, 150, 64, if good { "good spot" } else { "keep moving" }, col);
+            // Nonzero AGC gain-reduction = receiver backing off
+            // under a strong field: score is not comparable
+            // across gain steps, so flag it next to good spot.
+            let spot = if good && gain != 0 {
+                "good spot +AGC"
+            } else if good {
+                "good spot"
+            } else {
+                "keep moving"
+            };
+            chip(fb, 150, 64, spot, col);
         }
         None => {
             fb.text_scaled(12, 46, "--/26", TEXT_DIM, 3);
@@ -3141,7 +3244,7 @@ fn draw_scan_screen(
             fb.text(150, 82, &format!("peak {peak}/26"), TEXT_DIM);
         }
     }
-    fb.text(12, 112, "hold still at ~18/26, then write", CYAN_SOFT);
+    fb.text(12, 112, "hold still at 16+/26 & 100%", CYAN_SOFT);
     fb.text(252, 112, &format!("peak {peak}"), TEXT_SEC);
     if warn && !done {
         fb.text_bold(12, 126, "! image WARN - check Preview", AMBER);
@@ -3177,15 +3280,21 @@ fn run_scan_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) -> ScanOutcome
     let mut score: Option<i32> = None;
     let mut rate: u32 = 0;
     let mut peak: u32 = 0;
+    let mut gain: u32 = 0;
     let mut last = String::new();
     let mut done = false;
+    // Dirty-flush: fb0 shares SPI0 with the LCD/Cap, so only
+    // flush when visible state changed (scan event, log line,
+    // done, topbar clock). No per-frame animation here to freeze.
+    let mut drawn: Option<(Option<i32>, u32, u32, u32, String, bool, String)> = None;
     loop {
         while let Ok(line) = rx.try_recv() {
             match parse_event(&line) {
-                Some(Evt::Scan { score: s, rate: r, peak: p }) => {
+                Some(Evt::Scan { score: s, rate: r, peak: p, gain: g }) => {
                     score = if s < 0 { None } else { Some(s) };
                     rate = r;
                     peak = p;
+                    gain = g;
                 }
                 Some(_) => {}
                 None => {
@@ -3198,6 +3307,7 @@ fn run_scan_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) -> ScanOutcome
                     if let Some((r, s, _)) = parse_scan_line(&line) {
                         rate = r;
                         score = s.map(|v| v as i32);
+                        gain = parse_scan_gain(&line);
                     }
                 }
             }
@@ -3210,8 +3320,12 @@ fn run_scan_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) -> ScanOutcome
                 }
             }
         }
-        draw_scan_screen(fb, app, score, rate, peak, &last, done);
-        fb.flush();
+        let state = (score, rate, peak, gain, last.clone(), done, clock_hhmm());
+        if drawn.as_ref() != Some(&state) {
+            draw_scan_screen(fb, app, score, rate, peak, gain, &last, done);
+            fb.flush();
+            drawn = Some(state);
+        }
         match keys.recv_timeout(Duration::from_millis(80)) {
             Ok(ev) if ev.pressed && !ev.repeat => match ev.key {
                 Key::Enter if !done => {
@@ -3523,6 +3637,29 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
     let mut done_elapsed: Option<u64> = None;
     let started = Instant::now();
     let packets = app.preview.as_ref().map(|pd| pd.stats.packets).unwrap_or(0);
+    // Dirty-flush (SPI0 shared with LCD/Cap): flush only when
+    // visible state changed — phase event, log append, done /
+    // outcome, log view/scroll, topbar clock, or the long-Esc
+    // abort fill (quantised to 1/60 steps so it still animates
+    // at the 50 ms poll). Countdown/progress come from @EVT
+    // cur/tot, so no free-running animation can freeze.
+    #[derive(PartialEq)]
+    struct DrawnKey {
+        phase: String,
+        cur: u64,
+        tot: u64,
+        done: bool,
+        outcome: WriteOutcome,
+        stopping: bool,
+        lines_len: usize,
+        full_log: bool,
+        log_scroll: usize,
+        log_saved: bool,
+        esc_step: Option<i32>,
+        elapsed_secs: u64,
+        clock: String,
+    }
+    let mut drawn: Option<DrawnKey> = None;
     loop {
         while let Ok(line) = rx.try_recv() {
             match parse_event(&line) {
@@ -3580,8 +3717,29 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
                 }
             }
         }
-        // ---- draw ----
-        if full_log {
+        // ---- draw (only when visible state changed) ----
+        let esc_step = esc_since.map(|t| (t.elapsed().as_secs_f32() / 1.5 * 60.0) as i32);
+        let mut key = DrawnKey {
+            phase: phase.clone(),
+            cur,
+            tot,
+            done,
+            outcome,
+            stopping: aborted && !done,
+            lines_len: lines.len(),
+            full_log,
+            log_scroll,
+            log_saved,
+            esc_step,
+            // Only displayed once done (frozen then); pinning it
+            // to done_elapsed keeps it from dirtying every second
+            // during the write itself.
+            elapsed_secs: done_elapsed.unwrap_or(0),
+            clock: clock_hhmm(),
+        };
+        if drawn.as_ref() == Some(&key) {
+            // no visible change: skip draw + fb flush entirely
+        } else if full_log {
             let foot: &[(&str, &str)] = if log_saved && app.params.save_log {
                 &[("F/X", "Scroll"), ("S", "In file"), ("L/Esc", "Phase")]
             } else if log_saved {
@@ -3601,6 +3759,10 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
             if log_scroll + 7 >= lines.len() {
                 log_scroll = usize::MAX;
             }
+            // record post-snap scroll so it does not re-dirty
+            key.log_scroll = log_scroll;
+            fb.flush();
+            drawn = Some(key);
         } else {
             draw_write_screen(
                 fb,
@@ -3622,8 +3784,9 @@ fn run_write_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &App) {
                     elapsed_secs: done_elapsed.unwrap_or_else(|| started.elapsed().as_secs()),
                 },
             );
+            fb.flush();
+            drawn = Some(key);
         }
-        fb.flush();
         // ---- keys ----
         match keys.recv_timeout(Duration::from_millis(50)) {
             Ok(ev) => match ev.key {
@@ -3748,6 +3911,69 @@ fn is_png(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x89PNG\r\n\x1a\n")
 }
 
+/// PNG IHDR dimensions (first chunk must be a 13-byte IHDR).
+/// Web uploads are pre-dithered 552x768 in the browser; anything
+/// else would be re-scaled/re-dithered device-side and lose the
+/// exact preview, so reject it at the door.
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || !is_png(bytes) {
+        return None;
+    }
+    if &bytes[12..16] != b"IHDR" || u32::from_be_bytes(bytes[8..12].try_into().ok()?) != 13 {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes(bytes[16..20].try_into().ok()?),
+        u32::from_be_bytes(bytes[20..24].try_into().ok()?),
+    ))
+}
+fn is_web_upload_png(bytes: &[u8]) -> bool {
+    png_dimensions(bytes) == Some((552, 768))
+}
+
+/// Save an upload atomically without clobbering a same-second
+/// upload: write a unique hidden temp file in the target dir,
+/// then hard-link it to the first free web-<secs>[-N].png name
+/// (link fails with AlreadyExists instead of overwriting, so
+/// concurrent same-second uploads both survive), then unlink
+/// the temp. Returns the final path.
+fn save_web_upload(dir: &str, secs: u64, body: &[u8]) -> std::io::Result<String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+    std::fs::create_dir_all(dir)?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = format!(
+        "{dir}/.web-upload-{}-{nanos}-{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let result = (|| {
+        std::fs::write(&tmp, body)?;
+        for n in 1..1000 {
+            let name = if n == 1 {
+                web_save_name(secs)
+            } else {
+                format!("web-{secs}-{n}.png")
+            };
+            let path = format!("{dir}/{name}");
+            match std::fs::hard_link(&tmp, &path) {
+                Ok(()) => return Ok(path),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "too many uploads in one second",
+        ))
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
 /// Parsed minimal HTTP request head.
 #[derive(Debug, PartialEq)]
 struct HttpHead {
@@ -3785,8 +4011,17 @@ fn query_param<'a>(path: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// Best-effort LAN IPv4: UDP "connect" picks the outbound iface
-/// without sending anything. None when no route (Wi-Fi down).
+/// without sending anything. With no default route (isolated
+/// LAN / hotspot without internet) that fails even though the
+/// phone could still reach us, so fall back to enumerating
+/// interfaces. None only when no usable IPv4 exists at all.
 fn lan_ip() -> Option<String> {
+    if let Some(ip) = lan_ip_via_route() {
+        return Some(ip);
+    }
+    pick_lan_ip(&lan_ip_candidates()).map(|ip| ip.to_string())
+}
+fn lan_ip_via_route() -> Option<String> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
     let ip = sock.local_addr().ok()?.ip();
@@ -3795,6 +4030,60 @@ fn lan_ip() -> Option<String> {
     } else {
         Some(ip.to_string())
     }
+}
+/// (iface name, IPv4) for every up, non-loopback AF_INET iface,
+/// via libc getifaddrs (libc is already a dependency).
+fn lan_ip_candidates() -> Vec<(String, std::net::Ipv4Addr)> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 || head.is_null() {
+            return out;
+        }
+        let mut cur = head;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            cur = ifa.ifa_next;
+            if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
+                continue;
+            }
+            let flags = ifa.ifa_flags as libc::c_int;
+            if flags & libc::IFF_UP == 0 || flags & libc::IFF_LOOPBACK != 0 {
+                continue;
+            }
+            if (*ifa.ifa_addr).sa_family as libc::c_int != libc::AF_INET {
+                continue;
+            }
+            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+            let ip = std::net::Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes());
+            let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                .to_string_lossy()
+                .into_owned();
+            out.push((name, ip));
+        }
+        libc::freeifaddrs(head);
+    }
+    out
+}
+/// Prefer wlan0, then other wlan*, then wired eth*/en*, then
+/// anything else; link-local (169.254/16) only as a last resort.
+fn pick_lan_ip(cands: &[(String, std::net::Ipv4Addr)]) -> Option<std::net::Ipv4Addr> {
+    cands
+        .iter()
+        .filter(|(_, ip)| !ip.is_unspecified() && !ip.is_loopback())
+        .min_by_key(|(name, ip)| {
+            let rank = if name == "wlan0" {
+                0
+            } else if name.starts_with("wlan") {
+                1
+            } else if name.starts_with("eth") || name.starts_with("en") {
+                2
+            } else {
+                3
+            };
+            (rank + if ip.is_link_local() { 10 } else { 0 }, name.clone())
+        })
+        .map(|(_, ip)| *ip)
 }
 
 fn http_respond(stream: &mut std::net::TcpStream, status: &str, ctype: &str, body: &[u8]) {
@@ -3807,9 +4096,53 @@ fn http_respond(stream: &mut std::net::TcpStream, status: &str, ctype: &str, bod
     let _ = stream.flush();
 }
 
+/// Pairing-code state shared between the accept loop, the
+/// per-connection handlers and the UI (which displays the
+/// current code, so rotation must be visible there).
+struct WebAuth {
+    code: String,
+    /// Consecutive bad-code attempts; reset on a correct code.
+    bad: u32,
+}
+/// Bad codes in a row before the pairing code rotates.
+const WEB_BAD_CODE_LIMIT: u32 = 5;
+/// Concurrent connection cap (each handler thread can hold up
+/// to WEB_MAX_UPLOAD in memory).
+const WEB_MAX_CONNS: usize = 8;
+
+impl WebAuth {
+    /// Check a presented code. On the WEB_BAD_CODE_LIMIT-th
+    /// consecutive failure the code rotates (returns true so
+    /// the caller can tell the UI to show the new one).
+    fn check(&mut self, presented: Option<&str>) -> (bool, bool) {
+        if presented == Some(self.code.as_str()) {
+            self.bad = 0;
+            return (true, false);
+        }
+        self.bad += 1;
+        if self.bad >= WEB_BAD_CODE_LIMIT {
+            self.bad = 0;
+            let seed = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+                ^ (std::process::id() as u64) << 32;
+            let mut next = web_pair_code(seed);
+            let mut bump = 1u64;
+            while next == self.code {
+                next = web_pair_code(seed.wrapping_add(bump));
+                bump += 1;
+            }
+            self.code = next;
+            return (false, true);
+        }
+        (false, false)
+    }
+}
+
 fn handle_web_conn(
     mut stream: std::net::TcpStream,
-    code: &str,
+    auth: &std::sync::Arc<Mutex<WebAuth>>,
     tx: &std::sync::mpsc::Sender<WebEvent>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
@@ -3842,9 +4175,22 @@ fn handle_web_conn(
             http_respond(&mut stream, "200 OK", "text/html; charset=utf-8", WEB_HTML.as_bytes());
         }
         ("POST", "/upload") => {
-            if query_param(&head.path, "code") != Some(code) {
+            let (ok, rotated) = auth
+                .lock()
+                .map(|mut a| a.check(query_param(&head.path, "code")))
+                .unwrap_or((false, false));
+            if !ok {
+                // Slow brute force down; the conn cap bounds how
+                // many threads can be parked here at once.
+                std::thread::sleep(Duration::from_millis(500));
                 http_respond(&mut stream, "403 Forbidden", "text/plain", b"bad pairing code");
-                let _ = tx.send(WebEvent::Status("rejected: bad code".into()));
+                let _ = tx.send(WebEvent::Status(
+                    if rotated {
+                        "bad codes: pairing code rotated".into()
+                    } else {
+                        "rejected: bad code".into()
+                    },
+                ));
                 return;
             }
             if head.content_length == 0 || head.content_length > WEB_MAX_UPLOAD {
@@ -3859,9 +4205,14 @@ fn handle_web_conn(
                 }
             }
             body.truncate(head.content_length);
-            if !is_png(&body) {
-                http_respond(&mut stream, "415 Unsupported Media Type", "text/plain", b"PNG only");
-                let _ = tx.send(WebEvent::Status("rejected: not PNG".into()));
+            if !is_web_upload_png(&body) {
+                http_respond(
+                    &mut stream,
+                    "415 Unsupported Media Type",
+                    "text/plain",
+                    b"PNG 552x768 only",
+                );
+                let _ = tx.send(WebEvent::Status("rejected: PNG must be 552x768".into()));
                 return;
             }
             let secs = SystemTime::now()
@@ -3869,10 +4220,8 @@ fn handle_web_conn(
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
             let dir = format!("{}/nova-images", home_dir());
-            let _ = std::fs::create_dir_all(&dir);
-            let path = format!("{dir}/{}", web_save_name(secs));
-            match std::fs::write(&path, &body) {
-                Ok(()) => {
+            match save_web_upload(&dir, secs, &body) {
+                Ok(path) => {
                     http_respond(&mut stream, "200 OK", "text/plain", b"ok");
                     let _ = tx.send(WebEvent::Received(path));
                 }
@@ -3910,7 +4259,7 @@ fn draw_web(fb: &mut Fb, app: &App, ip: Option<&str>, port: u16, code: &str, sta
 /// image becomes current and caller goes to Preview). The write
 /// itself still needs the normal Preview confirmation on device.
 fn run_web_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App) -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3933,17 +4282,36 @@ fn run_web_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App) -> bool {
     };
     let _ = listener.set_nonblocking(true);
     let stop = Arc::new(AtomicBool::new(false));
+    let auth = Arc::new(Mutex::new(WebAuth { code, bad: 0 }));
+    let active = Arc::new(AtomicUsize::new(0));
     let (tx, rx) = channel::<WebEvent>();
     {
         let stop = stop.clone();
-        let code = code.clone();
+        let auth = auth.clone();
+        let active = active.clone();
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
+                        // Cap concurrent handlers (memory + the
+                        // bad-code sleep); excess gets a fast 503.
+                        if active.fetch_add(1, Ordering::Relaxed) >= WEB_MAX_CONNS {
+                            active.fetch_sub(1, Ordering::Relaxed);
+                            http_respond(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                "text/plain",
+                                b"busy",
+                            );
+                            continue;
+                        }
                         let tx = tx.clone();
-                        let code = code.clone();
-                        std::thread::spawn(move || handle_web_conn(stream, &code, &tx));
+                        let auth = auth.clone();
+                        let active = active.clone();
+                        std::thread::spawn(move || {
+                            handle_web_conn(stream, &auth, &tx);
+                            active.fetch_sub(1, Ordering::Relaxed);
+                        });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(80));
@@ -3955,7 +4323,12 @@ fn run_web_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App) -> bool {
     }
     let ip = lan_ip();
     let mut status = "waiting for phone...".to_string();
-    let result = loop {
+    let result = 'ui: loop {
+        // Code may have rotated after repeated bad attempts.
+        let code = auth
+            .lock()
+            .map(|a| a.code.clone())
+            .unwrap_or_else(|_| "----".into());
         draw_web(fb, app, ip.as_deref(), port, &code, &status);
         fb.flush();
         match rx.recv_timeout(Duration::from_millis(150)) {
@@ -3963,9 +4336,13 @@ fn run_web_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App) -> bool {
             Ok(WebEvent::Received(path)) => break Some(path),
             Err(_) => {}
         }
-        match keys.try_recv() {
-            Ok(ev) if ev.pressed && matches!(ev.key, Key::Esc | Key::Char('q')) => break None,
-            _ => {}
+        // Drain every queued key (press+release pairs, repeats)
+        // so a stale Esc cannot sit behind other events and a
+        // burst does not leak into the next screen.
+        while let Ok(ev) = keys.try_recv() {
+            if ev.pressed && matches!(ev.key, Key::Esc | Key::Char('q')) {
+                break 'ui None;
+            }
         }
     };
     stop.store(true, Ordering::Relaxed);
@@ -4163,10 +4540,10 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
         }
         "params" | "params-confirm" | "params-unlocked" => {
             if name == "params-confirm" {
-                app.param_sel = 5;
+                app.param_sel = ParamRow::Advanced.index();
                 app.advanced_confirm = true;
             } else if name == "params-unlocked" {
-                app.param_sel = 6;
+                app.param_sel = ParamRow::HoldMode.index();
                 app.advanced_unlocked = true;
                 app.params.hold = Hold::Feed;
             }
@@ -4229,11 +4606,11 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
                 Box::new(DailyError::Http(404)),
             ),
         ),
-        "scan" => draw_scan_screen(fb, &app, Some(18), 100, 18, "", false),
+        "scan" => draw_scan_screen(fb, &app, Some(18), 100, 18, 0, "", false),
         "scan-warn" => {
             app.preview = Some(demo_preview(0.38, 180));
             app.preview_key = app.cur_image().key();
-            draw_scan_screen(fb, &app, Some(18), 100, 18, "", false);
+            draw_scan_screen(fb, &app, Some(18), 100, 18, 0, "", false);
         }
         "scan-low" => draw_scan_screen(
             fb,
@@ -4241,6 +4618,7 @@ fn run_demo(fb: &mut Fb, keys: &Receiver<KeyEvent>, name: &str) {
             Some(7),
             45,
             12,
+            0,
             "[  3.200s] coupling weak, move over camera frame",
             false,
         ),
@@ -4346,6 +4724,20 @@ fn goto_preview(app: &mut App, from: Screen) -> Screen {
         }
     }
     Screen::Preview
+}
+
+/// Adjust the selected Params row, persisting hold time /
+/// pre-flush (the only two config-backed params) on change.
+fn adjust_param(app: &mut App, dir: i32) {
+    let Some(row) = ParamRow::from_index(app.param_sel, app.advanced_unlocked) else {
+        return;
+    };
+    app.params.adjust(row, dir, app.advanced_unlocked);
+    match row {
+        ParamRow::HoldTime => save_hold_seconds(app.params.hold_secs),
+        ParamRow::PreFlush => save_pre_flush(app.params.pre_flush),
+        _ => {}
+    }
 }
 
 fn main() {
@@ -4607,29 +4999,13 @@ fn main() {
                     app.param_sel = (app.param_sel + 1) % n;
                     app.advanced_confirm = false;
                 }
-                Key::Left | Key::Char('h') => {
-                    app.params.adjust(app.param_sel, -1, app.advanced_unlocked);
-                    if app.param_sel == 2 {
-                        save_hold_seconds(app.params.hold_secs);
-                    }
-                    if app.param_sel == 3 {
-                        save_pre_flush(app.params.pre_flush);
-                    }
-                }
-                Key::Right | Key::Char('l') => {
-                    app.params.adjust(app.param_sel, 1, app.advanced_unlocked);
-                    if app.param_sel == 2 {
-                        save_hold_seconds(app.params.hold_secs);
-                    }
-                    if app.param_sel == 3 {
-                        save_pre_flush(app.params.pre_flush);
-                    }
-                }
+                Key::Left | Key::Char('h') => adjust_param(&mut app, -1),
+                Key::Right | Key::Char('l') => adjust_param(&mut app, 1),
                 Key::Enter => {
-                    if app.param_sel == 5 {
+                    if app.param_sel == ParamRow::Advanced.index() {
                         if app.advanced_unlocked {
                             app.advanced_unlocked = false;
-                            app.param_sel = 5;
+                            app.param_sel = ParamRow::Advanced.index();
                         } else if app.advanced_confirm {
                             app.advanced_unlocked = true;
                             app.advanced_confirm = false;
@@ -4637,13 +5013,7 @@ fn main() {
                             app.advanced_confirm = true;
                         }
                     } else {
-                        app.params.adjust(app.param_sel, 1, app.advanced_unlocked);
-                        if app.param_sel == 2 {
-                            save_hold_seconds(app.params.hold_secs);
-                        }
-                        if app.param_sel == 3 {
-                            save_pre_flush(app.params.pre_flush);
-                        }
+                        adjust_param(&mut app, 1);
                     }
                 }
                 Key::Esc | Key::Char('q') => {
@@ -4651,7 +5021,7 @@ fn main() {
                     // this run only; restart restores defaults).
                     app.advanced_unlocked = false;
                     app.advanced_confirm = false;
-                    app.param_sel = app.param_sel.min(5);
+                    app.param_sel = app.param_sel.min(ParamRow::Advanced.index());
                     screen = Screen::Home;
                 }
                 _ => {}
@@ -4731,6 +5101,76 @@ mod tests {
         // page carries the same palette as nova-write
         assert!(WEB_HTML.contains("[245,205,0]") && WEB_HTML.contains("[200,0,0]"));
         assert!(WEB_HTML.contains("552") && WEB_HTML.contains("/upload?code="));
+        // IHDR size gate: only exactly 552x768 passes
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&552u32.to_be_bytes());
+        png.extend_from_slice(&768u32.to_be_bytes());
+        assert_eq!(png_dimensions(&png), Some((552, 768)));
+        assert!(is_web_upload_png(&png));
+        let mut small = png.clone();
+        small[18] = 0x01; // width 552 -> 296
+        assert!(!is_web_upload_png(&small));
+        assert!(!is_web_upload_png(b"\x89PNG\r\n\x1a\nrest"));
+        assert_eq!(png_dimensions(b""), None);
+    }
+
+    #[test]
+    fn web_auth_rotation_and_atomic_save() {
+        let mut auth = WebAuth { code: "1234".into(), bad: 0 };
+        // correct code resets the consecutive-failure count
+        for _ in 0..4 {
+            assert_eq!(auth.check(Some("9999")), (false, false));
+        }
+        assert_eq!(auth.check(Some("1234")), (true, false));
+        assert_eq!(auth.bad, 0);
+        // 5th consecutive bad code rotates to a different code
+        let mut rotated = false;
+        for _ in 0..WEB_BAD_CODE_LIMIT {
+            rotated = auth.check(Some("9999")).1;
+        }
+        assert!(rotated);
+        assert_ne!(auth.code, "1234");
+        assert_eq!(auth.check(Some("1234")), (false, false));
+        // same-second uploads do not clobber each other
+        let dir = std::env::temp_dir().join(format!("nova-web-test-{}", std::process::id()));
+        let d = dir.to_string_lossy().to_string();
+        let a = save_web_upload(&d, 1798300000, b"first").unwrap();
+        let b = save_web_upload(&d, 1798300000, b"second").unwrap();
+        assert_ne!(a, b);
+        assert!(a.ends_with("web-1798300000.png"), "{a}");
+        assert!(b.ends_with("web-1798300000-2.png"), "{b}");
+        assert_eq!(std::fs::read(&a).unwrap(), b"first");
+        assert_eq!(std::fs::read(&b).unwrap(), b"second");
+        // no temp files left behind
+        assert!(std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().contains(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lan_ip_pick_prefers_wlan0() {
+        use std::net::Ipv4Addr;
+        let cands = vec![
+            ("eth0".to_string(), Ipv4Addr::new(192, 168, 1, 10)),
+            ("wlan0".to_string(), Ipv4Addr::new(192, 168, 1, 42)),
+            ("lo".to_string(), Ipv4Addr::new(127, 0, 0, 1)),
+        ];
+        assert_eq!(pick_lan_ip(&cands), Some(Ipv4Addr::new(192, 168, 1, 42)));
+        // link-local wlan0 loses to a routable wired address
+        let cands = vec![
+            ("wlan0".to_string(), Ipv4Addr::new(169, 254, 1, 2)),
+            ("eth0".to_string(), Ipv4Addr::new(10, 0, 0, 5)),
+        ];
+        assert_eq!(pick_lan_ip(&cands), Some(Ipv4Addr::new(10, 0, 0, 5)));
+        assert_eq!(pick_lan_ip(&[]), None);
+        assert_eq!(
+            pick_lan_ip(&[("lo".to_string(), Ipv4Addr::new(127, 0, 0, 1))]),
+            None
+        );
     }
 
     #[test]
@@ -4954,10 +5394,22 @@ mod tests {
             parse_event("@EVT phase=hold cur=14 tot=20"),
             Some(Evt::Phase { phase: "hold".into(), cur: 14, tot: 20 })
         );
+        // old format without gain= still parses (gain 0)
         assert_eq!(
             parse_event("@EVT scan score=18 rate=100 peak=18 round=42"),
-            Some(Evt::Scan { score: 18, rate: 100, peak: 18 })
+            Some(Evt::Scan { score: 18, rate: 100, peak: 18, gain: 0 })
         );
+        // new format: decimal and hex gain both accepted
+        assert_eq!(
+            parse_event("@EVT scan score=17 rate=100 peak=17 gain=3 round=42"),
+            Some(Evt::Scan { score: 17, rate: 100, peak: 17, gain: 3 })
+        );
+        assert_eq!(
+            parse_event("@EVT scan score=-1 rate=0 peak=17 gain=0x02"),
+            Some(Evt::Scan { score: -1, rate: 0, peak: 17, gain: 2 })
+        );
+        assert_eq!(parse_scan_gain(" 100% 18/26 peak 18 aux=0x00 gain=0x03"), 3);
+        assert_eq!(parse_scan_gain(" 100% 18/26 peak 18"), 0);
         assert_eq!(
             parse_event("@EVT phase=aborted at=hold"),
             Some(Evt::Aborted { phase: "hold".into() })
@@ -4974,33 +5426,83 @@ mod tests {
         assert_eq!(p.passes, 1);
         assert_eq!(p.hold_secs, 35);
         // hold time cycles the offered choices
-        p.adjust(2, 1, false);
+        p.adjust(ParamRow::HoldTime, 1, false);
         assert_eq!(p.hold_secs, 40);
-        p.adjust(2, -1, false);
-        p.adjust(2, -1, false);
+        p.adjust(ParamRow::HoldTime, -1, false);
+        p.adjust(ParamRow::HoldTime, -1, false);
         assert_eq!(p.hold_secs, 30);
         assert_eq!(p.d4_byte, 0x80);
         assert!(!p.save_log);
         assert!(!p.is_lab());
         // precharge floor locked at 15 s
         for _ in 0..10 {
-            p.adjust(0, -1, false);
+            p.adjust(ParamRow::Precharge, -1, false);
         }
         assert_eq!(p.precharge, 15);
-        // expert rows inert while locked
-        p.adjust(5, 1, false);
+        // Advanced header itself adjusts nothing; expert rows
+        // (hold mode, d4, tx) are inert while locked. (The old
+        // numeric test used rows 5/6 here and never touched d4.)
+        p.adjust(ParamRow::Advanced, 1, false);
+        p.adjust(ParamRow::HoldMode, 1, false);
         assert_eq!(p.hold, Hold::Sleep);
-        p.adjust(6, 1, false);
+        p.adjust(ParamRow::D4Byte, 1, false);
         assert_eq!(p.d4_byte, 0x80);
+        p.adjust(ParamRow::TxDriver, 1, false);
+        assert_eq!(p.tx_driver, None);
         // unlocked expert changes + lab flag + reset
-        p.adjust(6, 1, true);
+        p.adjust(ParamRow::HoldMode, 1, true);
         assert_eq!(p.hold, Hold::Feed);
         assert!(p.is_lab());
+        p.adjust(ParamRow::D4Byte, 1, true);
+        assert_eq!(p.d4_byte, 0x00);
+        p.adjust(ParamRow::D4Byte, 1, true);
+        assert_eq!(p.d4_byte, 0x80);
+        // TX driver cycles d_res steps D0/D1/D2/D4, never D8/E0
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            p.adjust(ParamRow::TxDriver, 1, true);
+            seen.push(p.tx_driver);
+        }
+        assert_eq!(
+            seen,
+            vec![Some(0xD0), Some(0xD1), Some(0xD2), Some(0xD4), None]
+        );
+        // legacy D8/E0 values snap back in instead of panicking
+        p.tx_driver = Some(0xD8);
+        p.adjust(ParamRow::TxDriver, 1, true);
+        assert_eq!(p.tx_driver, Some(0xD0));
+        p.tx_driver = Some(0xE0);
+        p.adjust(ParamRow::TxDriver, -1, true);
+        assert_eq!(p.tx_driver, Some(0xD4));
         p.reset_expert();
         assert_eq!(p.hold, Hold::Sleep);
+        assert_eq!(p.d4_byte, 0x80);
+        assert_eq!(p.tx_driver, None);
         assert!(!p.is_lab());
         assert_eq!(Params::row_count(false), 6);
         assert_eq!(Params::row_count(true), 9);
+        // row index round-trip; expert rows hidden while locked
+        for row in ParamRow::ALL {
+            assert_eq!(ParamRow::from_index(row.index(), true), Some(row));
+        }
+        assert_eq!(ParamRow::from_index(ParamRow::D4Byte.index(), false), None);
+        assert_eq!(
+            ParamRow::from_index(ParamRow::Advanced.index(), false),
+            Some(ParamRow::Advanced)
+        );
+    }
+
+    #[test]
+    fn params_layout_fits_card() {
+        // 9 unlocked rows: selection rect of the last row must
+        // stay inside the card and clear of the bottom bar.
+        let (pitch, y0) = params_layout(9);
+        let last_y = y0 + 8 * pitch;
+        assert!(y0 - 2 >= CARD_Y, "first rect above card");
+        assert!(last_y - 2 + pitch + 2 <= CARD_Y + CARD_H, "last rect {last_y}");
+        assert!(last_y - 2 + pitch + 2 < BOT_Y);
+        let (pitch, y0) = params_layout(6);
+        assert!(y0 + 5 * pitch - 2 + pitch + 2 <= CARD_Y + CARD_H);
     }
 
     #[test]
@@ -5157,11 +5659,11 @@ pre_flush = true
         assert!(merged.contains("pre_flush = false"), "{merged}");
         assert_eq!(merge_config_pre_flush("", true), "pre_flush = true
 ");
-        // Params toggle at row 3.
+        // Params toggle on the PreFlush row.
         let mut p = Params::default();
-        p.adjust(3, 1, false);
+        p.adjust(ParamRow::PreFlush, 1, false);
         assert!(p.pre_flush);
-        p.adjust(3, -1, false);
+        p.adjust(ParamRow::PreFlush, -1, false);
         assert!(!p.pre_flush);
     }
 
