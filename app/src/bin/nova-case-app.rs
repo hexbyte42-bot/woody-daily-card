@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.12 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.13 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
 //! via evdev EVIOCGRAB, and runs nova-write v0.6.20 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.13: Web cover/contain fit mode toggle and optional drawer
+//! ChromaMix (4x1 chromatic pair mixing) mode; default brick +-10,
+//! cover and risk rules unchanged.
 //! v0.14.12: brick default perturbation +-10 (brick-low +-8), new
 //! LZO hash-chain compressor; risk tiers edge<=16% OK, HIGH
 //! edge>24% or vAdj>20% (peakVAdj display-only); Preview/Home
@@ -209,7 +212,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.12";
+const VERSION: &str = "0.14.13";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -5233,7 +5236,7 @@ mod tests {
         for id in ["dt-bayer", "bamp", "st-tex", "st-orig", "dt-atk", "dt-floyd", "dt-cluster"] {
             assert!(!WEB_HTML.contains(id), "stale control {id}");
         }
-        for needle in ["人像/自然", "风景/鲜艳", "手绘/淡彩", "水墨", "精细微调", "切低扰动稳刷", "lineBoost", "peakVAdj", "brick-low", "skinStrength"] {
+        for needle in ["人像/自然", "风景/鲜艳", "手绘/淡彩", "水墨", "精细微调", "切低扰动稳刷", "lineBoost", "peakVAdj", "brick-low", "skinStrength", "整幅留白 (contain)", "fit-contain", "Math.min(W/iw,H/ih)", "setFitMode", "dt-chromamix", "ditherChromaMix"] {
             assert!(WEB_HTML.contains(needle), "missing {needle}");
         }
         // IHDR size gate: only exactly 552x768 passes

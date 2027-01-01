@@ -1,22 +1,22 @@
 Package: nova-case
-Version: 0.14.12
+Version: 0.14.13
 Architecture: arm64
 Maintainer: Buzz <buzz@localhost>
 Section: APPLaunch
 Depends: libc6
 Recommends: curl | wget, fonts-dejavu-core
 Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
- GUI app v0.14.12 / nova-write v0.6.20 (2027-01-01): hash-chain M2/M3
- LZO compressor with trailing literals and hardened full round-trip
- verification (22-44% fewer D3 packets on real frames; D4 pass/fail
- unchanged per same-frame A/B). Default 1x4 brick perturbation +-10
- (brick-low +-8 fallback) after hardware gradient test (sunset brick16
- 68CA vs new default +-10 SW=9000). Risk tiers led by edge=vAdj+hAdj
- and vAdj: OK edge<=16% & vAdj<=14%, WARN above (non-blocking, Web
- one-tap brick-low), HIGH edge>24% or vAdj>20%; peakVAdj diagnostic
- display only. Preview main line edge (v), Home chip e..% + tag.
- hAdj-axis vs 4-color experiments confirm hAdj is the heavier axis.
- Keeps D4 byte4 0x00 default never retried as 0x80, PIN-once/no D3-D4
- retry/no DA-DB, APDU whitelist, SUP_3V=0/no AAT, Cap 5V rail never
- powered off on exit (v0.14.5 withdrawn), unprivileged pi
+ GUI app v0.14.13 / nova-write v0.6.20 (2027-01-01): Web adds cover
+ vs contain fit mode (contain fits whole square/landscape image with
+ white letterbox margins, slider 1.0 = full frame, recentered mode
+ switch, reset restores cover). Adds optional drawer ChromaMix 4x1
+ mode for richer perceived hues (orange Y+R, pink R+W, olive Y+K at
+ discrete 25/50/75% fractions; skin/near-neutral/pure areas solid;
+ region hysteresis). Verified on hardware: IMG_0303 contain ChromaMix
+ vAdj 5.48% / hAdj 4.10% / edge 9.58%, LZO 115 D3 packets, D4 SW=9000.
+ Defaults unchanged: cover, natural preset, brick +-10 (brick-low +-8),
+ existing edge/vAdj risk rules and LOW brick fallback. Keeps LZO hash
+ chain M2/M3 full round-trip check, D4 byte4 0x00 default never retried
+ as 0x80, PIN-once/no D3-D4 retry/no DA-DB, APDU whitelist, SUP_3V=0/no
+ AAT, Cap 5V rail never powered off on exit, unprivileged pi
  udev/tmpfiles/oneshot model. Built with standard dpkg-deb.

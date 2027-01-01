@@ -6,10 +6,27 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.12**, nova-write **v0.6.20**.
+Current versions: nova-case-app **v0.14.13**, nova-write **v0.6.20**.
 Detailed per-version notes: see `README-app.md`.
 
 > **真机实验结论（2027-01-01）**：LZO 哈希链+M2/M3 改进可省 22%–44% D3 包并省约 1.8s 传图，但同像素帧 A/B 证明它不改变 D4 查电通过率；`peakVAdj` 单独阈值存在假绿/假红，建议改为 `edge`/`vAdj` 主导。完整数据与方法见 [`docs/lzo-peakvadj-experiment-2027-01-01.md`](docs/lzo-peakvadj-experiment-2027-01-01.md)。
+
+## Web contain mode + optional ChromaMix — v0.14.13 / nova-write v0.6.20
+
+- **Web `contain` framing**: new `铺满裁切 (cover)` / `整幅留白 (contain)`
+  buttons next to zoom. `contain` uses `min(W/iw,H/ih)` base scale so at
+  zoom 1.0 the full uncropped image sits centered on a white background
+  (e.g. a 1:1 poster renders at 552×552 with 108px top/bottom margins,
+  keeping full titles and side logos). Switching modes recenters and
+  resets zoom; `重置` restores `cover`. Default stays `cover`.
+- **Optional ChromaMix (`chromamix`)**: drawer-only `混彩备选 (4×1 多色感)`
+  mode increases perceived orange/pink/olive richness without turning
+  white backgrounds grey or dirtying skin, via discrete chromatic pairs
+  (Y+R, R+W, Y+K at 25/50/75%), 4×1 horizontal brick threshold and
+  neighbor hysteresis. Default `brick ±10` unchanged.
+- Hardware check on IMG_0303 contain + ChromaMix: `vAdj 5.48% / hAdj
+  4.10% / edge 9.58%`, 115 LZO D3 packets, `D4 byte4=0x00` -> `SW=9000`.
+  Full `cargo test` and JS behavior test `tools/test_web_fit_modes.mjs`.
 
 ## Default brick ±10 + new LZO + edge-led warnings — v0.14.12 / nova-write v0.6.20
 

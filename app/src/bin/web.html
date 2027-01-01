@@ -24,10 +24,11 @@ details{margin-top:12px;border-top:1px solid #1d3a4a;padding-top:8px}summary{cur
 <canvas id="view" width="552" height="768"></canvas>
 <div class="row"><span>缩放</span><input type="range" id="zoom" min="1" max="4" step="0.01" value="1">
 <button id="rot">旋转</button><button id="compare">原图</button><button id="reset">重置</button></div>
+<div class="row"><span>构图</span><button id="fit-cover" class="on">铺满裁切 (cover)</button><button id="fit-contain">整幅留白 (contain)</button><small>留白模式缩放 1.0 即完整入框</small></div>
 <div class="row"><span>预设</span><button id="ps-natural" class="on">人像/自然</button><button id="ps-scenic">风景/鲜艳</button><button id="ps-pastel">手绘/淡彩</button><button id="ps-ink">水墨</button></div>
 <div class="row" id="statrow"><span id="stat">先选一张图片</span><button id="to-steady" style="display:none">切低扰动稳刷</button></div>
 <details><summary>精细微调</summary>
-<div class="row"><span>网点</span><button id="dt-brick" class="on">竖砖默认 (1×4 ±10)</button><button id="dt-brick-low">竖砖低扰动 (±8)</button><button id="dt-hdiff">细腻扩散备选 (hdiff)</button></div>
+<div class="row"><span>网点</span><button id="dt-brick" class="on">竖砖默认 (1×4 ±10)</button><button id="dt-brick-low">竖砖低扰动 (±8)</button><button id="dt-hdiff">细腻扩散备选 (hdiff)</button><button id="dt-chromamix">混彩备选 (4×1 多色感)</button></div>
 <div class="row"><span>轮廓加固</span><button id="lb-on">开</button><button id="lb-off" class="on">关</button></div>
 <div class="row"><span>对比度</span><input type="range" id="texgain" min="1" max="1.6" step="0.01" value="1.15"><span id="texval">1.15</span></div>
 <div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="200" step="1" value="80"><span id="satval">80%</span></div>
@@ -47,7 +48,7 @@ const W=552,H=768,PAL=[[0,0,0],[255,255,255],[245,205,0],[200,0,0]];
 const view=document.getElementById('view'),vctx=view.getContext('2d');
 const work=document.createElement('canvas');work.width=W;work.height=H;
 const wctx=work.getContext('2d',{willReadFrequently:true});
-let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,comparing=false;
+let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,comparing=false,fitMode='cover';
 let style='tex',dmode='brick',texGain=1.15,sat=0.80,whiteK=10/60,lineBoost=false,skinStrength=1.0,scaledCache=[];
 let activePreset='natural',satW=[1.5,1.5,4.5,3.0];
 // Physical palette relative saturations; B/W weight fixed 1.5 and
@@ -116,6 +117,39 @@ function ditherBrick(src,amp=10){const out=new ImageData(W,H);let nonwhite=0;
   const r=clamp255(src[idx*3]+t),g=clamp255(src[idx*3+1]+t),b=clamp255(src[idx*3+2]+t);
   const code=nearest(r,g,b),p=PAL[code];codes[idx]=code;if(code!==1)nonwhite++;
   out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;}
+ return packResult(out,codes,nonwhite);}
+
+// Optional color-rich alternative (never default): discrete chromatic virtual
+// swatches from Y+R (orange), R+W (pink/salmon) and Y+K (olive), mixed at fixed
+// 25/50/75% fractions with a 4x1 horizontal-brick Bayer threshold.
+// Skin pixels, near-neutral pixels and pure K/W stay solid so faces, paper and
+// night sky keep their clean single-pigment look. Region hysteresis and a small
+// mix penalty keep pair regions coherent instead of per-pixel checker noise.
+const CM_SW=(()=>{const s=[{c1:1,c2:1,a:0,rgb:PAL[1]},{c1:0,c2:0,a:0,rgb:PAL[0]},{c1:2,c2:2,a:0,rgb:PAL[2]},{c1:3,c2:3,a:0,rgb:PAL[3]}];
+ for(const[c1,c2]of[[2,3],[3,1],[2,0]])for(const a of[0.25,0.5,0.75]){
+  const rgb=[0,1,2].map(k=>PAL[c1][k]*(1-a)+PAL[c2][k]*a);s.push({c1,c2,a,rgb});}
+ return s;})();
+function cmColorDist(r,g,b,p){const rm=(r+p[0])/2,dr=r-p[0],dg=g-p[1],db=b-p[2];
+ return(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db;}
+function cmIsSkin(r,g,b){const hi=Math.max(r,g,b),lo=Math.min(r,g,b),sp=(hi-lo)*255/Math.max(hi,32),y=0.299*r+0.587*g+0.114*b;
+ return r>g&&g>b&&sp>25&&sp<165&&y>105&&y<240;}
+function ditherChromaMix(src){const out=new ImageData(W,H);let nonwhite=0;
+ const codes=new Uint8Array(W*H),prevS=new Int32Array(W*H).fill(-1);
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){const i=y*W+x,idx=i*3,r=src[idx],g=src[idx+1],b=src[idx+2];
+  const skin=cmIsSkin(r,g,b),hi=Math.max(r,g,b),lo=Math.min(r,g,b),sp=(hi-lo)*255/Math.max(hi,32);
+  let bd=1e18,bi=0;
+  for(let si=0;si<CM_SW.length;si++){const s=CM_SW[si];
+   if(si>=4){if(skin||sp<28)continue;
+    if(s.c1===2&&s.c2===3&&!(r>b*1.15&&r>g*0.75))continue;
+    if(s.c1===3&&s.c2===1&&!(r>g*1.1&&r>b*1.02&&hi>120))continue;
+    if(s.c1===2&&s.c2===0&&!(g>r*0.8&&r>b*1.1&&g>b*1.15))continue;}
+   let d=cmColorDist(r,g,b,s.rgb)+(si>=4?400*sp:0);
+   if(prevS[i-1]===si||(y>0&&prevS[i-W]===si))d*=0.88;
+   if(d<bd){bd=d;bi=si;}}
+  const sw=CM_SW[bi],tv=BAYER8[y&7][(x>>2)&7]/64;
+  const code=sw.a===0?sw.c1:(tv<sw.a?sw.c2:sw.c1),p=PAL[code];
+  codes[i]=code;if(code!==1)nonwhite++;
+  out.data[i*4]=p[0];out.data[i*4+1]=p[1];out.data[i*4+2]=p[2];out.data[i*4+3]=255;}
  return packResult(out,codes,nonwhite);}
 
 function riskLevel(vadj,hadj,_peakVAdj){const edge=vadj+hadj,eps=1e-12;
@@ -187,7 +221,7 @@ function scaledImg(k){if(k<=0)return img;
 function render(){if(!img)return;
  wctx.fillStyle='#fff';wctx.fillRect(0,0,W,H);
  const iw=rot%180?img.height:img.width,ih=rot%180?img.width:img.height;
- const base=Math.max(W/iw,H/ih)*zoom;
+ const base=(fitMode==='contain'?Math.min(W/iw,H/ih):Math.max(W/iw,H/ih))*zoom;
  const mx=Math.max(0,(iw*base-W)/2),my=Math.max(0,(ih*base-H)/2);
  ox=Math.max(-mx,Math.min(mx,ox));oy=Math.max(-my,Math.min(my,oy));
  let k=0;while(base*Math.pow(2,k+1)<=1&&Math.min(img.width,img.height)/Math.pow(2,k+1)>=8)k++;
@@ -195,7 +229,7 @@ function render(){if(!img)return;
  wctx.save();wctx.translate(W/2+ox,H/2+oy);wctx.rotate(rot*Math.PI/180);
  wctx.scale(sbase,sbase);wctx.drawImage(simg,-simg.width/2,-simg.height/2);wctx.restore();
  const src=preprocess(wctx.getImageData(0,0,W,H).data);
- const res=dmode==='brick'?ditherBrick(src,10):dmode==='brick-low'?ditherBrick(src,8):ditherHdiff(src);dithered=res.image;
+ const res=dmode==='brick'?ditherBrick(src,10):dmode==='brick-low'?ditherBrick(src,8):dmode==='chromamix'?ditherChromaMix(src):ditherHdiff(src);dithered=res.image;
  if(comparing)vctx.drawImage(work,0,0);else vctx.putImageData(dithered,0,0);
  const pct=res.nonwhite*100,vadj=res.vAdj*100,hadj=res.hAdj*100,pk=res.peakVAdj*100;
  const lvl=riskLevel(res.vAdj,res.hAdj,res.peakVAdj),st=document.getElementById('stat'),btn=document.getElementById('to-steady');
@@ -208,8 +242,13 @@ function render(){if(!img)return;
  document.getElementById('algodiag').textContent=style==='ink'?'B/W only · 肤保关':`肤保 ${skinStrength.toFixed(1)}x · 黄/红惩罚 ${satW[2]}/${satW[3]}`;}
 function schedule(){clearTimeout(timer);timer=setTimeout(render,60);}
 
-function setDmode(name){dmode=['brick','brick-low','hdiff'].includes(name)?name:'brick';
- for(const n of['brick','brick-low','hdiff'])document.getElementById('dt-'+n).classList.toggle('on',n===dmode);}
+function setFitMode(mode){fitMode=mode==='contain'?'contain':'cover';
+ zoom=1;ox=0;oy=0;document.getElementById('zoom').value=1;
+ document.getElementById('fit-cover').classList.toggle('on',fitMode==='cover');
+ document.getElementById('fit-contain').classList.toggle('on',fitMode==='contain');
+ schedule();}
+function setDmode(name){dmode=['brick','brick-low','hdiff','chromamix'].includes(name)?name:'brick';
+ for(const n of['brick','brick-low','hdiff','chromamix'])document.getElementById('dt-'+n).classList.toggle('on',n===dmode);}
 function setLineBoost(on){lineBoost=!!on;
  document.getElementById('lb-on').classList.toggle('on',lineBoost);
  document.getElementById('lb-off').classList.toggle('on',!lineBoost);}
@@ -230,7 +269,9 @@ function applyPreset(name){const key=PRESETS[name]?name:'natural',p=PRESETS[key]
  for(const n of Object.keys(PRESETS))document.getElementById('ps-'+n).classList.toggle('on',n===key);
  schedule();}
 for(const n of Object.keys(PRESETS))document.getElementById('ps-'+n).onclick=()=>applyPreset(n);
-for(const n of['brick','brick-low','hdiff'])document.getElementById('dt-'+n).onclick=()=>{setDmode(n);schedule();};
+for(const n of['brick','brick-low','hdiff','chromamix'])document.getElementById('dt-'+n).onclick=()=>{setDmode(n);schedule();};
+document.getElementById('fit-cover').onclick=()=>setFitMode('cover');
+document.getElementById('fit-contain').onclick=()=>setFitMode('contain');
 document.getElementById('to-steady').onclick=()=>{setDmode(document.getElementById('to-steady').dataset.target||'brick-low');render();};
 document.getElementById('lb-on').onclick=()=>{setLineBoost(true);schedule();};
 document.getElementById('lb-off').onclick=()=>{setLineBoost(false);schedule();};
@@ -249,7 +290,11 @@ document.getElementById('zoom').addEventListener('input',e=>{zoom=parseFloat(e.t
 document.getElementById('rot').onclick=()=>{rot=(rot+90)%360;render();};
 // Reset composition and restore the CURRENT preset's full defaults
 // (including implicit satW / skinStrength / lineBoost / dmode).
-document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;document.getElementById('zoom').value=1;applyPreset(activePreset);render();};
+document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;fitMode='cover';
+ document.getElementById('zoom').value=1;
+ document.getElementById('fit-cover').classList.toggle('on',true);
+ document.getElementById('fit-contain').classList.toggle('on',false);
+ applyPreset(activePreset);render();};
 const ptrs=new Map();let lastDist=0;
 view.addEventListener('pointerdown',e=>{view.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);});
 view.addEventListener('pointermove',e=>{if(!ptrs.has(e.pointerId))return;

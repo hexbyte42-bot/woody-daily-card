@@ -1,6 +1,21 @@
-# NovaCase v0.14.12 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.13 — CardputerZero app for Huawei Nova e-ink case
 
-Bundled writer: **nova-write v0.6.20**. v0.14.12 lands hash-chain M2/M3
+Bundled writer: **nova-write v0.6.20** (runtime unchanged). v0.14.13
+adds a Web **cover / contain** composition toggle (`铺满裁切 (cover)`
+default, `整幅留白 (contain)` fits the complete image with white
+letterbox margins at zoom 1.0; mode switch recenters and resets zoom,
+Reset restores cover) and an optional drawer **`chromamix` 4×1**
+dither mode (`混彩备选 (4×1 多色感)`) for richer perceived hues using
+discrete 25/50/75% Y+R, R+W and Y+K chromatic swatches with coherent
+horizontal-brick patterns, region hysteresis and protected skin/white/
+black areas. Default `natural` + `brick ±10`, cover and warning rules
+are unchanged. IMG_0303 contain + ChromaMix on hardware (`vAdj 5.48% /
+hAdj 4.10% / edge 9.58%`, 115 D3 LZO packets) returned `SW=9000`.
+Behavioral JS tests: `node tools/test_web_fit_modes.mjs`.
+
+Historical v0.14.12 notes below:
+
+Bundled writer: **nova-write v0.6.20** (v0.14.12). v0.14.12 lands hash-chain M2/M3
 LZO (22–44% fewer D3 packets, ~1.8s faster D3, full round-trip check
 and hardened panic-free decoder), default 1×4 `brick` ±10 with
 `brick-low` ±8, and `edge`/`vAdj`-led warnings (OK `edge<=16%` &
