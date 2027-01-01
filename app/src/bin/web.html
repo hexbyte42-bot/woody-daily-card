@@ -22,14 +22,14 @@ button:active{background:#1a5748}button.on{background:#0f5c46;color:#fff;border-
 <canvas id="view" width="552" height="768"></canvas>
 <div class="row"><span>缩放</span><input type="range" id="zoom" min="1" max="4" step="0.01" value="1">
 <button id="rot">旋转 90°</button><button id="reset">重置</button><button id="compare">按住看原图</button></div>
-<div class="row"><span>抖动</span><button id="dt-cluster" class="on">聚簇稳刷</button><button id="dt-bayer">Bayer稳刷</button><button id="dt-atk">Atkinson</button><button id="dt-floyd" title="阻尼 Floyd-Steinberg 0.80">原厂细腻</button></div>
+<div class="row"><span>抖动</span><button id="dt-cluster" class="on">聚簇稳刷</button><button id="dt-bayer">Bayer稳刷</button><button id="dt-atk">Atkinson</button><button id="dt-floyd" title="阻尼 Floyd-Steinberg 0.80">原厂细腻</button><button id="dt-hdiff" title="各向异性低 vAdj 扩散">细腻稳刷</button></div>
 <div class="row" id="bayerrow"><span>Bayer幅度</span><input type="range" id="bamp" min="0" max="32" step="1" value="16"><span id="bampval">16</span></div>
 <div class="row"><span>场景</span><button id="ps-portrait">人像柔和</button><button id="ps-anime">动漫鲜艳</button><button id="ps-ink">水墨风</button></div>
 <div class="row"><span>风格</span><button id="st-orig">原图</button><button id="st-tex" class="on">质感</button><button id="st-ink">水墨</button></div>
 <div class="row" id="texrow"><span>质感强度</span><input type="range" id="texgain" min="1" max="1.7" step="0.01" value="1.3"><span id="texval">1.30</span></div>
 <div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="150" step="1" value="85"><span id="satval">85%</span></div>
 <div class="row"><span>白场</span><input type="range" id="white" min="0" max="60" step="1" value="0"><span id="whiteval">0</span></div>
-<div id="stat">先选一张图片</div>
+<div id="stat">先选一张图片</div><div class="row"><button id="to-steady" style="display:none">一键切换聚簇稳刷</button></div>
 </div>
 <div class="card">
 <div class="row"><span>设备配对码</span><input id="code" inputmode="numeric" maxlength="4" placeholder="0000"></div>
@@ -43,23 +43,27 @@ const view=document.getElementById('view'),vctx=view.getContext('2d');
 const work=document.createElement('canvas');work.width=W;work.height=H;
 const wctx=work.getContext('2d',{willReadFrequently:true});
 let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,comparing=false,style='tex',dmode='cluster',bamp=16,texGain=1.3,sat=0.85,whiteK=0,scaledCache=[];
-// Redmean weighted-RGB distance + continuous chroma penalty
-// (2027-01-01, Gemini review; same formula in nova-write
-// nearest_code). Replaces the v0.14.0 hard low-saturation lock
-// (max-min<28 => B/W only), whose cliff flipped warm greys to
-// yellow speckle as soon as chroma crossed 28: neutral grey sits
-// nearer yellow than B/W under redmean alone, so add
-// 1.3*(sPx-PAL_S[i])^2 with sPx=max-min of the pixel and PAL_S
-// the palette chroma (black/white 0, yellow 245, red 200).
-// Grey/warm-grey now stay B/W smoothly, saturated orange still
-// lands yellow, skin tones avoid red speckle. Ink style still
-// compares black/white only (penalty is equal for both there).
-// Inputs are clamped to 0..255 by callers before this.
-const PAL_S=[0,0,245,200];
-function nearest(r,g,b){let bi=0,bd=1e18;
- const sPx=Math.max(r,g,b)-Math.min(r,g,b),n=style==='ink'?2:4;
- for(let i=0;i<n;i++){const p=PAL[i],rm=(r+p[0])/2,dr=r-p[0],dg=g-p[1],db=b-p[2],ds=sPx-PAL_S[i];
-  const d=(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db+1.3*ds*ds;
+// Redmean weighted-RGB distance + relative-saturation penalty
+// (v0.14.8, Gemini review; same formula in nova-write
+// nearest_code_hyst). Replaces the v0.14.7 absolute-chroma
+// penalty 1.3*(sPx-PAL_S[i])^2: clustered warm skin/clothes
+// flooded solid yellow on hardware (yellow 34.3%) because
+// yellow is the only mid-high-luma colour and absolute spread
+// overstates bright-pixel saturation, and PAL_S 245 vs 200 was
+// asymmetric (warm grey-brown misjudged red). Now
+// satPx=(hi-lo)*255/max(hi,32), PAL_SAT=[0,0,255,255]
+// symmetric, weights SAT_W=[2.0,2.0,3.6,2.2] (yellow needs a
+// higher purity bar). prevAbove/hyst: vertical hysteresis for
+// hdiff (colour above gets its distance scaled by hyst).
+// Ink style still compares black/white only. Inputs are
+// clamped to 0..255 by callers before this.
+const PAL_SAT=[0,0,255,255],SAT_W=[2.0,2.0,3.6,2.2];
+function nearest(r,g,b,prevAbove=-1,hyst=1.0){let bi=0,bd=1e18;
+ const hi=Math.max(r,g,b),lo=Math.min(r,g,b);
+ const satPx=(hi-lo)*255/Math.max(hi,32),n=style==='ink'?2:4;
+ for(let i=0;i<n;i++){const p=PAL[i],rm=(r+p[0])/2,dr=r-p[0],dg=g-p[1],db=b-p[2],ds=satPx-PAL_SAT[i];
+  let d=(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db+SAT_W[i]*ds*ds;
+  if(i===prevAbove)d*=hyst;
   if(d<bd){bd=d;bi=i;}}return bi;}
 // Error diffusion, serpentine scan (2027-01-01, Gemini review):
 // odd rows run right-to-left with the kernel mirrored, which
@@ -92,6 +96,29 @@ const FS_K=[[1,0,7/16],[-1,1,3/16],[0,1,5/16],[1,1,1/16]]
  .map(([dx,dy,w])=>[dx,dy,w*0.8]);
 function dither(src){return ditherDiffuse(src,ATK_K);}
 function ditherFloyd(src){return ditherDiffuse(src,FS_K);}
+// Anisotropic low-vAdj diffusion "细腻稳刷" (v0.14.8, Gemini
+// review; same math in nova-write dither_hdiff): source lines
+// only fear vertical flips, so diffusion energy goes
+// horizontally (1px detail, R/Y column interleave for orange)
+// and column continuity is locked vertically. Same L->R scan
+// every row (serpentine phase-shifts odd rows, doubling vAdj),
+// kernel (1,0)=0.50 (2,0)=0.20 (0,1)=0.05, vertical hysteresis
+// 0.72 (0.82 measured vAdj 8.3-9.6% offline, above the 8%
+// steady budget; review's 0.72 fallback measured 5.2-6.4%), error clamp +-64, blue error halved.
+const HDIFF_K=[[1,0,0.50],[2,0,0.20],[0,1,0.05]];
+function ditherHdiff(src){const buf=new Float32Array(src);
+ const out=new ImageData(W,H);let nonwhite=0;const codes=new Uint8Array(W*H);
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
+  const r=clamp255(buf[idx*3]),g=clamp255(buf[idx*3+1]),b=clamp255(buf[idx*3+2]);
+  const prevAbove=y>0?codes[idx-W]:-1;
+  const code=nearest(r,g,b,prevAbove,0.72),p=PAL[code];
+  codes[idx]=code;if(code!==1)nonwhite++;
+  out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;
+  const er=clamp64(r-p[0]),eg=clamp64(g-p[1]),eb=clamp64(b-p[2])*0.5;
+  for(const[dx,dy,w]of HDIFF_K){const nx=x+dx,ny=y+dy;
+   if(nx>=W||ny>=H)continue;
+   const n=(ny*W+nx)*3;buf[n]+=er*w;buf[n+1]+=eg*w;buf[n+2]+=eb*w;}}
+ return{image:out,nonwhite:nonwhite/(W*H),...adjRate(codes)};}
 // Adjacent-colour-change rates, split by direction (v0.14.0):
 // vAdj = vertical neighbour pairs (y,y+1) with different codes,
 // hAdj = horizontal pairs. Source lines run vertically, so vAdj
@@ -197,12 +224,21 @@ function render(){if(!img)return;
  wctx.save();wctx.translate(W/2+ox,H/2+oy);wctx.rotate(rot*Math.PI/180);
  wctx.scale(sbase,sbase);wctx.drawImage(simg,-simg.width/2,-simg.height/2);wctx.restore();
  const src=preprocess(wctx.getImageData(0,0,W,H).data);
- const res=dmode==='cluster'?ditherCluster(src):dmode==='bayer'?ditherBayer(src):dmode==='floyd'?ditherFloyd(src):dither(src);dithered=res.image;
+ const res=dmode==='cluster'?ditherCluster(src):dmode==='bayer'?ditherBayer(src):dmode==='floyd'?ditherFloyd(src):dmode==='hdiff'?ditherHdiff(src):dither(src);dithered=res.image;
  if(comparing)vctx.drawImage(work,0,0);else vctx.putImageData(dithered,0,0);
  const pct=res.nonwhite*100,vadj=res.vAdj*100,hadj=res.hAdj*100,st=document.getElementById('stat');
+ // Warning criterion is vAdj, not non-white (2027-01-01
+ // hardware: non-white 69.6%+vAdj 6.9% passed D4 0x00,
+ // 40.2%+vAdj 16% failed). >12% red, >8% yellow; non-white
+ // only notes at >85%.
  st.textContent='非白 '+pct.toFixed(1)+'% · 垂直异色率 '+vadj.toFixed(1)+'% · 水平 '+hadj.toFixed(1)+'%'
-  +(pct>70?' — 非白太高，容易刷不透':vadj>8?(dmode==='atk'||dmode==='floyd'?' — 垂直异色率高，有条纹风险，建议聚簇稳刷':dmode==='bayer'?' — 垂直异色率高，试试聚簇稳刷/降幅度/降饱和或升白场':' — 垂直异色率高，试试降饱和或升白场'):pct>41?' — 非白偏高，贴合与温度更关键':' — 良好（垂直异色率<8%）');
- st.className=pct>70?'bad':(vadj>8||pct>41)?'warn':'ok';}
+  +(vadj>12?' — 垂直异色率太高，容易刷不透/条纹，建议聚簇稳刷或细腻稳刷':vadj>8?' — 垂直异色率偏高，有条纹风险，试试聚簇/细腻稳刷、降饱和或升白场':pct>85?' — 非白极高，贴合与温度更关键':' — 良好（垂直异色率≤8%）');
+ st.className=vadj>12?'bad':(vadj>8||pct>85)?'warn':'ok';
+ // One-tap steady switch when vAdj is in the red and the
+ // current mode is not already a steady one; never switches
+ // silently on its own.
+ document.getElementById('to-steady').style.display=
+  (vadj>12&&dmode!=='cluster'&&dmode!=='hdiff')?'':'none';}
 function schedule(){clearTimeout(timer);timer=setTimeout(render,60);}
 document.getElementById('file').addEventListener('change',async e=>{
  const f=e.target.files[0];if(!f)return;
@@ -245,11 +281,17 @@ function setStyle(name){style=name;
  document.getElementById('texrow').style.opacity=name==='tex'?'1':'0.35';}
 for(const[name,id]of[['orig','st-orig'],['tex','st-tex'],['ink','st-ink']])
  document.getElementById(id).onclick=()=>{setStyle(name);schedule();};
-for(const[name,id]of[['cluster','dt-cluster'],['bayer','dt-bayer'],['atk','dt-atk'],['floyd','dt-floyd']])
- document.getElementById(id).onclick=()=>{dmode=name;
-  for(const i2 of['dt-cluster','dt-bayer','dt-atk','dt-floyd'])document.getElementById(i2).classList.toggle('on',i2===id);
-  document.getElementById('bayerrow').style.opacity=name==='bayer'?'1':'0.35';
-  schedule();};
+function setDmode(name){dmode=name;
+ for(const[n2,id]of[['cluster','dt-cluster'],['bayer','dt-bayer'],['atk','dt-atk'],['floyd','dt-floyd'],['hdiff','dt-hdiff']])
+  document.getElementById(id).classList.toggle('on',n2===name);
+ // Bayer amplitude only affects the Bayer tier (cluster uses a
+ // fixed +-20); grey the row out in every other mode, incl.
+ // the initial cluster default.
+ document.getElementById('bayerrow').style.opacity=name==='bayer'?'1':'0.35';}
+for(const[name,id]of[['cluster','dt-cluster'],['bayer','dt-bayer'],['atk','dt-atk'],['floyd','dt-floyd'],['hdiff','dt-hdiff']])
+ document.getElementById(id).onclick=()=>{setDmode(name);schedule();};
+document.getElementById('to-steady').onclick=()=>{setDmode('cluster');schedule();};
+setDmode(dmode);
 // Scene presets (Gemini review): one tap sets style + texGain +
 // saturation (sliders and labels together); sliders stay freely
 // adjustable afterwards, reset still restores defaults. No

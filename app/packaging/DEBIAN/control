@@ -1,27 +1,26 @@
 Package: nova-case
-Version: 0.14.7
+Version: 0.14.8
 Architecture: arm64
 Maintainer: Buzz <buzz@localhost>
 Section: APPLaunch
 Depends: libc6
 Recommends: curl | wget, fonts-dejavu-core
 Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
- GUI app v0.14.7 / nova-write v0.6.15 (2027-01-01, Gemini review):
- continuous-chroma redmean replaces hard low-saturation lock,
- serpentine Atkinson + error clamp + blue softening, damped
- Floyd 0.80 web dither tier, texGain default 1.30 + scene presets;
- dirty-flag fb flush + wait_interrupt sleep (SPI0 shared with LCD);
- Params 9-row overflow fixed, ParamRow enum, TX driver d_res steps
- D0/D1/D2/D4, scan 16+/26 + gain/AGC; web server hardening
- (conn cap, wrong-code delay/rotation, PNG IHDR 552x768 check,
- atomic save, lan_ip fallback). Defaults unchanged pending
- real-device tests: Daily recipe precharge30/hold35/passes1/
- pre-flush OFF/D4 0x80, clustered web dither default, vAdj 8%
- warning kept. v0.14.6: never power off Cap on exit (shared
- SPI/power with LCD, INVON loss); v0.14.5 withdrawn, do not install.
- v0.14.4 AAT cleanup; v0.14.3 SUP_3V cleared (5V full drive,
- regulator_display ~4.8V verified). Unprivileged UI in /usr/bin;
- write + coupling scan, expert-locked params, dither preview,
- Daily fetch, web upload, on-screen log. Device access via
- declarative udev group rules + systemd overlay oneshot;
- no sudo/setuid. APDU whitelist/PIN-once unchanged, no DA/DB.
+ GUI app v0.14.8 / nova-write v0.6.16 (2027-01-01, Gemini review
+ + hardware data): D4 byte4 default 0x00 real power check
+ (daily card + clustered photo vAdj 6.9% verified SW=9000 at
+ 5V full drive; 0x80 no-check fallback in Advanced, 68CA never
+ auto-retried, 3s hold after explicit SW rejection); warning
+ criterion is vAdj (>8% warn, >12% strong), not non-white;
+ relative-saturation penalty fixes clustered yellow flood;
+ new web hdiff steady tier + one-tap steady switch; REFRESH Ns
+ display (no 29/18s), LOW POWER hint; web server RAII conn
+ guard, 30s read deadline, dirty-flag flush. Daily recipe
+ precharge30/hold35/passes1/pre-flush OFF, clustered web
+ default. v0.14.6: never power off Cap on exit (shared
+ SPI/power with LCD, INVON loss); v0.14.5 withdrawn, do not
+ install. Unprivileged UI in /usr/bin; write + coupling scan,
+ expert-locked params, dither preview, Daily fetch, web
+ upload, on-screen log. Device access via declarative udev
+ group rules + systemd overlay oneshot; no sudo/setuid. APDU
+ whitelist/PIN-once unchanged, no DA/DB.

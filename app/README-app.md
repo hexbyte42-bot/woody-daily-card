@@ -1,11 +1,21 @@
-# NovaCase v0.14.7 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.8 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.15` as a subprocess with `--events`
+bundled `nova-write v0.6.16` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.14.7 / nova-write v0.6.15
+isolated from GUI risk. v0.14.8 / nova-write v0.6.16
+(2027-01-01, Gemini review + hardware data): D4 byte4 default
+0x00 real power check (0x80 no-check in Advanced, 68CA never
+auto-retried, 3s hold after explicit SW rejection; d4_byte
+session-only, no config migration); warning criterion vAdj
+>8%/>12% not non-white; relative-saturation penalty (clustered
+yellow flood fix, JS+Rust); web hdiff steady tier + one-tap
+steady switch; REFRESH Ns, LOW POWER hint; web RAII conn
+guard + 30s read deadline + dirty flush. Test: hdiff sunset
+D4 0x00, web-diag-vadj-{08,10,12,14} calibration, daily card,
+clustered yellow A/B. v0.14.7 / nova-write v0.6.15
 (2027-01-01, Gemini review): continuous-chroma redmean replaces
 hard low-saturation lock (JS+Rust), serpentine Atkinson +
 error clamp + blue softening, damped Floyd 0.80 web tier,
@@ -205,7 +215,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.14.7_arm64.deb
+sudo dpkg -i nova-case-app-v0.14.8_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```

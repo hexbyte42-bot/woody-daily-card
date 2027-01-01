@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.15 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.16 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //! v0.6.12: AAT init sequence removed (AAT_A/AAT_B NC on Cap,
@@ -12,6 +12,19 @@
 //! 0x2C) now logged after init / after wake / after re-running
 //! CMD_ADJUST_REGULATORS with the case coupled (scan + write).
 //! APDU whitelist / PIN path unchanged.
+//! v0.6.16 (Gemini review of v0.14.7 + 2027-01-01 hardware data):
+//! D4 byte4 default 0x00 (real power check; daily card and
+//! clustered photo vAdj 6.9% verified SW=9000 at 5V full drive,
+//! 0x80 kept as no-check fallback, 68CA never auto-retried);
+//! hold after 0x00: Ok 5 s, explicit SW rejection (68CA/other)
+//! 3 s discharge, no-answer full hold. Warning criterion is
+//! now vAdj (vertical flip density), not non-white ratio:
+//! non-white 69.6%+vAdj 6.9% passed, 40.2%+vAdj 16% failed.
+//! Relative-saturation penalty replaces absolute chroma
+//! (clustered warm skin/clothes flooded yellow); new hdiff
+//! anisotropic low-vAdj diffusion (--dither hdiff). WTX
+//! heartbeat tot=30 (cold daily card ran 29.7 s, GUI showed
+//! 29/18s). APDU whitelist / PIN-once / no DA/DB unchanged.
 //! v0.6.15 (Gemini review): S(WTX) timeout no longer re-multiplies
 //! WTXM in continue_chain; wait_interrupt polls with a short sleep;
 //! continuous chroma penalty (1.3*(s_px-s_pal)^2) replaces the
@@ -70,7 +83,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.15";
+const VERSION: &str = "0.6.16";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -224,16 +237,19 @@ fn sw_of(resp: &[u8]) -> Option<u16> {
 
 impl IsoDep {
     /// Throttled (1/s) @EVT heartbeat while a blocking D4
-    /// (byte4=0x00) sits in S(WTX) for ~18 s, so the GUI progress
-    /// bar moves instead of looking frozen (Neno review v0.14.0).
-    /// tot=18 is the nominal waveform/power-check duration.
+    /// (byte4=0x00) sits in S(WTX), so the GUI progress bar moves
+    /// instead of looking frozen (Neno review v0.14.0).
+    /// tot=30 is the GUI full-scale only (v0.6.16): waveform time
+    /// is temperature-dependent -- 17 s warm clustered photo,
+    /// 29.7 s cold daily card on 2027-01-01 -- so the old tot=18
+    /// showed 29/18s and a prematurely full bar.
     fn wtx_heartbeat(&mut self, log: &mut Log) {
         let Some(phase) = self.wtx_phase else { return };
         let start = *self.wtx_start.get_or_insert_with(Instant::now);
         let cur = start.elapsed().as_secs();
         if cur != self.wtx_last_emit {
             self.wtx_last_emit = cur;
-            log.event(&format!("phase={phase} cur={cur} tot=18"));
+            log.event(&format!("phase={phase} cur={cur} tot=30"));
         }
     }
 
@@ -477,19 +493,49 @@ fn white_frame_packed() -> Vec<u8> {
     pack_codes(&vec![1u8; IMAGE_W * IMAGE_H])
 }
 
-/// Non-white ratio power-risk warning. Thresholds relaxed in
-/// v0.6.7 per qpoll-lite conclusions: Atkinson-dithered photos
-/// above the old 41% line usually still refresh; coupling fit and
-/// panel temperature matter more. >70% stays a strong warning.
-/// Warning only, never a hard refusal.
-fn ratio_warning(ratio: f64) -> Option<&'static str> {
-    if ratio > 0.70 {
-        Some("STRONG WARNING: non-white ratio >70% — refresh current peak will very likely starve (68CA) and corrupt the waveform; strongly consider a brighter image")
-    } else if ratio > 0.41 {
-        Some("WARNING: non-white ratio >41% — high coverage, but Atkinson-dithered images usually refresh; coupling fit and panel temperature matter more (warm the case, best spot, full precharge)")
+/// Refresh power-risk warning (v0.6.16): the criterion is vAdj
+/// (vertical adjacent-colour-change rate), not non-white ratio.
+/// Hardware 2027-01-01 at 5V full drive: clustered photo
+/// non-white 69.6% + vAdj 6.9% passed D4 0x00 SW=9000, while
+/// Atkinson non-white 40.2% + vAdj 16.0% came out faded with
+/// yellow stripes; 58.5%/vAdj 25% and 71.4%/vAdj 19% got 68CA.
+/// Source lines run vertically, so per-row source switching
+/// (vAdj) sets the charge-pump peak. Non-white only warns at
+/// the extreme >85%. Warning only, never a hard refusal.
+fn vadj_warning(vadj: f64, ratio: f64) -> Option<&'static str> {
+    if vadj > 0.12 {
+        Some("STRONG WARNING: vAdj >12% — vertical flip density will very likely starve the refresh (68CA / faded + yellow stripes); use clustered/hdiff steady dither")
+    } else if vadj > 0.08 {
+        Some("WARNING: vAdj >8% — stripe risk; clustered/hdiff steady dither, warm case and best coupling spot help")
+    } else if ratio > 0.85 {
+        Some("WARNING: non-white ratio >85% — extreme coverage; vAdj is fine but keep the case warm and well aligned")
     } else {
         None
     }
+}
+
+/// Adjacent-colour-change rates of row-major codes, split by
+/// direction: (vAdj, hAdj). Identical definition to web.html
+/// adjRate(): vAdj over W*(H-1) vertical pairs, hAdj over
+/// (W-1)*H horizontal pairs.
+fn adj_rates(codes: &[u8], w: usize, h: usize) -> (f64, f64) {
+    assert_eq!(codes.len(), w * h);
+    let (mut vd, mut hd) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            if x + 1 < w && codes[i] != codes[i + 1] {
+                hd += 1;
+            }
+            if y + 1 < h && codes[i] != codes[i + w] {
+                vd += 1;
+            }
+        }
+    }
+    (
+        vd as f64 / (w * (h - 1)) as f64,
+        hd as f64 / ((w - 1) * h) as f64,
+    )
 }
 
 // ---------- arbitrary image -> A1 frame (--image / --preview) ----------
@@ -504,15 +550,26 @@ fn ratio_warning(ratio: f64) -> Option<&'static str> {
 // density (2026-12-28 portrait, score 18/26, protocol perfect,
 // passes 2, still faded/striped; red was 42747 px). Redmean moves
 // that energy to yellow/white.
-// Continuous chroma penalty (v0.6.15, Gemini review) replaces the
-// v0.6.10 hard low-saturation lock (max-min<28 -> black/white
-// only): distance += 1.3 * (s_px - s_pal)^2 with s = max-min and
-// PALETTE_CHROMA = [0, 0, 245, 200] (black/white/yellow/red).
-// Neutral greys still cannot reach yellow/red (their chroma gap
-// costs ~1.3*245^2), but the transition is now gradual instead
-// of a cliff at spread 28, and pale skin (s~60) lands on white
-// first instead of snapping to yellow. Same formula in web.html
-// nearest() (its ink style still restricts to black/white there).
+// Relative-saturation penalty (v0.6.16, Gemini review) replaces
+// the v0.6.15 absolute-chroma penalty 1.3*(s_px-s_pal)^2,
+// s = max-min, PALETTE_CHROMA = [0, 0, 245, 200]: clustered
+// (no error feedback) warm skin / sunlit clothes flooded solid
+// yellow on hardware 2027-01-01 (yellow 34.3% of frame) because
+// yellow (245,205,0) is the only mid-high-luma colour and
+// redmean weights G x4, while absolute spread overstates the
+// saturation of bright pixels and s_pal 245 vs 200 was
+// asymmetric (warm grey-brown (140,128,112) misjudged red).
+// Now sat_px = (hi-lo)*255/max(hi,32) (relative saturation,
+// dark floor 32 so near-black noise cannot read as saturated),
+// PALETTE_SAT = [0, 0, 255, 255] symmetric, per-colour weights
+// SAT_WEIGHT = [2.0, 2.0, 3.6, 2.2]: yellow needs the higher
+// purity bar to keep warm skin/clothes on white. Verified
+// points: (206,163,114)->white, (245,195,125)->white,
+// (140,128,112)->black, (250,225,90)->yellow,
+// (245,185,60)->yellow, (245,115,15)->yellow (orange mixes
+// Y/R under diffusion), (12,8,2)->black. Same formula in
+// web.html nearest() (its ink style still restricts to
+// black/white there).
 //
 // Error diffusion (Atkinson default, damped Floyd-Steinberg via
 // --dither floyd) runs serpentine (alternate rows scan
@@ -535,9 +592,10 @@ fn ratio_warning(ratio: f64) -> Option<&'static str> {
 // solid areas and typically fewer D3 packets -- at the cost of
 // banding on photos.
 const PALETTE_RGB: [[u8; 3]; 4] = [[0, 0, 0], [255, 255, 255], [245, 205, 0], [200, 0, 0]];
-/// Palette chroma (max-min per colour, code order B/W/Y/R).
-const PALETTE_CHROMA: [f32; 4] = [0.0, 0.0, 245.0, 200.0];
-const CHROMA_PENALTY: f32 = 1.3;
+/// Palette relative saturation (code order B/W/Y/R).
+const PALETTE_SAT: [f32; 4] = [0.0, 0.0, 255.0, 255.0];
+/// Saturation-penalty weight per colour; yellow higher (see above).
+const SAT_WEIGHT: [f32; 4] = [2.0, 2.0, 3.6, 2.2];
 
 /// Redmean distance (squared): R/B weights depend on the mean red
 /// level, G weight fixed at 4. Same formula in web.html nearest().
@@ -549,21 +607,33 @@ fn redmean_dist(rgb: [f32; 3], pal: [u8; 3]) -> f32 {
     (2.0 + rm / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rm) / 256.0) * db * db
 }
 
-fn nearest_code(rgb: [f32; 3]) -> u8 {
+/// Nearest palette code with optional vertical hysteresis:
+/// when `prev_above` is set, that colour's distance is scaled
+/// by `hyst` (<1 favours continuing the colour above, used by
+/// hdiff to keep vAdj low; real edges differ by far more than
+/// the discount, so 1px detail survives).
+fn nearest_code_hyst(rgb: [f32; 3], prev_above: Option<u8>, hyst: f32) -> u8 {
     let hi = rgb[0].max(rgb[1]).max(rgb[2]);
     let lo = rgb[0].min(rgb[1]).min(rgb[2]);
-    let s_px = hi - lo;
+    let sat_px = (hi - lo) * 255.0 / hi.max(32.0);
     let mut best = 0u8;
     let mut best_d = f32::INFINITY;
     for (i, p) in PALETTE_RGB.iter().enumerate() {
-        let ds = s_px - PALETTE_CHROMA[i];
-        let d = redmean_dist(rgb, *p) + CHROMA_PENALTY * ds * ds;
+        let ds = sat_px - PALETTE_SAT[i];
+        let mut d = redmean_dist(rgb, *p) + SAT_WEIGHT[i] * ds * ds;
+        if prev_above == Some(i as u8) {
+            d *= hyst;
+        }
         if d < best_d {
             best_d = d;
             best = i as u8;
         }
     }
     best
+}
+
+fn nearest_code(rgb: [f32; 3]) -> u8 {
+    nearest_code_hyst(rgb, None, 1.0)
 }
 
 /// How --image pixels map to palette codes. Atkinson is the
@@ -573,6 +643,7 @@ fn nearest_code(rgb: [f32; 3]) -> u8 {
 enum DitherMode {
     Atkinson,
     Floyd,
+    Hdiff,
     Nearest,
 }
 
@@ -581,6 +652,7 @@ impl DitherMode {
         match self {
             DitherMode::Atkinson => "Atkinson",
             DitherMode::Floyd => "Floyd-Steinberg (damped 0.80)",
+            DitherMode::Hdiff => "hdiff (anisotropic low-vAdj)",
             DitherMode::Nearest => "nearest, no dither",
         }
     }
@@ -599,7 +671,10 @@ impl DitherMode {
 /// halved before spreading (see the palette comment above).
 fn dither_diffusion(pixels: &[[f32; 3]], w: usize, h: usize, mode: DitherMode) -> Vec<u8> {
     assert_eq!(pixels.len(), w * h);
-    assert!(mode != DitherMode::Nearest, "nearest has no diffusion");
+    assert!(
+        mode != DitherMode::Nearest && mode != DitherMode::Hdiff,
+        "nearest/hdiff have their own paths"
+    );
     const ATKINSON: [(isize, isize, f32); 6] = [
         (1, 0, 0.125),
         (2, 0, 0.125),
@@ -617,7 +692,7 @@ fn dither_diffusion(pixels: &[[f32; 3]], w: usize, h: usize, mode: DitherMode) -
     let kernel: &[(isize, isize, f32)] = match mode {
         DitherMode::Atkinson => &ATKINSON,
         DitherMode::Floyd => &FLOYD,
-        DitherMode::Nearest => unreachable!(),
+        DitherMode::Nearest | DitherMode::Hdiff => unreachable!(),
     };
     let mut buf: Vec<[f32; 3]> = pixels.to_vec();
     let mut codes = vec![0u8; w * h];
@@ -657,6 +732,48 @@ fn dither_atkinson(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
 
 fn dither_floyd(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
     dither_diffusion(pixels, w, h, DitherMode::Floyd)
+}
+
+/// Anisotropic low-vAdj diffusion ("细腻稳刷", v0.6.16 Gemini
+/// review): source lines only fear vertical flips, so put the
+/// diffusion energy horizontally (full 1px detail: hair, R/Y
+/// column interleave for orange at 233 PPI) and lock column
+/// continuity vertically. Same L->R scan every row (serpentine
+/// would phase-shift odd rows and double vAdj), kernel
+/// (1,0)=0.50 (2,0)=0.20 (0,1)=0.05 (total damping 0.75, like
+/// Atkinson), vertical hysteresis 0.72 (review's 0.82 measured vAdj 8.3-9.6% offline on the sunset crop, above the 8% steady budget; its own 0.72 fallback measured 5.2-6.4%) on the colour above,
+/// error clamp [-64,64], blue error halved. Same math in
+/// web.html ditherHdiff().
+fn dither_hdiff(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
+    assert_eq!(pixels.len(), w * h);
+    const KERNEL: [(usize, usize, f32); 3] = [(1, 0, 0.50), (2, 0, 0.20), (0, 1, 0.05)];
+    let mut buf: Vec<[f32; 3]> = pixels.to_vec();
+    let mut codes = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = y * w + x;
+            let old = buf[idx].map(|c| c.clamp(0.0, 255.0));
+            let prev = if y > 0 { Some(codes[idx - w]) } else { None };
+            let code = nearest_code_hyst(old, prev, 0.72);
+            codes[idx] = code;
+            let pal = PALETTE_RGB[code as usize];
+            let err = [
+                (old[0] - pal[0] as f32).clamp(-64.0, 64.0),
+                (old[1] - pal[1] as f32).clamp(-64.0, 64.0),
+                (old[2] - pal[2] as f32).clamp(-64.0, 64.0) * 0.5,
+            ];
+            for &(dx, dy, weight) in &KERNEL {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < w && ny < h {
+                    let n = &mut buf[ny * w + nx];
+                    for c in 0..3 {
+                        n[c] += err[c] * weight;
+                    }
+                }
+            }
+        }
+    }
+    codes
 }
 
 /// No-dither mapping (--nearest): each pixel independently to its
@@ -780,6 +897,7 @@ fn convert_image_file(path: &str, mode: DitherMode) -> Result<ConvertedImage, St
         DitherMode::Atkinson | DitherMode::Floyd => {
             dither_diffusion(&pixels, IMAGE_W, IMAGE_H, mode)
         }
+        DitherMode::Hdiff => dither_hdiff(&pixels, IMAGE_W, IMAGE_H),
     };
     let packed = pack_codes(&codes);
     Ok(ConvertedImage { src_w, src_h, codes, packed })
@@ -843,7 +961,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
         // 20-30 s, silent sleep hold, single pass. The old defaults
         // (feed hold, 5 s precharge) were the opposite and failed.
         precharge_secs: 30,
-        d4_byte: 0x80,
+        d4_byte: 0x00,
         hold: HoldMode::Sleep,
         hold_secs: 20,
         passes: 1,
@@ -876,9 +994,10 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
                 match argv.get(i).map(|s| s.as_str()) {
                     Some("atkinson") => a.dither = DitherMode::Atkinson,
                     Some("floyd") => a.dither = DitherMode::Floyd,
+                    Some("hdiff") => a.dither = DitherMode::Hdiff,
                     Some("nearest") => a.dither = DitherMode::Nearest,
                     other => {
-                        eprintln!("bad --dither value: {other:?} (atkinson|floyd|nearest)");
+                        eprintln!("bad --dither value: {other:?} (atkinson|floyd|hdiff|nearest)");
                         return Err(2);
                     }
                 }
@@ -925,7 +1044,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
             "--d4-byte" => {
                 i += 1;
                 if let Some(v) = argv.get(i) {
-                    a.d4_byte = u8::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0x80);
+                    a.d4_byte = u8::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0x00);
                 }
             }
             "--hold" => {
@@ -956,9 +1075,9 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
             "--help" | "-h" => {
                 println!(
                     "nova-write v{VERSION} — write an image to the Huawei Nova e-ink case via Cap ST25R3916\n\
-                     usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--dither atkinson|floyd|nearest] [--nearest] [--preview OUT.png]\n\
+                     usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--dither atkinson|floyd|hdiff|nearest] [--nearest] [--preview OUT.png]\n\
                      \x20      [--precharge-seconds 30] [--hold sleep|feed|sparse] [--hold-seconds 20] [--passes 1] [--pre-flush]\n\
-                     \x20      [--d4-byte 80] [--tx-driver D0] [--spi /dev/spidev0.2] [--no-power] [--log PATH] [--events]\n\
+                     \x20      [--d4-byte 00] [--tx-driver D0] [--spi /dev/spidev0.2] [--no-power] [--log PATH] [--events]\n\
                      \n\
                      settled recipe (hardware-verified 2026-12-22): best coupling spot (--scan score ~18/26),\n\
                      \x20 precharge 20-30 s, silent sleep hold, single pass:\n\
@@ -966,17 +1085,20 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
                      \n\
                      --image PATH: PNG/JPEG, center-cropped to 552x768 aspect, Atkinson-dithered to\n\
                      \x20 black(0,0,0)/white(255,255,255)/yellow(245,205,0)/red(200,0,0) (redmean nearest).\n\
-                     --dither atkinson (DEFAULT) | floyd | nearest: error-diffusion mode.\n\
-                     \x20 atkinson: serpentine, spreads 6/8 of the clamped error (lowest flip\n\
-                     \x20 density / refresh current). floyd: Floyd-Steinberg damped 0.80, finer\n\
-                     \x20 halftone at higher flip density. nearest: no dithering.\n\
+                     --dither atkinson (DEFAULT) | floyd | hdiff | nearest: error-diffusion mode.\n\
+                     \x20 atkinson: serpentine, spreads 6/8 of the clamped error. floyd:\n\
+                     \x20 Floyd-Steinberg damped 0.80, finer halftone at higher flip density.\n\
+                     \x20 hdiff: anisotropic low-vAdj diffusion (horizontal kernel + vertical\n\
+                     \x20 hysteresis) for fine detail under the vAdj<8% steady-write budget.\n\
+                     \x20 nearest: no dithering.\n\
                      --nearest: alias for --dither nearest — each pixel maps to its nearest\n\
                      \x20 palette colour. For flat-colour artwork (daily card, web uploads):\n\
                      \x20 solid areas stay solid, no speckle, typically fewer D3 packets.\n\
                      \x20 Photos band; default Atkinson stays better there.\n\
                      \x20 Applies to --image conversion, so --preview shows exactly what is written.\n\
-                     \x20 Without --image the built-in Buzz card is sent. Non-white ratio is printed:\n\
-                     \x20 >41% coverage note, >70% strong warning (refresh may starve, 68CA).\n\
+                     \x20 Without --image the built-in Buzz card is sent. vAdj (vertical flip\n\
+                     \x20 density) is printed: >8% stripe-risk note, >12% strong warning\n\
+                     \x20 (refresh may starve, 68CA); non-white ratio alone does not warn.\n\
                      --preview OUT.png: export the converted result as PNG. Without --write-test/--scan\n\
                      \x20 this only converts and exits (no hardware touched) — check before writing.\n\
                      default mode is DRY-RUN (wake/D1/D8/PIN only, no image sent);\n\
@@ -1406,10 +1528,40 @@ fn field_hold<B: chip::Bus>(
     Ok(())
 }
 
+/// How a D4 refresh ended. Ok = SW 9000. LowPower = explicit
+/// SW 68CA, OtherSw = explicit other SW: the board answered, so
+/// it has left the refresh-blocking flow (v0.6.16 Gemini review
+/// inference -- a long hold after an explicit rejection buys
+/// nothing). NoAnswer = comms timeout, waveform may still be
+/// executing, keep the full hold. 68CA is never auto-retried
+/// with byte4=0x80 (hardware: same image under 0x80 returns a
+/// fake 9000 and still prints faded/striped).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum D4State {
+    Ok,
+    LowPower,
+    OtherSw,
+    NoAnswer,
+}
+
+/// Hold length after a D4, by byte4 and outcome.
+fn d4_hold_secs(d4_byte: u8, state: D4State, full_hold_secs: u64) -> u64 {
+    if d4_byte == 0x00 {
+        match state {
+            // Waveform already finished when 0x00 returns 9000.
+            D4State::Ok => 5,
+            // Board explicitly rejected: short discharge hold.
+            D4State::LowPower | D4State::OtherSw => 3,
+            D4State::NoAnswer => full_hold_secs,
+        }
+    } else {
+        full_hold_secs
+    }
+}
+
 /// One D4 refresh + field hold. `label` is "pre-flush" or
 /// "pass N/M". Returns (note, ok): ok=false on non-9000 SW or
-/// no-answer (D4 is never resent; the hold still runs because the
-/// refresh may already be executing). Abort -> Err(130).
+/// no-answer (D4 is never resent). Abort -> Err(130).
 fn d4_and_hold<B: chip::Bus>(
     chip: &mut Chip<B>,
     iso: &mut IsoDep,
@@ -1419,7 +1571,7 @@ fn d4_and_hold<B: chip::Bus>(
     event_phase: &str,
 ) -> Result<(String, bool), i32> {
     check_abort(chip, log, event_phase)?;
-    // Blocking power-check D4 (byte4=0x00) sits in S(WTX) ~18 s:
+    // Blocking power-check D4 (byte4=0x00) sits in S(WTX) ~17-30 s:
     // heartbeat @EVT so the GUI bar moves (target: phase=d4,
     // pre-flush: phase=flush-hold). 0x80 returns in ~2.2 s, no
     // heartbeat needed.
@@ -1436,33 +1588,36 @@ fn d4_and_hold<B: chip::Bus>(
         hex(&d4_apdu),
         args.d4_byte
     ));
-    let (note, ok) = match iso.apdu(chip, log, &d4_apdu, "D4") {
+    let (note, state) = match iso.apdu(chip, log, &d4_apdu, "D4") {
         Ok(resp) => {
             let sw = sw_of(&resp).unwrap_or(0);
             log.line(&format!("{label} D4 SW={sw:04X}"));
-            if sw == 0x68CA {
-                log.line("D4=68CA low voltage: refresh may not complete; still holding field, do not move");
-            }
-            (format!("{label} D4 SW={sw:04X}"), sw == 0x9000)
+            let state = match sw {
+                0x9000 => D4State::Ok,
+                0x68CA => {
+                    log.line("D4=68CA low voltage: board rejected the refresh (vAdj too high / weak coupling); NOT retrying with 0x80");
+                    D4State::LowPower
+                }
+                _ => D4State::OtherSw,
+            };
+            (format!("{label} D4 SW={sw:04X}"), state)
         }
         Err(e) if e == ABORT_SENTINEL => return Err(130),
         Err(e) => {
             // D4 may already be executing; never resend.
             log.line(&format!("{label} D4 no answer ({e}); NOT resending, holding field anyway"));
-            (format!("{label} D4 no answer"), false)
+            (format!("{label} D4 no answer"), D4State::NoAnswer)
         }
     };
     iso.wtx_phase = None;
-    // byte4=0x00 only returns after the waveform finished (real
-    // power check), so a full silent hold after success is wasted
-    // time: shrink to 5 s. On 68CA/no-answer keep the full hold —
-    // the refresh may still be executing underpowered.
-    let hold_secs = if args.d4_byte == 0x00 && ok {
-        log.line("D4 byte4=0x00 returned after waveform: hold shrunk to 5 s");
-        5
-    } else {
-        args.hold_secs
-    };
+    let hold_secs = d4_hold_secs(args.d4_byte, state, args.hold_secs);
+    if args.d4_byte == 0x00 && hold_secs != args.hold_secs {
+        log.line(&format!(
+            "D4 byte4=0x00 state {state:?}: hold {hold_secs} s (full would be {} s)",
+            args.hold_secs
+        ));
+    }
+    let ok = state == D4State::Ok;
     field_hold(chip, iso, log, args, event_phase, hold_secs)?;
     Ok((note, ok))
 }
@@ -1540,6 +1695,7 @@ fn run() -> Result<(), i32> {
     };
     let ratio = nonwhite_ratio(&packed);
     let counts = code_counts(&codes);
+    let (vadj, hadj) = adj_rates(&codes, IMAGE_W, IMAGE_H);
     let (packets, compressed_total) = match build_d3_packets(&packed) {
         Ok(v) => v,
         Err(e) => {
@@ -1548,26 +1704,30 @@ fn run() -> Result<(), i32> {
         }
     };
     log.line(&format!(
-        "image: {image_label}; {IMAGE_W}x{IMAGE_H} A1 2bpp, raw {} bytes, non-white ratio {:.1}% (black {} / white {} / yellow {} / red {}), LZO compressed {} bytes in {} D3 packets (all blocks round-trip verified)",
+        "image: {image_label}; {IMAGE_W}x{IMAGE_H} A1 2bpp, raw {} bytes, non-white ratio {:.1}% (black {} / white {} / yellow {} / red {}), vAdj {:.1}% hAdj {:.1}%, LZO compressed {} bytes in {} D3 packets (all blocks round-trip verified)",
         packed.len(),
         ratio * 100.0,
         counts[0],
         counts[1],
         counts[2],
         counts[3],
+        vadj * 100.0,
+        hadj * 100.0,
         compressed_total,
         packets.len()
     ));
     log.event(&format!(
-        "stats ratio={:.1} packets={} black={} white={} yellow={} red={}",
+        "stats ratio={:.1} vadj={:.1} hadj={:.1} packets={} black={} white={} yellow={} red={}",
         ratio * 100.0,
+        vadj * 100.0,
+        hadj * 100.0,
         packets.len(),
         counts[0],
         counts[1],
         counts[2],
         counts[3]
     ));
-    if let Some(w) = ratio_warning(ratio) {
+    if let Some(w) = vadj_warning(vadj, ratio) {
         log.line(w);
     }
     // Pre-flush white frame plan (v0.6.9), built before hardware so
@@ -2058,8 +2218,8 @@ mod tests {
         assert!(solid([0.0, 0.0, 0.0]).iter().all(|&c| c == 0));
         assert!(solid([200.0, 0.0, 0.0]).iter().all(|&c| c == 3));
         assert!(solid([245.0, 205.0, 0.0]).iter().all(|&c| c == 2));
-        // Mid grey halftones pure black/white: the chroma penalty
-        // (v0.6.15; v0.6.10 hard lock before it) keeps neutral
+        // Mid grey halftones pure black/white: the saturation
+        // penalty (v0.6.16; chroma penalty v0.6.15 before it) keeps neutral
         // greys out of yellow/red (redmean alone judged grey 128
         // nearer yellow).
         let grey = solid([128.0, 128.0, 128.0]);
@@ -2070,13 +2230,46 @@ mod tests {
     }
 
     #[test]
-    fn ratio_warning_thresholds() {
-        assert!(ratio_warning(0.13).is_none());
-        assert!(ratio_warning(0.41).is_none());
-        assert!(ratio_warning(0.42).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.70).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.71).unwrap().starts_with("STRONG WARNING"));
-        assert!(ratio_warning(0.90).unwrap().starts_with("STRONG WARNING"));
+    fn vadj_warning_thresholds() {
+        // Hardware 2027-01-01: 69.6% non-white + vAdj 6.9% passed,
+        // 40.2% + vAdj 16% failed -- vAdj is the criterion.
+        assert!(vadj_warning(0.069, 0.696).is_none());
+        assert!(vadj_warning(0.08, 0.50).is_none());
+        assert!(vadj_warning(0.081, 0.50).unwrap().starts_with("WARNING"));
+        assert!(vadj_warning(0.12, 0.50).unwrap().starts_with("WARNING"));
+        assert!(vadj_warning(0.121, 0.50).unwrap().starts_with("STRONG WARNING"));
+        assert!(vadj_warning(0.16, 0.402).unwrap().starts_with("STRONG WARNING"));
+        // Non-white alone only warns at the extreme.
+        assert!(vadj_warning(0.05, 0.85).is_none());
+        assert!(vadj_warning(0.05, 0.86).unwrap().starts_with("WARNING"));
+    }
+
+    #[test]
+    fn adj_rates_known_patterns() {
+        // Solid: no flips. Vertical stripes (colour varies by x):
+        // vAdj 0, hAdj 1. Horizontal stripes: vAdj 1, hAdj 0.
+        assert_eq!(adj_rates(&vec![1u8; 16], 4, 4), (0.0, 0.0));
+        let vstripes: Vec<u8> = (0..16).map(|i| (i % 4 % 2) as u8).collect();
+        assert_eq!(adj_rates(&vstripes, 4, 4), (0.0, 1.0));
+        let hstripes: Vec<u8> = (0..16).map(|i| ((i / 4) % 2) as u8).collect();
+        assert_eq!(adj_rates(&hstripes, 4, 4), (1.0, 0.0));
+        // Checkerboard flips both ways.
+        let chk: Vec<u8> = (0..16).map(|i| ((i % 4 + i / 4) % 2) as u8).collect();
+        assert_eq!(adj_rates(&chk, 4, 4), (1.0, 1.0));
+    }
+
+    #[test]
+    fn d4_hold_secs_by_state() {
+        assert_eq!(d4_hold_secs(0x00, D4State::Ok, 35), 5);
+        assert_eq!(d4_hold_secs(0x00, D4State::LowPower, 35), 3);
+        assert_eq!(d4_hold_secs(0x00, D4State::OtherSw, 35), 3);
+        assert_eq!(d4_hold_secs(0x00, D4State::NoAnswer, 35), 35);
+        assert_eq!(d4_hold_secs(0x80, D4State::Ok, 35), 35);
+        assert_eq!(d4_hold_secs(0x80, D4State::LowPower, 35), 35);
+        assert_eq!(d4_hold_secs(0x80, D4State::NoAnswer, 35), 35);
+        // CLI default is now the real power check.
+        let argv = vec!["nova-write".to_string()];
+        assert_eq!(parse_args_from(&argv).unwrap().d4_byte, 0x00);
     }
 
     #[test]
@@ -2183,14 +2376,15 @@ mod tests {
 
     #[test]
     fn nearest_intermediate_colour_mapping() {
-        // Redmean + chroma-penalty expectations (v0.6.15:
-        // d += 1.3*(s_px-s_pal)^2, s=max-min, chroma [0,0,245,200];
-        // replaces the v0.6.10 max-min<28 hard lock).
+        // Redmean + relative-saturation penalty expectations
+        // (v0.6.16: sat=(hi-lo)*255/max(hi,32), PAL_SAT
+        // [0,0,255,255], SAT_W [2.0,2.0,3.6,2.2]; replaces the
+        // v0.6.15 absolute-chroma penalty).
         let one = |rgb: [f32; 3]| map_nearest(&[rgb], 1, 1)[0];
         assert_eq!(one([128.0, 128.0, 128.0]), 1); // pure grey -> white, zero yellow (redmean alone said yellow)
         assert_eq!(one([135.0, 130.0, 120.0]), 1); // faint warm grey -> white, not yellow
         assert_eq!(one([140.0, 128.0, 118.0]), 1); // warm grey, spread 22 -> white
-        assert_eq!(one([150.0, 128.0, 110.0]), 2); // spread 40 -> yellow
+        assert_eq!(one([150.0, 128.0, 110.0]), 1); // earthy grey -> white (was yellow v0.6.15)
         assert_eq!(one([245.0, 115.0, 15.0]), 2); // saturated orange -> yellow (red acceptable, yellow nearer)
         assert_eq!(one([128.0, 120.0, 120.0]), 0); // faint pink grey -> black, not red
         assert_eq!(one([100.0, 100.0, 100.0]), 0); // darker grey -> black
@@ -2205,7 +2399,14 @@ mod tests {
         assert_eq!(one([242.0, 205.0, 180.0]), 1); // light skin -> white
         assert_eq!(one([235.0, 195.0, 175.0]), 1); // pale skin -> white first (chroma penalty)
         assert_eq!(one([225.0, 175.0, 145.0]), 1); // mid skin -> white (was yellow pre-v0.6.15)
-        assert_eq!(one([215.0, 160.0, 130.0]), 2); // deeper skin -> yellow, still not red
+        assert_eq!(one([215.0, 160.0, 130.0]), 1); // deeper skin -> white (was yellow v0.6.15)
+        // v0.6.16 regression points (Gemini review, offline-verified):
+        assert_eq!(one([140.0, 128.0, 112.0]), 0); // warm grey-brown -> black (was red speckle)
+        assert_eq!(one([206.0, 163.0, 114.0]), 1); // shadow warm skin/clothes -> white (was solid yellow)
+        assert_eq!(one([245.0, 195.0, 125.0]), 1); // sunlit warm white clothes -> white
+        assert_eq!(one([250.0, 225.0, 90.0]), 2); // vivid goose yellow stays yellow
+        assert_eq!(one([245.0, 185.0, 60.0]), 2); // sunset gold stays yellow
+        assert_eq!(one([12.0, 8.0, 2.0]), 0); // dark noise -> black (hi floor 32)
         // Out-of-range inputs clamp instead of wrapping.
         assert_eq!(one([300.0, 300.0, 300.0]), 1);
         assert_eq!(one([-5.0, -5.0, -5.0]), 0);
@@ -2254,7 +2455,8 @@ mod tests {
             dither_atkinson(&[[130.0, 130.0, 130.0], [140.0, 140.0, 140.0]], 2, 1),
             vec![1, 1]
         );
-        // Serpentine scan + clamp + blue halving + kernel weights,
+        // Serpentine scan + clamp + blue halving + kernel weights
+        // (vectors re-pinned v0.6.16 for the saturation penalty),
         // pinned exactly on an 8x4 gradient (odd rows right-to-left
         // with mirrored kernel; a plain left-to-right scan differs).
         let (w, h) = (8usize, 4usize);
@@ -2270,13 +2472,13 @@ mod tests {
         }
         assert_eq!(
             dither_atkinson(&pix, w, h),
-            vec![2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 0, 2, 2, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1, 3, 0, 0,
-                 0, 0, 0, 1, 3, 3]
+            vec![2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 1, 0, 1, 1, 3, 3, 2, 0, 0, 1, 1, 3, 2, 0,
+                 0, 0, 0, 1, 0, 3]
         );
         assert_eq!(
             dither_floyd(&pix, w, h),
-            vec![2, 2, 2, 2, 1, 1, 1, 1, 0, 2, 0, 2, 0, 1, 0, 1, 0, 2, 0, 1, 0, 1, 1, 3, 0, 0,
-                 0, 0, 1, 0, 3, 1]
+            vec![2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 1, 0, 1, 0, 1, 3, 2, 0, 0, 1, 0, 1, 1, 2, 0,
+                 1, 0, 1, 0, 1, 3]
         );
         // CLI: default Atkinson, --dither floyd/nearest, --nearest alias.
         let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -2290,5 +2492,24 @@ mod tests {
             DitherMode::Nearest
         );
         assert!(parse_args_from(&argv(&["nova-write", "--dither", "bayer"])).is_err());
+        assert_eq!(
+            parse_args_from(&argv(&["nova-write", "--dither", "hdiff"])).unwrap().dither,
+            DitherMode::Hdiff
+        );
+        // hdiff: grey stays B/W halftone with low vAdj (columns
+        // locked), orange mixes Y/R only, solid white exact.
+        let grey = dither_hdiff(&vec![[128.0, 128.0, 128.0]; 64 * 64], 64, 64);
+        let c = code_counts(&grey);
+        assert_eq!(c[2] + c[3], 0, "hdiff grey speckle {c:?}");
+        assert!(c[0] > 0 && c[1] > 0, "hdiff grey should halftone {c:?}");
+        let (gv, _) = adj_rates(&grey, 64, 64);
+        assert!(gv < 0.08, "hdiff grey vAdj {gv}");
+        let orange = dither_hdiff(&vec![[245.0, 115.0, 15.0]; 64 * 64], 64, 64);
+        let c = code_counts(&orange);
+        assert_eq!(c[0] + c[1], 0, "hdiff orange B/W speckle {c:?}");
+        assert!(c[2] > 0 && c[3] > 0, "hdiff orange should mix Y/R {c:?}");
+        assert!(dither_hdiff(&vec![[255.0, 255.0, 255.0]; 64], 8, 8)
+            .iter()
+            .all(|&c| c == 1));
     }
 }

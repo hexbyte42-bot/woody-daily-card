@@ -6,8 +6,60 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.7**, nova-write **v0.6.15**.
+Current versions: nova-case-app **v0.14.8**, nova-write **v0.6.16**.
 Detailed per-version notes: see `README-app.md`.
+
+## Gemini review — v0.14.8 / nova-write v0.6.16
+
+v0.14.8 (2027-01-01) lands the Gemini review of v0.14.7 after
+the 5V full-drive hardware session: daily card D4 byte4=0x00
+SW=9000 (29.7 s cold), clustered sunset photo non-white
+69.6%/vAdj 6.9% SW=9000 and solid (but skin/clothes flooded
+yellow), Atkinson 71.4%/vAdj 19% and 58.5%/25% 68CA, 40.2%/16%
+faded+striped under 0x80. Conclusion: vAdj is the refresh
+power bottleneck, not non-white coverage.
+
+- **D4 default 0x00** (real power check) in nova-write and
+  Params; 0x80 stays in Advanced as "no-check". 68CA is never
+  auto-retried with 0x80. Hold after 0x00: SW=9000 -> 5 s,
+  explicit SW rejection (68CA/other) -> 3 s discharge,
+  no-answer -> full hold. `d4_byte` is session-only and was
+  never persisted to config.toml, so no migration: the new
+  default applies on the next app start after upgrade, no
+  manual toggle needed (hold_seconds/pre_flush config values
+  still win as before).
+- **Warning criterion = vAdj** everywhere: >8% warn, >12%
+  strong (confirm gate), non-white only notes >85%, hAdj
+  display-only. nova-write logs vAdj/hAdj in the image line
+  and `@EVT stats`; Preview headline is `vAdj X.X%` (small
+  `nw XX%`); web stat line uses the same criterion, with a one-tap
+  "switch to clustered steady" button when vAdj>12% outside
+  a steady tier (never switches silently).
+- **Relative-saturation penalty** replaces absolute chroma
+  (JS+Rust, 5832-point grid 0 mismatches): sat=(hi-lo)*255/
+  max(hi,32), PAL_SAT=[0,0,255,255], SAT_W=[2.0,2.0,3.6,2.2].
+  Warm skin/clothes no longer flood yellow; warm grey-brown
+  (140,128,112) black not red; vivid yellow/gold stay yellow.
+- **New web tier 细腻稳刷 (hdiff)**: anisotropic diffusion,
+  same-direction scan, horizontal kernel 0.50/0.20 + 0.05
+  down, vertical hysteresis 0.72 (0.82 measured vAdj 8.3-9.6% offline, above the 8% budget; review fallback 0.72 measured 5.2-6.4%); nova-write `--dither hdiff`.
+  Optional tier for now; clustered stays the web default
+  until hardware A/B.
+- GUI/web fixes: REFRESH Ns elapsed only (WTX heartbeat
+  tot=30 full-scale; no more 29/18s), LOW POWER summary hint
+  "lower vAdj / re-align", ETA 0x00 = 22+5 s, web conn RAII
+  guard, 30 s total read deadline, run_web_ui dirty-flag
+  flush, Bayer-amplitude row greyed outside Bayer tier
+  (incl. initial state).
+
+**Real-device test order:** (1) sunset image in web 细腻稳刷
+(hdiff) tier, write with new default D4 0x00: SW=9000? hair/
+orange vs clustered, skin yellow gone? (2) vAdj calibration:
+write the four synthetic `web-diag-vadj-{08,10,12,14}.png`
+(50% non-white, exact vAdj) with D4 0x00 to pin the 5V
+threshold; (3) daily card write (default 0x00 now) + check
+REFRESH seconds display; (4) clustered sunset again for the
+yellow-flood fix A/B.
 
 ## Gemini review — v0.14.7 / nova-write v0.6.15
 
