@@ -5,10 +5,13 @@ Every output pixel is one of the exact nova-write panel colours:
 K=(0,0,0), W=(255,255,255), Y=(245,205,0), R=(200,0,0).
 Outlines are >=4px so pigment strokes stay crisp on physical e-ink.
 """
+import argparse
 import math
 import os
 import sys
 from PIL import Image, ImageDraw
+
+PAL4 = [(0, 0, 0), (255, 255, 255), (245, 205, 0), (200, 0, 0)]
 
 W, H = 552, 768
 K = (0, 0, 0)
@@ -24,16 +27,62 @@ def cloud(d, x, y, w, color=WHT, outline=None):
     d.ellipse([x + w - 48, y - 3, x + w - 20, y + h + 2], fill=color)
 
 
-def draw_poster(out_path):
-    im = Image.new("RGB", (W, H), WHT)
-    d = ImageDraw.Draw(im)
+def am_screen_matrix(p):
+    # AM clustered-dot (halftone) screen: innermost pixels grow together into solid
+    # circular dots, so both horizontal and vertical neighbours share dot interiors.
+    # Rank / (N-1) gives exact area fraction alpha for any mix ratio.
+    c = (p - 1) / 2.0
+    coords = [(x, y) for y in range(p) for x in range(p)]
+    coords.sort(key=lambda t: ((t[0] - c) ** 2 + (t[1] - c) ** 2, (t[0] * 13 + t[1] * 7) % 5))
+    tv = [[0.0] * p for _ in range(p)]
+    for rank, (x, y) in enumerate(coords):
+        tv[y][x] = rank / (p * p - 1)
+    return tv
 
-    # Horizon yellow sky band.
-    d.rectangle([28, 290, W - 28, 455], fill=Y)
+
+def bokashi_sky(im, rich, screen_p=12):
+    px = im.load()
+    if not rich:
+        for y in range(290, 456):
+            for x in range(28, W - 28 + 1):
+                px[x, y] = Y
+        return
+    # Smooth ukiyo-e bokashi: paper white -> gold via W+Y, then gold -> warm orange via Y+R.
+    # Both segments meet at pure Y so there is no mid-blend pair discontinuity.
+    tv = am_screen_matrix(screen_p)
+    for y in range(28, 455):
+        if y < 132:
+            c1, c2, a = 1, 2, 0.15 + 0.85 * (y - 28) / 104.0
+        elif y < 320:
+            c1, c2, a = 2, 3, 0.62 * (y - 132) / 188.0
+        else:
+            c1, c2, a = 2, 3, 0.62 - 0.30 * (y - 320) / 135.0
+        for x in range(28, W - 28 + 1):
+            px[x, y] = PAL4[c2 if tv[y % screen_p][x % screen_p] < a else c1]
+
+
+def add_screentone(im, polygon_pts, color, spacing=11, radius=2):
+    # Render regular manga screentone dots clipped cleanly to a polygon.
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).polygon(polygon_pts, fill=255)
+    px, mp = im.load(), mask.load()
+    for gy in range(0, H, spacing):
+        for gx in range(0, W, spacing):
+            cx = gx + (spacing // 2 if (gy // spacing) % 2 else 0)
+            for yy in range(max(0, gy - radius), min(H, gy + radius + 1)):
+                for xx in range(max(0, cx - radius), min(W, cx + radius + 1)):
+                    if (xx - cx) ** 2 + (yy - gy) ** 2 <= radius * radius and mp[xx, yy]:
+                        px[xx, yy] = color
+
+
+def draw_poster(out_path, rich=False, screen_p=12):
+    im = Image.new("RGB", (W, H), WHT)
+    bokashi_sky(im, rich, screen_p)
+    d = ImageDraw.Draw(im)
 
     # Big rising red sun (drawn before Fuji so peak overlaps it).
     cx, cy, sr = 300, 255, 96
-    d.ellipse([cx - sr, cy - sr, cx + sr, cy + sr], fill=R)
+    d.ellipse([cx - sr, cy - sr, cx + sr, cy + sr], fill=R, outline=K if rich else None, width=5)
 
     # Ukiyo-e flat cloud ribbons across sky/sun.
     for x, y, w in [(58, 140, 150), (330, 108, 140), (70, 226, 115), (385, 222, 105),
@@ -49,6 +98,9 @@ def draw_poster(out_path):
     ridge = [(30, 445), (95, 402), (150, 428), (205, 390), (260, 425),
              (360, 392), (425, 420), (475, 396), (522, 430), (522, 530), (30, 530)]
     d.polygon(ridge, fill=R)
+    if rich:
+        # Manga screentone dots (dark K dots on warm red ridge shadow).
+        add_screentone(im, [(340, 388), (522, 396), (522, 448), (340, 448)], K, spacing=10, radius=2)
     d.line(ridge[:9], fill=K, width=5, joint="curve")
 
     # Mount Fuji: gold lit left slope, dark right slope, crisp outlines, white snowcap.
@@ -62,6 +114,8 @@ def draw_poster(out_path):
     d.polygon(shadow, fill=K)
     for off in range(0, 90, 18):
         d.line([(306 + off // 2, 285 + off), (344 + off * 1.4, 485)], fill=Y, width=3)
+    if rich:
+        add_screentone(im, [(362, 396), (408, 402), (470, 486), (368, 488)], Y, spacing=11, radius=2)
     # Red sunlit accent facet on lower-left slope.
     d.polygon([(160, 370), (214, 308), (232, 510), (98, 514)], fill=R)
     # White snowcap with classic jagged fingered edge.
@@ -122,6 +176,10 @@ def draw_poster(out_path):
 
 
 if __name__ == "__main__":
-    out = sys.argv[1] if len(sys.argv) > 1 else "native-ink-fuji.png"
-    draw_poster(out)
-    print("wrote", out)
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("out", nargs="?", default="native-ink-fuji.png")
+    ap.add_argument("--rich", action="store_true", help="add AM-screen bokashi Y+R/Y+W sky and manga screentone dots")
+    ap.add_argument("--screen-p", type=int, default=12, help="AM halftone screen period in px (8-14 recommended)")
+    args = ap.parse_args()
+    draw_poster(args.out, rich=args.rich, screen_p=args.screen_p)
+    print("wrote", args.out, "rich=", args.rich, "screen_p=", args.screen_p)
