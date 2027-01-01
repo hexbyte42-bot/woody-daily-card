@@ -1,21 +1,20 @@
 Package: nova-case
-Version: 0.14.13
+Version: 0.14.14
 Architecture: arm64
 Maintainer: Buzz <buzz@localhost>
 Section: APPLaunch
 Depends: libc6
 Recommends: curl | wget, fonts-dejavu-core
 Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
- GUI app v0.14.13 / nova-write v0.6.20 (2027-01-01): Web adds cover
- vs contain fit mode (contain fits whole square/landscape image with
- white letterbox margins, slider 1.0 = full frame, recentered mode
- switch, reset restores cover). Adds optional drawer ChromaMix 4x1
- mode for richer perceived hues (orange Y+R, pink R+W, olive Y+K at
- discrete 25/50/75% fractions; skin/near-neutral/pure areas solid;
- region hysteresis). Verified on hardware: IMG_0303 contain ChromaMix
- vAdj 5.48% / hAdj 4.10% / edge 9.58%, LZO 115 D3 packets, D4 SW=9000.
- Defaults unchanged: cover, natural preset, brick +-10 (brick-low +-8),
- existing edge/vAdj risk rules and LOW brick fallback. Keeps LZO hash
+ GUI app v0.14.14 / nova-write v0.6.21 (2027-01-01): Daily entry now
+ opens an edition chooser - Original card (default) or Poster edition
+ (latest.json poster.image, cached as daily-YYYY-MM-DD-poster.png,
+ written --nearest like the card; R on a poster re-downloads the
+ poster). Days without a poster show a No poster today notice and
+ return to the chooser. Dual-source fallback unchanged. nova-write
+ v0.6.21 is a version bump only. Defaults unchanged: cover, natural
+ preset, brick +-10 (brick-low +-8), existing edge/vAdj risk rules
+ and LOW brick fallback. Keeps LZO hash
  chain M2/M3 full round-trip check, D4 byte4 0x00 default never retried
  as 0x80, PIN-once/no D3-D4 retry/no DA-DB, APDU whitelist, SUP_3V=0/no
  AAT, Cap 5V rail never powered off on exit, unprivileged pi

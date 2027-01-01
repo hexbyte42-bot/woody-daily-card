@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.13 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.14 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.20 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.21 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.14: Daily edition chooser (Original card default / Poster
+//! edition when latest.json carries poster.image; no poster ->
+//! "No poster today" notice back to the chooser). Poster caches as
+//! daily-YYYY-MM-DD-poster.png and writes --nearest like the card.
+//! nova-write v0.6.21 is a version bump only (runtime unchanged).
 //! v0.14.13: Web cover/contain fit mode toggle and optional drawer
 //! ChromaMix (4x1 chromatic pair mixing) mode; default brick +-10,
 //! cover and risk rules unchanged.
@@ -212,7 +217,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.13";
+const VERSION: &str = "0.14.14";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -886,6 +891,35 @@ fn daily_sources_label(sources: &[String]) -> String {
 struct DailyLatest {
     date: String,
     image: String,
+    /// Poster edition image path (latest.json `poster.image`),
+    /// None when the day has no poster (field absent or null).
+    poster_image: Option<String>,
+}
+
+/// Which daily edition to fetch (v0.14.14). Original is the
+/// default; Poster exists only on days latest.json carries a
+/// `poster` object.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum DailyEdition {
+    Original,
+    Poster,
+}
+impl DailyEdition {
+    fn label(&self) -> &'static str {
+        match self {
+            DailyEdition::Original => "Original card",
+            DailyEdition::Poster => "Poster edition",
+        }
+    }
+    /// Cache filename suffix: daily-<date>.png / -poster.png.
+    /// Both keep the daily- prefix, so is_daily_path (and thus
+    /// --nearest write/preview) covers the poster too.
+    fn cache_suffix(&self) -> &'static str {
+        match self {
+            DailyEdition::Original => "",
+            DailyEdition::Poster => "-poster",
+        }
+    }
 }
 
 /// Extract one `"key": "value"` string field (minimal JSON, basic
@@ -937,20 +971,80 @@ fn valid_ymd(s: &str) -> bool {
         && b.iter().enumerate().all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
 }
 
+/// Byte span of the `poster` object value in latest.json, if the
+/// field is present and an object (`"poster": null` / absent ->
+/// None). Brace matching is string-aware so braces inside poster
+/// text/scene strings cannot end the object early.
+fn poster_object_span(text: &str) -> Option<(usize, usize)> {
+    let pat = "\"poster\"";
+    let mut search = 0;
+    loop {
+        let i = search + text[search..].find(pat)?;
+        let rest = text[i + pat.len()..].trim_start();
+        if let Some(rest) = rest.strip_prefix(':') {
+            let rest = rest.trim_start();
+            if !rest.starts_with('{') {
+                return None; // null or non-object: no poster
+            }
+            let start = text.len() - rest.len();
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut esc = false;
+            for (off, c) in rest.char_indices() {
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if c == '\\' {
+                        esc = true;
+                    } else if c == '"' {
+                        in_str = false;
+                    }
+                    continue;
+                }
+                match c {
+                    '"' => in_str = true,
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((start, start + off + 1));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return None; // unterminated object
+        }
+        search = i + pat.len();
+    }
+}
+
 /// Parse latest.json: {"date":"2026-12-24","text":[...],
-/// "image":"cards/2026-12-24.png"}. Only date+image are used.
+/// "image":"cards/2026-12-24.png"[,"poster":{"image":
+/// "cards/2026-12-24-poster.png",...}]}. date+image are required;
+/// poster.image is optional (absent/null/malformed -> None, the
+/// original card still downloads). The top-level image is searched
+/// outside the poster object so field order cannot swap editions.
 fn parse_latest_json(text: &str) -> Result<DailyLatest, String> {
     let date = json_string_field(text, "date")
         .ok_or_else(|| "missing \"date\" string".to_string())?;
     if !valid_ymd(&date) {
         return Err(format!("bad date \"{date}\" (want YYYY-MM-DD)"));
     }
-    let image = json_string_field(text, "image")
+    let span = poster_object_span(text);
+    let top: String = match span {
+        Some((a, b)) => format!("{}{}", &text[..a], &text[b..]),
+        None => text.to_string(),
+    };
+    let image = json_string_field(&top, "image")
         .ok_or_else(|| "missing \"image\" string".to_string())?;
     if image.is_empty() || image.split('/').any(|p| p == "..") {
         return Err(format!("bad image path \"{image}\""));
     }
-    Ok(DailyLatest { date, image })
+    let poster_image = span
+        .and_then(|(a, b)| json_string_field(&text[a..b], "image"))
+        .filter(|p| !p.is_empty() && !p.split('/').any(|x| x == ".."));
+    Ok(DailyLatest { date, image, poster_image })
 }
 
 /// Image URL = latest.json's directory + relative image path
@@ -979,11 +1073,11 @@ fn daily_image_url(latest_url: &str, image: &str) -> String {
     }
 }
 
-fn daily_cache_name(date: &str) -> String {
-    format!("daily-{date}.png")
+fn daily_cache_name(date: &str, edition: DailyEdition) -> String {
+    format!("daily-{date}{}.png", edition.cache_suffix())
 }
-fn daily_cache_path(date: &str) -> String {
-    format!("{}/nova-images/{}", home_dir(), daily_cache_name(date))
+fn daily_cache_path(date: &str, edition: DailyEdition) -> String {
+    format!("{}/nova-images/{}", home_dir(), daily_cache_name(date, edition))
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -994,6 +1088,10 @@ enum DailyError {
     Parse(String),   // latest.json (or PNG) did not parse
     Io(String),      // local file / spawn trouble
     Cancelled,
+    /// Poster edition requested but latest.json has no poster
+    /// (v0.14.14). Not a source failure: the mirror is not tried
+    /// and the UI returns to the edition chooser.
+    NoPoster,
     /// Both configured sources failed (v0.12.0); only then does the
     /// error screen show. Carries each source's own error.
     AllSourcesFailed(Box<DailyError>, Box<DailyError>),
@@ -1035,6 +1133,13 @@ impl DailyError {
             ),
             DailyError::Io(d) => ("DAILY FAILED".into(), vec![d.clone()]),
             DailyError::Cancelled => ("CANCELLED".into(), vec![]),
+            DailyError::NoPoster => (
+                "NO POSTER TODAY".into(),
+                vec![
+                    "No poster edition for this date.".into(),
+                    "The original card is still available.".into(),
+                ],
+            ),
             DailyError::AllSourcesFailed(first, second) => (
                 "BOTH SOURCES FAILED".into(),
                 vec![
@@ -1055,6 +1160,7 @@ impl DailyError {
             DailyError::Parse(d) => format!("BAD DAILY DATA ({})", trunc_end(d, 32)),
             DailyError::Io(d) => trunc_end(d, 40),
             DailyError::Cancelled => "CANCELLED".into(),
+            DailyError::NoPoster => "NO POSTER TODAY".into(),
             DailyError::AllSourcesFailed(..) => "BOTH SOURCES FAILED".into(),
         }
     }
@@ -1260,8 +1366,8 @@ struct DailyOutcome {
     date: String,
 }
 
-fn daily_outcome(path: String, date: &str, cached: bool) -> DailyOutcome {
-    let name = daily_cache_name(date);
+fn daily_outcome(path: String, date: &str, edition: DailyEdition, cached: bool) -> DailyOutcome {
+    let name = daily_cache_name(date, edition);
     DailyOutcome {
         path,
         label: if cached { format!("{name} (cached)") } else { name },
@@ -1311,6 +1417,7 @@ fn cache_usable(path: &str) -> bool {
 fn fetch_daily_from(
     url: &str,
     force: bool,
+    edition: DailyEdition,
     cancel: &std::sync::atomic::AtomicBool,
     stage: &dyn Fn(&str),
 ) -> Result<DailyOutcome, DailyError> {
@@ -1324,18 +1431,35 @@ fn fetch_daily_from(
     let body = http_get(url, None, cancel)?;
     let text = String::from_utf8_lossy(&body);
     let latest = parse_latest_json(&text).map_err(DailyError::Parse)?;
-    let cache = daily_cache_path(&latest.date);
+    let image = match edition {
+        DailyEdition::Original => latest.image.clone(),
+        DailyEdition::Poster => latest.poster_image.clone().ok_or(DailyError::NoPoster)?,
+    };
+    let cache = daily_cache_path(&latest.date, edition);
     if !force && cache_usable(&cache) {
-        stage(&format!("Daily {} already cached", latest.date));
-        return Ok(daily_outcome(cache, &latest.date, true));
+        stage(&format!("{} {} already cached", edition.label(), latest.date));
+        return Ok(daily_outcome(cache, &latest.date, edition, true));
     }
-    let img_url = daily_image_url(url, &latest.image);
-    stage(&format!("{} daily {}", if force { "Re-downloading" } else { "Downloading" }, latest.date));
+    let img_url = daily_image_url(url, &image);
+    stage(&format!(
+        "{} {} {}",
+        if force { "Re-downloading" } else { "Downloading" },
+        match edition {
+            DailyEdition::Original => "daily",
+            DailyEdition::Poster => "poster",
+        },
+        latest.date
+    ));
     let dir = format!("{}/nova-images", home_dir());
     std::fs::create_dir_all(&dir)
         .map_err(|e| DailyError::Io(format!("cannot create ~/nova-images: {e}")))?;
     // hidden tmp name: image scan skips dotfiles if we die mid-way
-    let tmp = format!("{dir}/.daily-{}.tmp-{}", latest.date, std::process::id());
+    let tmp = format!(
+        "{dir}/.daily-{}{}.tmp-{}",
+        latest.date,
+        edition.cache_suffix(),
+        std::process::id()
+    );
     let dl = http_get(&img_url, Some(&tmp), cancel);
     if let Err(e) = dl {
         let _ = std::fs::remove_file(&tmp);
@@ -1347,8 +1471,10 @@ fn fetch_daily_from(
         return Err(DailyError::Parse("downloaded file is not a PNG".into()));
     }
     std::fs::rename(&tmp, &cache)
-        .map_err(|e| DailyError::Io(format!("cannot save {}: {e}", daily_cache_name(&latest.date))))?;
-    Ok(daily_outcome(cache, &latest.date, false))
+        .map_err(|e| {
+            DailyError::Io(format!("cannot save {}: {e}", daily_cache_name(&latest.date, edition)))
+        })?;
+    Ok(daily_outcome(cache, &latest.date, edition, false))
 }
 
 /// Try each daily source in order (v0.12.0): the mirror is tried
@@ -1362,6 +1488,7 @@ fn fetch_daily_from(
 fn fetch_daily_sources_with<F>(
     sources: &[String],
     force: bool,
+    edition: DailyEdition,
     stage: &dyn Fn(&str),
     mut fetch_one: F,
 ) -> Result<DailyOutcome, DailyError>
@@ -1380,7 +1507,8 @@ where
         }
         match fetch_one(url) {
             Ok(out) => return Ok(out),
-            Err(DailyError::Cancelled) => return Err(DailyError::Cancelled),
+            // Cancel and no-poster stop at once (see NoPoster doc).
+            Err(e @ (DailyError::Cancelled | DailyError::NoPoster)) => return Err(e),
             Err(e) => errors.push(e),
         }
     }
@@ -1395,10 +1523,10 @@ where
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0),
         );
-        let cache = daily_cache_path(&today);
+        let cache = daily_cache_path(&today, edition);
         if cache_usable(&cache) {
             stage("Offline - using cached card");
-            return Ok(daily_outcome(cache, &today, true));
+            return Ok(daily_outcome(cache, &today, edition, true));
         }
     }
     match errors.len() {
@@ -1419,11 +1547,12 @@ where
 fn fetch_daily(
     sources: &[String],
     force: bool,
+    edition: DailyEdition,
     cancel: &std::sync::atomic::AtomicBool,
     stage: &dyn Fn(&str),
 ) -> Result<DailyOutcome, DailyError> {
-    fetch_daily_sources_with(sources, force, stage, |url| {
-        fetch_daily_from(url, force, cancel, stage)
+    fetch_daily_sources_with(sources, force, edition, stage, |url| {
+        fetch_daily_from(url, force, edition, cancel, stage)
     })
 }
 
@@ -2998,95 +3127,195 @@ fn draw_daily_error(fb: &mut Fb, app: &App, err: &DailyError) {
     bottombar(fb, &[("Enter/R", "Retry"), ("Esc", "Back (cache kept)")]);
 }
 
-/// Daily flow: fetching screen while a worker thread pulls
-/// latest.json + PNG (Esc cancels, killing curl); on success the
-/// card becomes the current image and caller goes to Preview.
-/// Returns false on cancel / Esc from the error screen.
+/// Edition chooser (v0.14.14): Original card (default) or Poster
+/// edition. Poster availability is only known after latest.json
+/// arrives, so picking Poster on a poster-less day lands on the
+/// "No poster today" notice and returns here.
+fn draw_daily_choose(fb: &mut Fb, app: &App, sel: DailyEdition, force: bool) {
+    topbar(fb, "DAILY", app.params.is_lab());
+    card(fb, 5, CARD_Y, 310, CARD_H, false);
+    section(
+        fb,
+        12,
+        32,
+        if force { "DAILY CARD - RE-DOWNLOAD" } else { "DAILY CARD" },
+    );
+    let rows = [
+        (DailyEdition::Original, "line art card, nearest write"),
+        (DailyEdition::Poster, "AI scene poster, if published today"),
+    ];
+    for (i, (ed, sub)) in rows.iter().enumerate() {
+        let y = 52 + i as i32 * 34;
+        if *ed == sel {
+            fb.round_rect(9, y - 3, 296, 30, 4, CARD_SEL);
+            fb.round_frame(9, y - 3, 296, 30, 4, ACCENT);
+            fb.text_bold(14, y, ed.label(), TEXT_PRI);
+        } else {
+            fb.text(14, y, ed.label(), TEXT_SEC);
+        }
+        fb.text(14, y + 14, sub, TEXT_DIM);
+    }
+    bottombar(fb, &[("F/X", "Move"), ("Enter", "Open"), ("Esc", "Back")]);
+}
+
+fn draw_daily_no_poster(fb: &mut Fb, app: &App) {
+    topbar(fb, "DAILY", app.params.is_lab());
+    card(fb, 5, CARD_Y, 310, CARD_H, false);
+    section(fb, 12, 32, "DAILY CARD");
+    let (title, lines) = DailyError::NoPoster.lines();
+    fb.text_scaled(12, 46, &title, AMBER, 2);
+    let mut y = 80;
+    for l in &lines {
+        fb.text(12, y, &fit_end(l, 296), TEXT_SEC);
+        y += 13;
+    }
+    bottombar(fb, &[("Enter", "Choose edition"), ("Esc", "Back")]);
+}
+
+/// Daily flow: edition chooser (Original default; Poster preselected
+/// when re-downloading a poster from Preview), then fetching screen
+/// while a worker thread pulls latest.json + PNG (Esc cancels,
+/// killing curl); on success the card becomes the current image and
+/// caller goes to Preview. Returns false on cancel / Esc.
 fn run_daily_ui(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App, force: bool) -> bool {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     let sources = config_daily_sources();
     let sources_label = daily_sources_label(&sources);
-    loop {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (stage_tx, stage_rx) = channel::<String>();
-        let (done_tx, done_rx) = channel::<Result<DailyOutcome, DailyError>>();
-        {
-            let cancel = cancel.clone();
-            let sources = sources.clone();
-            std::thread::spawn(move || {
-                let stage = |s: &str| {
-                    let _ = stage_tx.send(s.to_string());
-                };
-                let _ = done_tx.send(fetch_daily(&sources, force, &cancel, &stage));
-            });
-        }
-        let start = Instant::now();
-        let mut stage = "Fetching latest.json".to_string();
-        let result = loop {
-            while let Ok(s) = stage_rx.try_recv() {
-                stage = s;
-            }
-            draw_daily_fetching(fb, app, &stage, start.elapsed().as_secs(), &sources_label);
+    // R on a poster in Preview re-downloads the poster; every other
+    // entry defaults to the original card.
+    let cur_is_poster = app
+        .cur_image()
+        .path
+        .as_deref()
+        .map(|p| p.rsplit('/').next().map(|n| n.ends_with("-poster.png")).unwrap_or(false))
+        .unwrap_or(false);
+    let mut edition = if force && cur_is_poster {
+        DailyEdition::Poster
+    } else {
+        DailyEdition::Original
+    };
+    'choose: loop {
+        // --- edition chooser ---
+        loop {
+            draw_daily_choose(fb, app, edition, force);
             fb.flush();
-            if let Ok(r) = done_rx.try_recv() {
-                break Some(r);
-            }
-            match keys.recv_timeout(Duration::from_millis(200)) {
-                Ok(ev) if ev.pressed && matches!(ev.key, Key::Esc | Key::Char('q')) => {
-                    cancel.store(true, Ordering::Relaxed);
-                    break None;
-                }
+            match keys.recv() {
+                Ok(ev) if ev.pressed => match ev.key {
+                    Key::Up | Key::Char('k') | Key::Down | Key::Char('j') => {
+                        edition = match edition {
+                            DailyEdition::Original => DailyEdition::Poster,
+                            DailyEdition::Poster => DailyEdition::Original,
+                        };
+                    }
+                    Key::Enter => break,
+                    Key::Esc | Key::Char('q') => return false,
+                    _ => {}
+                },
                 Ok(_) => {}
-                Err(_) => {}
+                Err(_) => return false,
             }
-            if let Ok(r) = done_rx.try_recv() {
-                break Some(r);
+        }
+        // --- fetch (retry loop on error) ---
+        loop {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (stage_tx, stage_rx) = channel::<String>();
+            let (done_tx, done_rx) = channel::<Result<DailyOutcome, DailyError>>();
+            {
+                let cancel = cancel.clone();
+                let sources = sources.clone();
+                std::thread::spawn(move || {
+                    let stage = |s: &str| {
+                        let _ = stage_tx.send(s.to_string());
+                    };
+                    let _ = done_tx.send(fetch_daily(&sources, force, edition, &cancel, &stage));
+                });
             }
-        };
-        match result {
-            None => return false,
-            Some(Ok(out)) => {
-                // Become the current image (replace same-path entry
-                // if the scan already found it), drop stale preview
-                // so Preview re-converts the fresh file (nearest).
-                let size = std::fs::metadata(&out.path).map(|m| m.len()).unwrap_or(0);
-                let choice = ImageChoice {
-                    label: out.label.clone(),
-                    path: Some(out.path.clone()),
-                    source: "nova-img".into(),
-                    size,
-                    date: out.date.clone(),
-                };
-                match app.images.iter().position(|i| i.path.as_deref() == Some(out.path.as_str())) {
-                    Some(pos) => {
-                        app.images[pos] = choice;
-                        app.img_sel = pos;
+            let start = Instant::now();
+            let mut stage = "Fetching latest.json".to_string();
+            let result = loop {
+                while let Ok(s) = stage_rx.try_recv() {
+                    stage = s;
+                }
+                draw_daily_fetching(fb, app, &stage, start.elapsed().as_secs(), &sources_label);
+                fb.flush();
+                if let Ok(r) = done_rx.try_recv() {
+                    break Some(r);
+                }
+                match keys.recv_timeout(Duration::from_millis(200)) {
+                    Ok(ev) if ev.pressed && matches!(ev.key, Key::Esc | Key::Char('q')) => {
+                        cancel.store(true, Ordering::Relaxed);
+                        break None;
                     }
-                    None => {
-                        app.images.insert(1.min(app.images.len()), choice);
-                        app.img_sel = 1.min(app.images.len() - 1);
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+                if let Ok(r) = done_rx.try_recv() {
+                    break Some(r);
+                }
+            };
+            match result {
+                None => return false,
+                Some(Ok(out)) => {
+                    // Become the current image (replace same-path entry
+                    // if the scan already found it), drop stale preview
+                    // so Preview re-converts the fresh file (nearest).
+                    let size = std::fs::metadata(&out.path).map(|m| m.len()).unwrap_or(0);
+                    let choice = ImageChoice {
+                        label: out.label.clone(),
+                        path: Some(out.path.clone()),
+                        source: "nova-img".into(),
+                        size,
+                        date: out.date.clone(),
+                    };
+                    match app.images.iter().position(|i| i.path.as_deref() == Some(out.path.as_str())) {
+                        Some(pos) => {
+                            app.images[pos] = choice;
+                            app.img_sel = pos;
+                        }
+                        None => {
+                            app.images.insert(1.min(app.images.len()), choice);
+                            app.img_sel = 1.min(app.images.len() - 1);
+                        }
+                    }
+                    app.preview = None;
+                    app.preview_key = String::new();
+                    app.preview_err = None;
+                    app.confirm_stage = 0;
+                    return true;
+                }
+                Some(Err(DailyError::Cancelled)) => return false,
+                Some(Err(DailyError::NoPoster)) => {
+                    draw_daily_no_poster(fb, app);
+                    fb.flush();
+                    loop {
+                        match keys.recv() {
+                            Ok(ev) if ev.pressed => match ev.key {
+                                Key::Esc | Key::Char('q') => return false,
+                                Key::Enter => {
+                                    edition = DailyEdition::Original;
+                                    continue 'choose;
+                                }
+                                _ => {}
+                            },
+                            Ok(_) => {}
+                            Err(_) => return false,
+                        }
                     }
                 }
-                app.preview = None;
-                app.preview_key = String::new();
-                app.preview_err = None;
-                app.confirm_stage = 0;
-                return true;
-            }
-            Some(Err(DailyError::Cancelled)) => return false,
-            Some(Err(e)) => {
-                draw_daily_error(fb, app, &e);
-                fb.flush();
-                loop {
-                    match keys.recv() {
-                        Ok(ev) if ev.pressed => match ev.key {
-                            Key::Esc | Key::Char('q') => return false,
-                            Key::Enter | Key::Char('r') => break, // retry
-                            _ => {}
-                        },
-                        Ok(_) => {}
-                        Err(_) => return false,
+                Some(Err(e)) => {
+                    draw_daily_error(fb, app, &e);
+                    fb.flush();
+                    loop {
+                        match keys.recv() {
+                            Ok(ev) if ev.pressed => match ev.key {
+                                Key::Esc | Key::Char('q') => return false,
+                                Key::Enter | Key::Char('r') => break, // retry
+                                _ => {}
+                            },
+                            Ok(_) => {}
+                            Err(_) => return false,
+                        }
                     }
                 }
             }
@@ -5998,6 +6227,38 @@ pre_flush = true
         let l2 = parse_latest_json("{\"image\":\"cards\\/x.png\",\"date\":\"2027-01-01\"}").unwrap();
         assert_eq!(l2.image, "cards/x.png");
         assert_eq!(l2.date, "2027-01-01");
+        // no poster field -> None (older latest.json)
+        assert_eq!(l.poster_image, None);
+        assert_eq!(l2.poster_image, None);
+        // poster edition present: nested poster.image parsed,
+        // top-level image untouched
+        let lp = parse_latest_json(
+            "{\"date\":\"2027-01-02\",\"image\":\"cards/2027-01-02.png\",\"poster\":{\"image\":\"cards/2027-01-02-poster.png\",\"text\":[\"a\"],\"scene\":\"s {x}\",\"seal\":{\"dx\":-1.8}}}",
+        )
+        .unwrap();
+        assert_eq!(lp.image, "cards/2027-01-02.png");
+        assert_eq!(lp.poster_image.as_deref(), Some("cards/2027-01-02-poster.png"));
+        // poster before image in the file: editions must not swap
+        let lp2 = parse_latest_json(
+            "{\"poster\":{\"image\":\"cards/p-poster.png\"},\"date\":\"2027-01-02\",\"image\":\"cards/p.png\"}",
+        )
+        .unwrap();
+        assert_eq!(lp2.image, "cards/p.png");
+        assert_eq!(lp2.poster_image.as_deref(), Some("cards/p-poster.png"));
+        // poster: null -> None, original still parses
+        let ln = parse_latest_json(
+            "{\"date\":\"2027-01-02\",\"image\":\"cards/p.png\",\"poster\":null}",
+        )
+        .unwrap();
+        assert_eq!(ln.poster_image, None);
+        // malformed poster (no image / traversal) -> None, not an error
+        for bad in [
+            "{\"date\":\"2027-01-02\",\"image\":\"cards/p.png\",\"poster\":{\"text\":[]}}",
+            "{\"date\":\"2027-01-02\",\"image\":\"cards/p.png\",\"poster\":{\"image\":\"../secret.png\"}}",
+            "{\"date\":\"2027-01-02\",\"image\":\"cards/p.png\",\"poster\":{\"image\":\"\"}}",
+        ] {
+            assert_eq!(parse_latest_json(bad).unwrap().poster_image, None, "{bad}");
+        }
         // failures are Parse-class, never a panic or a bogus date
         assert!(parse_latest_json("{}").is_err());
         assert!(parse_latest_json("not json").is_err());
@@ -6055,19 +6316,32 @@ pre_flush = true
 
     #[test]
     fn daily_cache_filename() {
-        assert_eq!(daily_cache_name("2026-12-24"), "daily-2026-12-24.png");
-        let p = daily_cache_path("2026-12-24");
+        assert_eq!(
+            daily_cache_name("2026-12-24", DailyEdition::Original),
+            "daily-2026-12-24.png"
+        );
+        assert_eq!(
+            daily_cache_name("2026-12-24", DailyEdition::Poster),
+            "daily-2026-12-24-poster.png"
+        );
+        let p = daily_cache_path("2026-12-24", DailyEdition::Original);
         assert!(p.ends_with("/nova-images/daily-2026-12-24.png"), "{p}");
+        let pp = daily_cache_path("2026-12-24", DailyEdition::Poster);
+        assert!(pp.ends_with("/nova-images/daily-2026-12-24-poster.png"), "{pp}");
         // cached outcome is labelled as such (offline提示)
-        let c = daily_outcome(p.clone(), "2026-12-24", true);
+        let c = daily_outcome(p.clone(), "2026-12-24", DailyEdition::Original, true);
         assert!(c.label.contains("(cached)"), "{}", c.label);
-        let f = daily_outcome(p, "2026-12-24", false);
+        let f = daily_outcome(p, "2026-12-24", DailyEdition::Original, false);
         assert_eq!(f.label, "daily-2026-12-24.png");
+        let fp = daily_outcome(pp, "2026-12-24", DailyEdition::Poster, false);
+        assert_eq!(fp.label, "daily-2026-12-24-poster.png");
     }
 
     #[test]
     fn daily_path_detection_for_refetch() {
         assert!(is_daily_path(Some("/home/pi/nova-images/daily-2026-12-24.png")));
+        // poster cache keeps the daily- prefix: R re-fetch + nearest
+        assert!(is_daily_path(Some("/home/pi/nova-images/daily-2026-12-24-poster.png")));
         assert!(!is_daily_path(Some("/home/pi/nova-images/photo.png")));
         assert!(!is_daily_path(Some("/home/pi/daily-notes.txt")));
         assert!(!is_daily_path(None));
@@ -6112,6 +6386,17 @@ pre_flush = true
             date: "2026-12-24".into(),
         };
         assert!(use_nearest(&daily));
+        // Poster edition: same nearest path (pre-snapped palette).
+        let poster = ImageChoice {
+            label: "daily-2026-12-24-poster.png".into(),
+            path: Some("/home/pi/nova-images/daily-2026-12-24-poster.png".into()),
+            source: "nova-img".into(),
+            size: 0,
+            date: "2026-12-24".into(),
+        };
+        assert!(use_nearest(&poster));
+        assert!(write_args(&Params::default(), &poster, &None).iter().any(|s| s == "--nearest"));
+        assert!(preview_args(&poster, "/tmp/p.png").iter().any(|s| s == "--nearest"));
         let w = write_args(&Params::default(), &daily, &None);
         assert!(w.iter().any(|s| s == "--nearest"), "{w:?}");
         assert!(w.windows(2).any(|x| x == ["--image", "/home/pi/nova-images/daily-2026-12-24.png"]));
@@ -6183,10 +6468,10 @@ pre_flush = true
     fn daily_mirror_fallback_order() {
         let sources = vec!["https://primary/latest.json".to_string(), "https://mirror/latest.json".to_string()];
         let stage = |_: &str| {};
-        let ok_out = || daily_outcome("/tmp/daily-2026-12-24.png".into(), "2026-12-24", false);
+        let ok_out = || daily_outcome("/tmp/daily-2026-12-24.png".into(), "2026-12-24", DailyEdition::Original, false);
         // Primary OK: mirror never tried.
         let mut tried: Vec<String> = Vec::new();
-        let r = fetch_daily_sources_with(&sources, false, &stage, |url| {
+        let r = fetch_daily_sources_with(&sources, false, DailyEdition::Original, &stage, |url| {
             tried.push(url.to_string());
             Ok(ok_out())
         });
@@ -6200,7 +6485,7 @@ pre_flush = true
             DailyError::Parse("bad json".into()),
         ] {
             let mut tried: Vec<String> = Vec::new();
-            let r = fetch_daily_sources_with(&sources, false, &stage, |url| {
+            let r = fetch_daily_sources_with(&sources, false, DailyEdition::Original, &stage, |url| {
                 tried.push(url.to_string());
                 if url == sources[0] {
                     Err(first_err.clone())
@@ -6212,7 +6497,7 @@ pre_flush = true
             assert_eq!(tried, sources);
         }
         // Both fail: one combined error carrying both classes.
-        let r = fetch_daily_sources_with(&sources, true, &stage, |url| {
+        let r = fetch_daily_sources_with(&sources, true, DailyEdition::Original, &stage, |url| {
             if url == sources[0] {
                 Err(DailyError::Offline("dns".into()))
             } else {
@@ -6233,14 +6518,23 @@ pre_flush = true
         }
         // Cancel stops at once: mirror is NOT tried.
         let mut tried = 0;
-        let r = fetch_daily_sources_with(&sources, false, &stage, |_| {
+        let r = fetch_daily_sources_with(&sources, false, DailyEdition::Original, &stage, |_| {
             tried += 1;
             Err(DailyError::Cancelled)
         });
         assert_eq!(r.err(), Some(DailyError::Cancelled));
         assert_eq!(tried, 1);
+        // No poster today: not a source failure, mirror not tried.
+        let mut tried = 0;
+        let r = fetch_daily_sources_with(&sources, false, DailyEdition::Poster, &stage, |_| {
+            tried += 1;
+            Err(DailyError::NoPoster)
+        });
+        assert_eq!(r.err(), Some(DailyError::NoPoster));
+        assert_eq!(tried, 1);
+        assert_eq!(DailyError::NoPoster.lines().0, "NO POSTER TODAY");
         // Single source (mirror disabled): its error passes through.
-        let r = fetch_daily_sources_with(&sources[..1], true, &stage, |_| {
+        let r = fetch_daily_sources_with(&sources[..1], true, DailyEdition::Original, &stage, |_| {
             Err(DailyError::Http(500))
         });
         assert_eq!(r.err(), Some(DailyError::Http(500)));

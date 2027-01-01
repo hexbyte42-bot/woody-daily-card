@@ -1,6 +1,13 @@
-# NovaCase v0.14.13 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.14 — CardputerZero app for Huawei Nova e-ink case
 
-Bundled writer: **nova-write v0.6.20** (runtime unchanged). v0.14.13
+Bundled writer: **nova-write v0.6.21** (version bump only, runtime
+unchanged). v0.14.14 adds a Daily edition chooser: Original card
+(default) or Poster edition (`latest.json` `poster.image`, cached as
+`daily-YYYY-MM-DD-poster.png`, `--nearest` write like the card; `R`
+on a poster re-downloads it). Poster-less days show "No poster
+today" and return to the chooser.
+
+Historical v0.14.13 notes: v0.14.13
 adds a Web **cover / contain** composition toggle (`铺满裁切 (cover)`
 default, `整幅留白 (contain)` fits the complete image with white
 letterbox margins at zoom 1.0; mode switch recenters and resets zoom,

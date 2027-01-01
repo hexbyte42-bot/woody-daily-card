@@ -6,10 +6,23 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.13**, nova-write **v0.6.20**.
+Current versions: nova-case-app **v0.14.14**, nova-write **v0.6.21**.
 Detailed per-version notes: see `README-app.md`.
 
 > **真机实验结论（2027-01-01）**：LZO 哈希链+M2/M3 改进可省 22%–44% D3 包并省约 1.8s 传图，但同像素帧 A/B 证明它不改变 D4 查电通过率；`peakVAdj` 单独阈值存在假绿/假红，建议改为 `edge`/`vAdj` 主导。完整数据与方法见 [`docs/lzo-peakvadj-experiment-2027-01-01.md`](docs/lzo-peakvadj-experiment-2027-01-01.md)。
+
+## Daily poster edition — v0.14.14 / nova-write v0.6.21
+
+- **Daily edition chooser**: entering Daily (menu / `D` / `R`) first
+  offers **Original card** (default) or **Poster edition** (F/X to
+  move, Enter to open, Esc back). Poster pulls `poster.image` from
+  `latest.json` (relative to the source, same primary/mirror
+  fallback), caches as `~/nova-images/daily-YYYY-MM-DD-poster.png`
+  and writes `--nearest` like the original card. `R` on a poster in
+  Preview re-downloads the poster.
+- Days whose `latest.json` has no `poster` (absent or `null`) show a
+  **No poster today** notice and return to the chooser; the original
+  card is unaffected. `nova-write` v0.6.21 is a version bump only.
 
 ## Web contain mode + optional ChromaMix — v0.14.13 / nova-write v0.6.20
 
