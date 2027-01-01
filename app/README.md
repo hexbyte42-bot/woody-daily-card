@@ -6,10 +6,67 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.9**, nova-write **v0.6.17**.
+Current versions: nova-case-app **v0.14.10**, nova-write **v0.6.18**.
 Detailed per-version notes: see `README-app.md`.
 
-## Balanced preset — v0.14.9 / nova-write v0.6.17
+## Finalized colour, dither and power-risk spec — v0.14.10 / nova-write v0.6.18
+
+v0.14.10 / nova-write v0.6.18 (2027-01-01) supersedes the v0.14.9
+scene-preset and vAdj-only defaults while keeping every safety and
+hardware fix (APDU whitelist `{D1,D8,DE,D3,D4,20 PIN}`, never DA/DB;
+PIN once and never auto-retry PIN/D3/D4; never power Cap off — RF off
+and release GPIO handles only, keeping GPIO26/ext_5v_out enabled for
+shared SPI0 ST7789 INVON; `SUP_3V=0`, no AAT sequence, unprivileged
+`pi` + udev/tmpfiles/systemd oneshot; `D4 byte4=0x00` default, no
+automatic retry with `0x80`):
+
+- **Relative-saturation palette distance** (JS + Rust identical):
+  `PAL_SAT=[0,0,230,220]`, `SAT_W=[1.2,1.2,2.3,1.8]`, dark floor 32.
+  Pure grey -> white, `(140,128,112)` -> black, `(226,183,134)` ->
+  white, `(204,166,106)` -> yellow, `(162,99,86)` -> red. Verified by
+  a 7832-point JS/Rust nearest grid (0 mismatches) plus full-frame
+  hdiff/brick parity tests.
+- **Preprocess**: LOMO contrast pivot 132 (`bias=-132*(texGain-1)`);
+  optional neutral dark-line `boostLines` (local 8-neighbour drop > 8,
+  low saturation <55, Y<220; max scale reduction 0.85) reinforces
+  1px hand-drawn contours without touching flat fills or raising vAdj.
+- **Dither**: default is edge-gated `hdiff` (`--dither hdiff`, L->R
+  every row, kernel `0.44/0.16/0.10/0.05`, hyst `0.86` only when source
+  vertical `edgeDiff<60`, clamp ±64 and blue error ×0.5). Low-vAdj
+  fallback is `--dither brick` (`1px` wide × `4px` tall bricks sharing
+  Bayer8, ±16 threshold), replacing 2×2 cluster. `--dither atkinson`
+  remains an advanced CLI option; `--nearest` unchanged.
+- **Power risk metric**: `peakVAdj` = max mean of per-row vertical
+  flip ratio over any 64-row window. `edge=vAdj+hAdj`:
+  - OK: `peakVAdj<=20% && edge<=24% && vAdj<=16%`;
+  - WARN (hint only): any of `peakVAdj>20%`, `edge>24%`, `vAdj>16%`;
+  - HIGH (device confirm): any of `peakVAdj>26%`, `edge>30%`, `vAdj>20%`.
+  Non-white ratio never warns. `image:` and `@EVT stats` emit `vadj=`,
+  `hadj=`, `peak_vadj=`; Preview main line is `vAdj X.X% (pk Y.Y%)`.
+- **D4/UI**: `wtx_heartbeat()` sends `tot=0`; D4 progress shows
+  `REFRESH Ns` with bar capped at a 30s full scale. Hold after D4
+  `0x00`: 5s on SW=9000, 3s discharge on 68CA/other SW, full hold on
+  no-answer; `0x80` always full hold. Low-power terminal hint:
+  `Low power: try Brick / re-align`. ETA for `0x00` = `22+5s`.
+- **Web page**: only 2 main control rows + status + collapsed
+  「精细微调」 drawer. Presets: **自然** (default: tex 1.20, sat 95%,
+  white 0, lineBoost off, hdiff), **动漫** (1.35/120%/white 0/off/hdiff),
+  **淡彩** (1.15/145%/white 0/lineBoost on/hdiff), **水墨** (ink,
+  1.20/0%/white 0/lineBoost on/hdiff). WARN/HIGH status offers inline
+  `[切竖砖稳刷]` switching to `brick`.
+- **Web server**: RAII `ConnGuard` releases slots on panic, 30s total
+  request deadline, dirty-tuple `(code,status,clock)` framebuffer flush.
+
+**Real-device acceptance (hardware required):**
+1. Web **淡彩** preset on the 2027 hand-drawn card: lamb/person outlines
+   intact, orange/scarf/flame colours solid, `D4 0x00` -> `SW=9000`.
+2. Web **自然** or **动漫** on the sunset photo: upper-left face stays
+   translucent white (not yellow), no vertical streaks, `SW=9000`.
+3. Optional precharge test: `--precharge-seconds 15` on
+   `web-bench-yr-vadj16.png`; if `SW=9000` and solid, a later minor
+   release can lower default precharge from 30s toward 20s.
+
+## Historical: Balanced preset — v0.14.9 / nova-write v0.6.17
 
 v0.14.9 (2027-01-01) photo-colour tuning after the v0.14.8
 hardware session (hdiff sunset solid, vAdj 7.8%, SW=9000, but
@@ -219,8 +276,8 @@ a bigger-antenna writer (dock) or a teardown direct-drive.
 - `src/bin/nova-write.rs` — NFC writer: private wake, D1/D8/DE/D3/D4
   APDUs (whitelist; never DA/DB — the case's factory driver is kept),
   LZO1X image transfer, silent-sleep field hold during refresh.
-  `--image` converts PNG/JPEG (Atkinson dither by default,
-  `--nearest` for hard palette mapping), `--scan` coupling meter,
+  `--image` converts PNG/JPEG (`hdiff` dither by default,
+  `--dither brick`, or `--nearest` for hard palette mapping), `--scan` coupling meter,
   `--preview` exports the exact frame that would be written.
 - `src/main.rs` — stage-0 read-only probe (nova-probe).
 - `src/{chip,regs,hw,ext,lzo,font}.rs` — ST25R3916 driver, Cap power/

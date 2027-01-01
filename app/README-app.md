@@ -1,11 +1,27 @@
-# NovaCase v0.14.9 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.10 — CardputerZero app for Huawei Nova e-ink case
+
+Bundled writer: **nova-write v0.6.18**. Current default web mode is
+edge-gated `hdiff`, with 1×4 `brick` fallback and four presets
+(自然/动漫/淡彩/水墨); palette penalty is PAL_SAT `[0,0,230,220]`,
+SAT_W `[1.2,1.2,2.3,1.8]`. Power warnings use 64-row `peakVAdj` +
+`vAdj`/`hAdj` thresholds (non-white never warns), `D4 byte4=0x00`
+stays default with no automatic retry, and WTX heartbeats use `tot=0`
+with a 30s-capped REFRESH bar. Safety invariants unchanged: APDU
+whitelist/no DA/DB, PIN once, D3/D4 never auto-resent, Cap 5V rail
+never powered off on exit, SUP_3V=0/no AAT, unprivileged `pi`.
+**v0.14.5 remains withdrawn — do not install v0.14.5.**
+
+Historical notes below (v0.14.9 and earlier) describe the defaults
+at those releases; v0.14.10 supersedes v0.14.9 scene presets and
+the 8%/12% vAdj warning tiers.
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.17` as a subprocess with `--events`
+bundled `nova-write v0.6.18` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.14.9 / nova-write v0.6.17
+isolated from GUI risk. (Earlier release history follows.)
+v0.14.9 / nova-write v0.6.17
 (2027-01-01): web 均衡柔和 balanced preset (texGain1.15/
 sat80/white10 + skin protect + satW 4.5/3.0 preset-carried;
 other presets/Reset restore default algorithm params,
@@ -222,7 +238,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.14.9_arm64.deb
+sudo dpkg -i nova-case-app-v0.14.10_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```

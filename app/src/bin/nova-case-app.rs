@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.9 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.10 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.17 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.18 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.10: web simplified to Natural/Anime/Pastel/Ink presets,
+//! hdiff default + 1x4 brick fallback, calibrated saturation
+//! distance, lineBoost and pivot-132 contrast. Power-risk metric
+//! adds 64-row peakVAdj with dual-axis OK/WARN/HIGH grading (non-
+//! white never warns); D4 WTX heartbeat tot=0 + 30s capped bar.
 //! v0.14.9: web scene presets -- new 均衡柔和 (balanced,
 //! combo-A: texGain1.15/sat80/white10 + skin protect + satW
 //! 4.5/3.0, preset-carried algorithm params; other presets
@@ -195,7 +200,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.9";
+const VERSION: &str = "0.14.10";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -1760,78 +1765,79 @@ fn collect_images(
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Debug)]
 struct ImageStats {
     ratio: f64,
-    vadj: f64, // vertical adjacent-change rate (warning criterion)
-    #[allow(dead_code)] // parsed for log parity; hAdj does not warn
+    vadj: f64,
     hadj: f64,
+    peak_vadj: f64, // max 64-row mean of per-row vertical flips
     counts: [usize; 4], // black, white, yellow, red
     packets: usize,
 }
 
+/// Parse both nova-write's human `image:` line and its
+/// `@EVT stats ratio=... vadj=...` line (ratios are percent units).
 fn parse_stats(text: &str) -> Option<ImageStats> {
-    let ratio = text
-        .split("non-white ratio ")
-        .nth(1)?
-        .split('%')
-        .next()?
-        .trim()
-        .parse::<f64>()
-        .ok()?
-        / 100.0;
-    let grab = |key: &str| -> usize {
-        text.split(key)
-            .nth(1)
-            .and_then(|s| s.trim_start().split(|c: char| !c.is_ascii_digit()).next())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
+    let ratio = if let Some(rest) = text.split("non-white ratio ").nth(1) {
+        rest.split('%').next()?.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        text.split_whitespace()
+            .find_map(|kv| kv.strip_prefix("ratio="))?
+            .parse::<f64>().ok()? / 100.0
     };
-    let packets = text
-        .split(" bytes in ")
-        .nth(1)
-        .and_then(|s| s.split(' ').next())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let grab_pct = |key: &str| -> f64 {
+    let grab_num = |key: &str| -> f64 {
         text.split(key)
             .nth(1)
-            .and_then(|s| s.split('%').next())
-            .and_then(|s| s.trim().parse::<f64>().ok())
+            .and_then(|s| s.trim_start().split(|c: char| !(c.is_ascii_digit() || c == '.')).next())
+            .and_then(|s| s.parse().ok())
             .unwrap_or(0.0)
-            / 100.0
+    };
+    let grab_pct = |human: &str, kv: &str| -> f64 {
+        let v = if text.contains(kv) { grab_num(kv) } else { grab_num(human) };
+        v / 100.0
+    };
+    let grab_count = |human: &str, kv: &str| -> usize {
+        if text.contains(kv) { grab_num(kv) as usize } else { grab_num(human) as usize }
+    };
+    let packets = if text.contains(" bytes in ") {
+        text.split(" bytes in ").nth(1)
+            .and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).unwrap_or(0)
+    } else {
+        grab_count("packets ", "packets=")
     };
     Some(ImageStats {
         ratio,
-        vadj: grab_pct("vAdj "),
-        hadj: grab_pct("hAdj "),
-        counts: [grab("black "), grab("/ white "), grab("/ yellow "), grab("/ red ")],
+        vadj: grab_pct("vAdj ", "vadj="),
+        hadj: grab_pct("hAdj ", "hadj="),
+        peak_vadj: grab_pct("peakVAdj ", "peak_vadj="),
+        counts: [
+            grab_count("black ", "black="),
+            grab_count("/ white ", "white="),
+            grab_count("/ yellow ", "yellow="),
+            grab_count("/ red ", "red="),
+        ],
         packets,
     })
 }
 
-/// Warning criterion (v0.14.8): vAdj, the vertical
-/// adjacent-colour-change rate. Hardware 2027-01-01 at 5V full
-/// drive: clustered non-white 69.6% + vAdj 6.9% passed D4 0x00,
-/// Atkinson 40.2% + vAdj 16% faded/striped, 58.5%/25% and
-/// 71.4%/19% got 68CA. The old non-white tiers lit red on the
-/// image that writes fine and missed the one that fails.
-/// hAdj does not warn (source lines run vertically); non-white
-/// only notes at the extreme >85%. Packet count no longer
-/// warns on its own (grey-noise blow-ups have high vAdj and
-/// are caught there; the D3 line still grades packet count).
+/// Unified supply-risk grading (v0.14.10, same thresholds in
+/// nova-write ratio_warning and web.html riskLevel). edge =
+/// vAdj + hAdj; non-white ratio never triggers a warning.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Warn {
-    level: u8,      // 0 ok, 1 orange, 2 red
-    high_noise: bool,
+    level: u8, // 0 OK, 1 WARN (hint only), 2 HIGH (confirm)
 }
-fn warning_level(vadj: f64, ratio: f64, _packets: usize) -> Warn {
-    let v_lvl = if vadj > 0.12 { 2 } else if vadj > 0.08 { 1 } else { 0 };
-    let r_lvl = if ratio > 0.85 { 1 } else { 0 };
-    Warn {
-        level: v_lvl.max(r_lvl),
-        high_noise: vadj > 0.08 && ratio <= 0.45,
-    }
+fn warning_level(vadj: f64, hadj: f64, peak_vadj: f64) -> Warn {
+    const EPS: f64 = 1e-12;
+    let edge = vadj + hadj;
+    let level = if peak_vadj > 0.26 + EPS || edge > 0.30 + EPS || vadj > 0.20 + EPS {
+        2
+    } else if peak_vadj > 0.20 + EPS || edge > 0.24 + EPS || vadj > 0.16 + EPS {
+        1
+    } else {
+        0
+    };
+    Warn { level }
 }
 fn packet_grade(packets: usize) -> (&'static str, u16) {
     if packets > 300 {
@@ -1842,16 +1848,10 @@ fn packet_grade(packets: usize) -> (&'static str, u16) {
         ("OK", GREEN)
     }
 }
-/// Confirm-banner colors by severity. High-vAdj at low
-/// coverage (grey noise) is amber: amber = "noise/grey
-/// background", red banner reserved for strong vAdj overload
-/// at real coverage (level 2 without high_noise).
+/// Confirm-banner colors: HIGH is red; WARN never opens the
+/// confirm banner (level 1 is hint-only).
 fn banner_colors(warn: Warn) -> (u16, u16) {
-    if warn.level >= 2 && !warn.high_noise {
-        (RED, WHITE)
-    } else {
-        (AMBER, BLACK)
-    }
+    if warn.level >= 2 { (RED, WHITE) } else { (AMBER, BLACK) }
 }
 /// S post-hoc save is idempotent: once saved (or save-log was ON
 /// from the start, so nova-write already wrote the file) further
@@ -2594,9 +2594,9 @@ impl App {
         if self.preview_key == self.cur_image().key() {
             if let Some(pd) = &self.preview {
                 let stats = &pd.stats;
-                let w = warning_level(stats.vadj, stats.ratio, stats.packets);
+                let w = warning_level(stats.vadj, stats.hadj, stats.peak_vadj);
                 let tag = match w.level {
-                    2 => "STRONG",
+                    2 => "HIGH",
                     1 => "WARN",
                     _ => "OK",
                 };
@@ -2646,7 +2646,7 @@ impl App {
         chip(fb, 205, 76, &format!("hold {} {}s", p.hold.arg(), p.hold_secs), hold_col);
         match self.precheck_summary() {
             Some(s) => {
-                let col = if s.contains("STRONG") {
+                let col = if s.contains("HIGH") {
                     RED
                 } else if s.contains("WARN") {
                     AMBER
@@ -2753,25 +2753,18 @@ impl App {
             },
         );
         fb.text(135, 45, &fit_middle(&self.cur_image().label, 173), TEXT_PRI);
-        let warn = warning_level(pd.stats.vadj, pd.stats.ratio, pd.stats.packets);
-        let (msg, col) = if warn.high_noise {
-            ("gray noise", AMBER)
-        } else {
-            match warn.level {
-                2 => ("!! STRONG", RED),
-                1 => ("! WARN", AMBER),
-                _ => ("vAdj OK", GREEN),
-            }
+        let warn = warning_level(pd.stats.vadj, pd.stats.hadj, pd.stats.peak_vadj);
+        let (msg, col) = match warn.level {
+            2 => ("HIGH", RED),
+            1 => ("WARN", AMBER),
+            _ => ("OK", GREEN),
         };
-        let vadj_txt = format!("vAdj {:.1}%", pd.stats.vadj * 100.0);
-        fb.text_bold(135, 59, &vadj_txt, col);
-        fb.text(
-            135 + text_w(&vadj_txt, true) + 6,
-            59,
-            &format!("nw {:.0}%", pd.stats.ratio * 100.0),
-            TEXT_SEC,
-        );
-        chip(fb, 313 - text_w(msg, false) - 10, 57, msg, col);
+        // Main line: vertical rate plus 64-row local peak. Status
+        // sits in the header row so this line never collides with
+        // a badge at 173 px card width.
+        fb.text(296 - text_w(msg, false), 32, msg, col);
+        let vadj_txt = format!("vAdj {:.1}% (pk {:.1}%)", pd.stats.vadj * 100.0, pd.stats.peak_vadj * 100.0);
+        fb.text_bold(135, 59, &fit_middle(&vadj_txt, 173), col);
         // four-color proportion bar (4px) + percent with color dots
         let total: usize = pd.stats.counts.iter().sum::<usize>().max(1);
         let cols = [BLACK, WHITE, YELLOW, RED];
@@ -2814,8 +2807,7 @@ impl App {
         fb.text(135 + o2, 115, &d3_tail, TEXT_SEC);
         fb.text_bold(135 + o3, 115, grade, gcol);
         if self.confirm_stage > 0 {
-            // Severity: STRONG (level 2, not grey-noise) red; WARN /
-            // grey-noise amber with dark text. 1px dark separator on
+            // Severity: HIGH (level 2) red. 1px dark separator on
             // top so the banner does not sit on the card borders.
             let (bg, fg) = banner_colors(warn);
             fb.rect(5, 127, 310, 1, BG);
@@ -3259,7 +3251,7 @@ fn draw_scan_screen(
         && app
             .preview
             .as_ref()
-            .map(|pd| warning_level(pd.stats.vadj, pd.stats.ratio, pd.stats.packets).level > 0)
+            .map(|pd| warning_level(pd.stats.vadj, pd.stats.hadj, pd.stats.peak_vadj).level > 0)
             .unwrap_or(false);
     topbar_rf(fb, "SCAN", app.params.is_lab(), !done);
     card(fb, 5, CARD_Y, 310, CARD_H, false);
@@ -3484,6 +3476,21 @@ fn phase_cell(i: usize, pi: usize, done: bool, outcome: WriteOutcome) -> (u16, u
         (CARD_BG, TEXT_DIM, None)
     }
 }
+/// Progress-bar value and full scale. D4 heartbeats carry tot=0
+/// (waveform length is temperature dependent); use a 30 s display
+/// full scale capped at full, never cur/tot from the pass number.
+fn write_progress(v: &WriteView) -> Option<(u64, u64)> {
+    if !v.done && v.phase == "d4" && v.cur > 0 {
+        Some((v.cur.min(30), 30))
+    } else if !v.done && v.phase == "flush-hold" && v.tot == 0 {
+        Some((v.cur.min(30), 30))
+    } else if !v.done && v.tot > 0 {
+        Some((v.cur.min(v.tot), v.tot))
+    } else {
+        None
+    }
+}
+
 fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
     topbar_rf(fb, "WRITE", app.params.is_lab(), !v.done);
     card(fb, 5, CARD_Y, 310, 72, false);
@@ -3512,6 +3519,7 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
         match v.phase {
             "chg" => format!("CHARGING {}s", v.tot.saturating_sub(v.cur)),
             "flush-send" => format!("FLUSH SEND {}/{}pk", v.cur, v.tot),
+            "flush-hold" if v.tot == 0 => format!("FLUSH {}s", v.cur),
             "flush-hold" => format!("FLUSH HOLD {}/{}s", v.cur, v.tot),
             "flush" => format!("PRE-FLUSH {}/{}", v.cur, v.tot),
             "send" => format!("SEND {}/{}", v.cur, v.tot),
@@ -3539,7 +3547,7 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
     if v.done {
         // explicit physical signal: hands can leave the case now
         let summary = if v.outcome == WriteOutcome::LowPower {
-            "Low power: lower vAdj / re-align".to_string()
+            "Low power: try Brick / re-align".to_string()
         } else if v.packets > 0 {
             format!("Safe to remove case | {} pkts | {}s", v.packets, v.elapsed_secs)
         } else {
@@ -3550,11 +3558,9 @@ fn draw_write_screen(fb: &mut Fb, app: &App, v: &WriteView) {
             WriteOutcome::Failed => RED,
             _ => AMBER,
         });
-    } else if v.tot > 0 {
+    } else if let Some((pcur, ptot)) = write_progress(v) {
         fb.round_frame(12, 82, 296, 10, 4, CARD_BORDER);
-        // D4 heartbeat tot is the 30 s full-scale; clamp so a
-        // cold >30 s waveform just holds a full bar.
-        let filled = (296 * v.cur.min(v.tot) / v.tot) as i32;
+        let filled = (296 * pcur.min(ptot) / ptot) as i32;
         if filled > 4 {
             fb.round_rect(14, 84, filled - 4, 6, 3, ACCENT);
         }
@@ -4228,9 +4234,10 @@ fn handle_web_conn(
             http_respond(&mut stream, "431 Request Header Fields Too Large", "text/plain", b"head too large");
             return;
         }
-        if Instant::now() > deadline {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
             return;
-        }
+        };
+        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_secs(15))));
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => return,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
@@ -4272,9 +4279,10 @@ fn handle_web_conn(
             }
             let mut body: Vec<u8> = buf[head_end..].to_vec();
             while body.len() < head.content_length {
-                if Instant::now() > deadline {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
                     return;
-                }
+                };
+                let _ = stream.set_read_timeout(Some(rem.min(Duration::from_secs(15))));
                 match stream.read(&mut chunk) {
                     Ok(0) | Err(_) => return,
                     Ok(n) => body.extend_from_slice(&chunk[..n]),
@@ -4525,6 +4533,7 @@ fn demo_stats(ratio: f64, packets: usize) -> ImageStats {
         ratio,
         vadj: ratio * 0.15,
         hadj: ratio * 0.16,
+        peak_vadj: ratio * 0.3,
         counts: [nonwhite * 3 / 4, total - nonwhite, nonwhite / 8, nonwhite / 8],
         packets,
     }
@@ -5121,7 +5130,7 @@ fn maybe_write(fb: &mut Fb, keys: &Receiver<KeyEvent>, app: &mut App, screen: &m
     let lvl = app
         .preview
         .as_ref()
-        .map(|pd| warning_level(pd.stats.vadj, pd.stats.ratio, pd.stats.packets).level)
+        .map(|pd| warning_level(pd.stats.vadj, pd.stats.hadj, pd.stats.peak_vadj).level)
         .unwrap_or(0);
     if app.preview.is_none() {
         return;
@@ -5187,6 +5196,13 @@ mod tests {
         // page carries the same palette as nova-write
         assert!(WEB_HTML.contains("[245,205,0]") && WEB_HTML.contains("[200,0,0]"));
         assert!(WEB_HTML.contains("552") && WEB_HTML.contains("/upload?code="));
+        // Simplified 2 rows + status + collapsed details drawer.
+        for id in ["dt-bayer", "bamp", "st-tex", "st-orig", "dt-atk", "dt-floyd", "dt-cluster"] {
+            assert!(!WEB_HTML.contains(id), "stale control {id}");
+        }
+        for needle in ["自然", "动漫", "淡彩", "水墨", "精细微调", "切竖砖稳刷", "lineBoost", "peakVAdj"] {
+            assert!(WEB_HTML.contains(needle), "missing {needle}");
+        }
         // IHDR size gate: only exactly 552x768 passes
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
         png.extend_from_slice(&13u32.to_be_bytes());
@@ -5435,34 +5451,34 @@ mod tests {
     }
 
     #[test]
-    fn warning_vadj_criterion() {
-        // Hardware 2027-01-01: clustered 69.6% non-white +
-        // vAdj 6.9% passed D4 0x00; Atkinson 40.2% + vAdj 16%
-        // failed. vAdj warns, non-white (almost) does not.
-        assert_eq!(warning_level(0.069, 0.696, 204).level, 0);
-        assert_eq!(warning_level(0.08, 0.50, 100).level, 0);
-        assert_eq!(warning_level(0.081, 0.50, 100).level, 1);
-        assert_eq!(warning_level(0.12, 0.50, 100).level, 1);
-        assert_eq!(warning_level(0.121, 0.50, 100).level, 2);
-        assert_eq!(warning_level(0.16, 0.402, 243).level, 2);
-        assert_eq!(warning_level(0.25, 0.585, 326).level, 2);
-        // non-white only at the extreme
-        assert_eq!(warning_level(0.05, 0.85, 100).level, 0);
-        assert_eq!(warning_level(0.05, 0.86, 100).level, 1);
-        // grey noise: high vAdj, low coverage -> amber banner
-        let w = warning_level(0.20, 0.17, 360);
-        assert_eq!(w.level, 2);
-        assert!(w.high_noise);
-        assert!(!warning_level(0.20, 0.50, 250).high_noise);
+    fn warning_dual_axis_peak_criterion() {
+        // Non-white alone never warns (neither 41% nor 70%/99%).
+        assert_eq!(warning_level(0.06, 0.06, 0.12).level, 0);
+        assert_eq!(warning_level(0.05, 0.05, 0.10).level, 0);
+        // Exact OK boundaries.
+        assert_eq!(warning_level(0.16, 0.08, 0.20).level, 0);
+        // WARN boundaries: peak >20, edge >24, vAdj >16.
+        assert_eq!(warning_level(0.16, 0.04, 0.2001).level, 1);
+        assert_eq!(warning_level(0.16, 0.0801, 0.20).level, 1);
+        assert_eq!(warning_level(0.1601, 0.0, 0.20).level, 1);
+        // HIGH boundaries: peak >26, edge >30, vAdj >20.
+        assert_eq!(warning_level(0.10, 0.10, 0.26).level, 1); // peak=26 is WARN
+        assert_eq!(warning_level(0.10, 0.10, 0.2601).level, 2);
+        assert_eq!(warning_level(0.20, 0.10, 0.20).level, 1); // vAdj=20% is above OK 16%, below HIGH 20%
+        assert_eq!(warning_level(0.20, 0.1001, 0.20).level, 2);
+        assert_eq!(warning_level(0.2001, 0.0, 0.20).level, 2);
     }
 
     #[test]
     fn parse_stats_line() {
-        let s = "image: x; non-white ratio 69.6% (black 104798 / white 129055 / yellow 145321 / red 44762), vAdj 6.9% hAdj 8.3%, LZO compressed 43513 bytes in 204 D3 packets";
+        let s = "image: x; non-white ratio 69.6% (black 104798 / white 129055 / yellow 145321 / red 44762), vadj=6.90% hadj=8.30% peak_vadj=14.25%, LZO compressed 43513 bytes in 204 D3 packets";
         let st = parse_stats(s).unwrap();
         assert!((st.ratio - 0.696).abs() < 1e-9);
         assert!((st.vadj - 0.069).abs() < 1e-9);
         assert!((st.hadj - 0.083).abs() < 1e-9);
+        assert!((st.peak_vadj - 0.1425).abs() < 1e-9);
+        let ev = parse_stats("@EVT stats ratio=69.60 vadj=6.90 hadj=8.30 peak_vadj=14.25 packets=204 black=104798 white=129055 yellow=145321 red=44762").unwrap();
+        assert_eq!(ev, st);
         assert_eq!(st.counts, [104798, 129055, 145321, 44762]);
         assert_eq!(st.packets, 204);
         // old log lines without vAdj still parse (vadj 0)
@@ -5825,20 +5841,44 @@ pre_flush = true
     }
 
     #[test]
-    fn preview_grey_banner_amber_by_design() {
-        // Grey noise: vAdj 20% at 17% coverage, packet grade
-        // HIGH (red on D3 line) but banner amber to distinguish
-        // noise from strong vAdj overload at real coverage.
-        let grey = warning_level(0.20, 0.17, 360);
-        assert_eq!(grey.level, 2);
-        assert!(grey.high_noise);
-        assert_eq!(packet_grade(360), ("HIGH", RED));
-        assert_eq!(banner_colors(grey), (AMBER, BLACK));
-        let strong = warning_level(0.25, 0.585, 326);
-        assert!(!strong.high_noise);
-        assert_eq!(banner_colors(strong), (RED, WHITE));
-        let warn = warning_level(0.10, 0.36, 180);
+    fn preview_banner_matches_high_warn_levels() {
+        let warn = warning_level(0.17, 0.08, 0.22);
+        assert_eq!(warn.level, 1);
         assert_eq!(banner_colors(warn), (AMBER, BLACK));
+        let high = warning_level(0.10, 0.05, 0.28);
+        assert_eq!(high.level, 2);
+        assert_eq!(banner_colors(high), (RED, WHITE));
+        assert_eq!(packet_grade(360), ("HIGH", RED));
+    }
+
+    #[test]
+    fn conn_guard_releases_on_drop_and_panic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let active = Arc::new(AtomicUsize::new(1));
+        drop(ConnGuard(active.clone()));
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+        active.store(1, Ordering::Relaxed); // simulated accepted connection slot
+        let a2 = active.clone();
+        let handle = std::thread::spawn(move || {
+            let _guard = ConnGuard(a2);
+            panic!("intentional handler panic");
+        });
+        assert!(handle.join().is_err());
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn d4_progress_tot0_uses_elapsed_and_30s_cap() {
+        let lines = Vec::new();
+        let mut v = WriteView {
+            phase: "d4", cur: 29, tot: 0, done: false,
+            outcome: WriteOutcome::Failed, stopping: false, lines: &lines,
+            esc_frac: None, packets: 0, elapsed_secs: 0,
+        };
+        assert_eq!(write_progress(&v), Some((29, 30)));
+        v.cur = 35;
+        assert_eq!(write_progress(&v), Some((30, 30)));
     }
 
     #[test]
@@ -6021,7 +6061,7 @@ pre_flush = true
         let pv = preview_args(&daily, "/tmp/p.png");
         assert!(pv.iter().any(|s| s == "--nearest"), "{pv:?}");
         assert!(pv.windows(2).any(|x| x == ["--preview", "/tmp/p.png"]));
-        // Built-in card and ordinary photos stay Atkinson.
+        // Built-in card and ordinary photos use nova-write default (hdiff).
         assert!(!use_nearest(&ImageChoice::builtin()));
         let photo = ImageChoice {
             label: "photo.jpg".into(),

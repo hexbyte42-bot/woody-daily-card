@@ -6,12 +6,14 @@
 body{font-family:system-ui,sans-serif;background:#0a131e;color:#e8f4f0;margin:0;padding:14px}
 h1{font-size:19px;margin:2px 0 10px}.card{background:#12202e;border:1px solid #1d3a4a;border-radius:12px;padding:12px;margin-bottom:12px}
 #view{width:min(88vw,360px);aspect-ratio:552/768;display:block;margin:0 auto;background:#fff;border-radius:6px;touch-action:none}
-button,input[type=file]{font-size:16px}button{background:#123c33;color:#7ef0c8;border:1px solid #1f6f5c;border-radius:8px;padding:9px 14px}
+button,input[type=file]{font-size:15px}button{background:#123c33;color:#7ef0c8;border:1px solid #1f6f5c;border-radius:8px;padding:8px 12px}
 button:active{background:#1a5748}button.on{background:#0f5c46;color:#fff;border-color:#2ea37e}#send{width:100%;font-size:18px;padding:13px;background:#0f5c46;color:#fff}
-.row{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}input[type=range]{flex:1;min-width:120px}
+.row{display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap}input[type=range]{flex:1;min-width:90px}
 #code{width:90px;font-size:20px;letter-spacing:4px;text-align:center;padding:7px;border-radius:8px;border:1px solid #1d3a4a;background:#0a131e;color:#fff}
-#stat{font-size:15px;margin-top:8px}.ok{color:#5ee08a}.warn{color:#ffb84d}.bad{color:#ff6b5e}small{color:#8fb3a8}
+#stat{font-size:15px}.ok{color:#5ee08a}.warn{color:#ffb84d}.bad{color:#ff6b5e}small{color:#8fb3a8}
 #compare{touch-action:none;user-select:none;-webkit-user-select:none}
+details{margin-top:12px;border-top:1px solid #1d3a4a;padding-top:8px}summary{cursor:pointer;color:#8fb3a8;padding:4px 0}
+#to-steady{padding:5px 10px;font-size:13px}
 </style></head><body>
 <h1>Nova 壳 · 网页传图</h1>
 <div class="card">
@@ -21,15 +23,17 @@ button:active{background:#1a5748}button.on{background:#0f5c46;color:#fff;border-
 <div class="card">
 <canvas id="view" width="552" height="768"></canvas>
 <div class="row"><span>缩放</span><input type="range" id="zoom" min="1" max="4" step="0.01" value="1">
-<button id="rot">旋转 90°</button><button id="reset">重置</button><button id="compare">按住看原图</button></div>
-<div class="row"><span>抖动</span><button id="dt-cluster" class="on">聚簇稳刷</button><button id="dt-bayer">Bayer稳刷</button><button id="dt-atk">Atkinson</button><button id="dt-floyd" title="阻尼 Floyd-Steinberg 0.80">原厂细腻</button><button id="dt-hdiff" title="各向异性低 vAdj 扩散">细腻稳刷</button></div>
-<div class="row" id="bayerrow"><span>Bayer幅度</span><input type="range" id="bamp" min="0" max="32" step="1" value="16"><span id="bampval">16</span></div>
-<div class="row"><span>场景</span><button id="ps-balanced" title="质感1.15 饱和80 白场10 肤色保护 黄/红惩罚4.5/3.0">均衡柔和</button><button id="ps-portrait">人像柔和</button><button id="ps-anime">动漫鲜艳</button><button id="ps-ink">水墨风</button></div>
-<div class="row"><span>风格</span><button id="st-orig">原图</button><button id="st-tex" class="on">质感</button><button id="st-ink">水墨</button></div>
-<div class="row" id="texrow"><span>质感强度</span><input type="range" id="texgain" min="1" max="1.7" step="0.01" value="1.3"><span id="texval">1.30</span></div>
-<div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="150" step="1" value="85"><span id="satval">85%</span></div>
+<button id="rot">旋转</button><button id="compare">原图</button><button id="reset">重置</button></div>
+<div class="row"><span>预设</span><button id="ps-natural" class="on">自然</button><button id="ps-anime">动漫</button><button id="ps-pastel">淡彩</button><button id="ps-ink">水墨</button></div>
+<div class="row" id="statrow"><span id="stat">先选一张图片</span><button id="to-steady" style="display:none">切竖砖稳刷</button></div>
+<details><summary>精细微调</summary>
+<div class="row"><span>网点</span><button id="dt-hdiff" class="on">细腻稳刷 (hdiff)</button><button id="dt-brick">竖砖兜底 (1×4)</button></div>
+<div class="row"><span>轮廓加固</span><button id="lb-on">开</button><button id="lb-off" class="on">关</button></div>
+<div class="row"><span>对比度</span><input type="range" id="texgain" min="1" max="1.6" step="0.01" value="1.2"><span id="texval">1.20</span></div>
+<div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="200" step="1" value="95"><span id="satval">95%</span></div>
 <div class="row"><span>白场</span><input type="range" id="white" min="0" max="60" step="1" value="0"><span id="whiteval">0</span></div>
-<div id="stat">先选一张图片</div><div class="row"><button id="to-steady" style="display:none">一键切换聚簇稳刷</button></div>
+<div class="row"><small id="diag">非白 -- · vAdj -- · hAdj -- · 峰值 --</small></div>
+</details>
 </div>
 <div class="card">
 <div class="row"><span>设备配对码</span><input id="code" inputmode="numeric" maxlength="4" placeholder="0000"></div>
@@ -42,186 +46,120 @@ const W=552,H=768,PAL=[[0,0,0],[255,255,255],[245,205,0],[200,0,0]];
 const view=document.getElementById('view'),vctx=view.getContext('2d');
 const work=document.createElement('canvas');work.width=W;work.height=H;
 const wctx=work.getContext('2d',{willReadFrequently:true});
-let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,comparing=false,style='tex',dmode='cluster',bamp=16,texGain=1.3,sat=0.85,whiteK=0,scaledCache=[];
-// Algorithm params carried by scene presets (v0.14.9): satW =
-// saturation-penalty weights, skinProtect = warm-skin lift in
-// preprocess. Defaults = v0.14.8. 均衡柔和 sets satW yellow
-// 4.5/red 3.0 + skinProtect; every other preset and Reset
-// restore defaults. Manual slider tweaks KEEP the current
-// algorithm params (preset is a starting point, sliders fine-
-// tune on top); only another preset / Reset clears them.
-let satW=[2.0,2.0,3.6,2.2],skinProtect=false;
-const SAT_W_DEFAULT=[2.0,2.0,3.6,2.2];
-// Redmean weighted-RGB distance + relative-saturation penalty
-// (v0.14.8, Gemini review; same formula in nova-write
-// nearest_code_hyst). Replaces the v0.14.7 absolute-chroma
-// penalty 1.3*(sPx-PAL_S[i])^2: clustered warm skin/clothes
-// flooded solid yellow on hardware (yellow 34.3%) because
-// yellow is the only mid-high-luma colour and absolute spread
-// overstates bright-pixel saturation, and PAL_S 245 vs 200 was
-// asymmetric (warm grey-brown misjudged red). Now
-// satPx=(hi-lo)*255/max(hi,32), PAL_SAT=[0,0,255,255]
-// symmetric, weights SAT_W=[2.0,2.0,3.6,2.2] (yellow needs a
-// higher purity bar). prevAbove/hyst: vertical hysteresis for
-// hdiff (colour above gets its distance scaled by hyst).
-// Ink style still compares black/white only. Inputs are
-// clamped to 0..255 by callers before this.
-const PAL_SAT=[0,0,255,255]; // weights in satW (preset-carried)
-function nearest(r,g,b,prevAbove=-1,hyst=1.0){let bi=0,bd=1e18;
+let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,comparing=false;
+let style='tex',dmode='hdiff',texGain=1.2,sat=0.95,whiteK=0,lineBoost=false,scaledCache=[];
+// Relative-saturation penalty shared bit-for-bit with nova-write
+// (default AlgoParams): satPx=(hi-lo)*255/max(hi,32), fixed palette
+// saturation and weights. Hysteresis is supplied by hdiff only.
+const PAL_SAT=[0,0,230,220];
+const SAT_W=[1.2,1.2,2.3,1.8];
+function nearest(r,g,b,prevAbove=-1,hyst=1.0){let bi=0,bd=Infinity;
  const hi=Math.max(r,g,b),lo=Math.min(r,g,b);
  const satPx=(hi-lo)*255/Math.max(hi,32),n=style==='ink'?2:4;
  for(let i=0;i<n;i++){const p=PAL[i],rm=(r+p[0])/2,dr=r-p[0],dg=g-p[1],db=b-p[2],ds=satPx-PAL_SAT[i];
-  let d=(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db+satW[i]*ds*ds;
+  let d=(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db+SAT_W[i]*ds*ds;
   if(i===prevAbove)d*=hyst;
   if(d<bd){bd=d;bi=i;}}return bi;}
-// Error diffusion, serpentine scan (2027-01-01, Gemini review):
-// odd rows run right-to-left with the kernel mirrored, which
-// breaks the directional worm/stripe artefacts of a plain raster
-// scan. Total error is clamped to +-64 before distribution
-// (unclamped, a black<->white flip dumps ~255 of error into the
-// neighbours and blows out the next pixels), and blue error is
-// diffused at 0.5 weight: the panel has no blue, so full blue
-// error mostly manufactures yellow/red speckle. Atkinson shares
-// err/8 to 6 neighbours (6/8 total, keeps flip density down);
-// "原厂细腻" is Floyd-Steinberg damped to 0.80 of the error,
-// for A/B against the factory look (default stays cluster
-// until hardware A/B). Atkinson math matches nova-write
-// dither_atkinson (serpentine/clamp/blue included).
-const clamp64=v=>Math.max(-64,Math.min(64,v));
-function ditherDiffuse(src,kernel){const buf=new Float32Array(src);
- const out=new ImageData(W,H);let nonwhite=0;const codes=new Uint8Array(W*H);
- for(let y=0;y<H;y++){const dir=y%2?-1:1;
-  for(let xi=0;xi<W;xi++){const x=dir>0?xi:W-1-xi,idx=y*W+x;
-   const r=clamp255(buf[idx*3]),g=clamp255(buf[idx*3+1]),b=clamp255(buf[idx*3+2]);
-   const code=nearest(r,g,b),p=PAL[code];codes[idx]=code;if(code!==1)nonwhite++;
-   out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;
-   const er=clamp64(r-p[0]),eg=clamp64(g-p[1]),eb=clamp64(b-p[2])*0.5;
-   for(const[dx,dy,w]of kernel){const nx=x+dx*dir,ny=y+dy;
-    if(nx<0||nx>=W||ny<0||ny>=H)continue;
-    const n=(ny*W+nx)*3;buf[n]+=er*w;buf[n+1]+=eg*w;buf[n+2]+=eb*w;}}}
- return{image:out,nonwhite:nonwhite/(W*H),...adjRate(codes)};}
-const ATK_K=[[1,0,1/8],[2,0,1/8],[-1,1,1/8],[0,1,1/8],[1,1,1/8],[0,2,1/8]];
-const FS_K=[[1,0,7/16],[-1,1,3/16],[0,1,5/16],[1,1,1/16]]
- .map(([dx,dy,w])=>[dx,dy,w*0.8]);
-function dither(src){return ditherDiffuse(src,ATK_K);}
-function ditherFloyd(src){return ditherDiffuse(src,FS_K);}
-// Anisotropic low-vAdj diffusion "细腻稳刷" (v0.14.8, Gemini
-// review; same math in nova-write dither_hdiff): source lines
-// only fear vertical flips, so diffusion energy goes
-// horizontally (1px detail, R/Y column interleave for orange)
-// and column continuity is locked vertically. Same L->R scan
-// every row (serpentine phase-shifts odd rows, doubling vAdj),
-// kernel (1,0)=0.50 (2,0)=0.20 (0,1)=0.05, vertical hysteresis
-// 0.72 (0.82 measured vAdj 8.3-9.6% offline, above the 8%
-// steady budget; review's 0.72 fallback measured 5.2-6.4%), error clamp +-64, blue error halved.
-const HDIFF_K=[[1,0,0.50],[2,0,0.20],[0,1,0.05]];
-function ditherHdiff(src){const buf=new Float32Array(src);
- const out=new ImageData(W,H);let nonwhite=0;const codes=new Uint8Array(W*H);
- for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
-  const r=clamp255(buf[idx*3]),g=clamp255(buf[idx*3+1]),b=clamp255(buf[idx*3+2]);
-  const prevAbove=y>0?codes[idx-W]:-1;
-  const code=nearest(r,g,b,prevAbove,0.72),p=PAL[code];
-  codes[idx]=code;if(code!==1)nonwhite++;
-  out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;
-  const er=clamp64(r-p[0]),eg=clamp64(g-p[1]),eb=clamp64(b-p[2])*0.5;
-  for(const[dx,dy,w]of HDIFF_K){const nx=x+dx,ny=y+dy;
-   if(nx>=W||ny>=H)continue;
-   const n=(ny*W+nx)*3;buf[n]+=er*w;buf[n+1]+=eg*w;buf[n+2]+=eb*w;}}
- return{image:out,nonwhite:nonwhite/(W*H),...adjRate(codes)};}
-// Adjacent-colour-change rates, split by direction (v0.14.0):
-// vAdj = vertical neighbour pairs (y,y+1) with different codes,
-// hAdj = horizontal pairs. Source lines run vertically, so vAdj
-// is what loads the charge pump each gate row (Neno review);
-// daily card total adj 1.68% writes solid, photo Atkinson 23.8%
-// stripes, Bayer 8x8 ~7%. Steady-write target: vAdj < 8%.
-function adjRate(codes){let vd=0,hd=0;
- for(let y=0;y<H;y++)for(let x=0;x<W;x++){const i=y*W+x;
-  if(x+1<W&&codes[i]!==codes[i+1])hd++;
-  if(y+1<H&&codes[i]!==codes[i+W])vd++;}
- const vAdj=vd/(W*(H-1)),hAdj=hd/((W-1)*H);
- return{adj:(vd+hd)/(W*(H-1)+(W-1)*H),vAdj,hAdj};}
-// Bayer 8x8 ordered dither (default since v0.13.5, "steady
-// write"): threshold perturbation (matrix/64-0.5)*2*bamp added
-// to every channel, then redmean nearest. Amplitude slider
-// 0-32, default 16 since v0.13.6: fixed +-32 was too strong on
-// portraits (adj rate still 19.8% on 2026-12-28, checkerboard
-// speckle); synthetic portrait test amp32 adj 4.6% -> amp16
-// 2.7% (-41% relative), amp0 = plain quantize (flat blocks,
-// lowest adj). Ordered pattern keeps same-colour runs long, so
-// adjacent flip density is far below Atkinson on photos.
+
 const BAYER8=[[0,32,8,40,2,34,10,42],[48,16,56,24,50,18,58,26],
 [12,44,4,36,14,46,6,38],[60,28,52,20,62,30,54,22],
 [3,35,11,43,1,33,9,41],[51,19,59,27,49,17,57,25],
 [15,47,7,39,13,45,5,37],[63,31,55,23,61,29,53,21]];
 const clamp255=v=>Math.max(0,Math.min(255,v));
-function ditherBayer(src){const out=new ImageData(W,H);let nonwhite=0;
+const clamp64=v=>Math.max(-64,Math.min(64,v));
+function packResult(out,codes,nonwhite){
+ return{image:out,codes,nonwhite:nonwhite/(W*H),...adjRate(codes)};
+}
+// Vertical adjacent-change rate per adjacent row pair, horizontal
+// rate for reference, and maximum mean rowVAdj in a 64-row window.
+function adjRate(codes){let vd=0,hd=0;const rowVAdj=new Float64Array(H-1);
+ for(let y=0;y<H-1;y++){let rc=0;const a=y*W,b=(y+1)*W;
+  for(let x=0;x<W;x++){const i=a+x;
+   if(codes[i]!==codes[i+W]){vd++;rc++;}
+   if(x+1<W&&codes[i]!==codes[i+1])hd++;}
+  rowVAdj[y]=rc/W;}
+ let sum=0;for(let y=0;y<64&&y<rowVAdj.length;y++)sum+=rowVAdj[y];
+ const win=Math.min(64,rowVAdj.length);let peakVAdj=win?sum/win:0;
+ for(let y=1;y<=rowVAdj.length-win;y++){
+  sum+=rowVAdj[y+win-1]-rowVAdj[y-1];peakVAdj=Math.max(peakVAdj,sum/win);}
+ const vAdj=vd/(W*(H-1)),hAdj=hd/((W-1)*H);
+ return{adj:(vd+hd)/(W*(H-1)+(W-1)*H),vAdj,hAdj,peakVAdj};}
+
+// Default steady mode: same-direction L->R scan, kernel total 0.75,
+// error clamp [-64,64] and blue error halved. Vertical hysteresis
+// 0.86 is edge-gated (source vertical RGB delta < 60) so thin lines
+// on white cannot be swallowed by the row above.
+const HDIFF_K=[[1,0,0.44],[2,0,0.16],[0,1,0.10],[-1,1,0.05]];
+function ditherHdiff(src){const buf=new Float32Array(src);
+ const out=new ImageData(W,H);let nonwhite=0;const codes=new Uint8Array(W*H);
+ for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
+  const r=clamp255(buf[idx*3]),g=clamp255(buf[idx*3+1]),b=clamp255(buf[idx*3+2]);
+  let hyst=1;
+  if(y>0){const a=idx,b=idx-W;
+   const edgeDiff=Math.abs(src[a*3]-src[b*3])+Math.abs(src[a*3+1]-src[b*3+1])+Math.abs(src[a*3+2]-src[b*3+2]);
+   if(edgeDiff<60)hyst=0.86;}
+  const prevAbove=y>0?codes[idx-W]:-1;
+  const code=nearest(r,g,b,prevAbove,hyst),p=PAL[code];
+  codes[idx]=code;if(code!==1)nonwhite++;
+  out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;
+  const er=clamp64(r-p[0]),eg=clamp64(g-p[1]),eb=clamp64(b-p[2])*0.5;
+  for(const[dx,dy,w]of HDIFF_K){const nx=x+dx,ny=y+dy;
+   if(nx<0||nx>=W||ny>=H)continue;
+   const n=(ny*W+nx)*3;buf[n]+=er*w;buf[n+1]+=eg*w;buf[n+2]+=eb*w;}}
+ return packResult(out,codes,nonwhite);}
+
+// Low-vAdj fallback: 4px tall x 1px wide bricks share Bayer8
+// threshold (y>>2, x), perturbation +-16 added to RGB. Full 552px
+// horizontal resolution and vertical 1x4 saturation.
+function ditherBrick(src){const out=new ImageData(W,H);let nonwhite=0;
  const codes=new Uint8Array(W*H);
  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
-  const t=(BAYER8[y&7][x&7]/64-0.5)*2*bamp;
+  const t=(BAYER8[(y>>2)&7][x&7]/64-0.5)*32;
   const r=clamp255(src[idx*3]+t),g=clamp255(src[idx*3+1]+t),b=clamp255(src[idx*3+2]+t);
   const code=nearest(r,g,b),p=PAL[code];codes[idx]=code;if(code!==1)nonwhite++;
   out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;}
- return{image:out,nonwhite:nonwhite/(W*H),...adjRate(codes)};}
-// Clustered steady dither (default since v0.14.0, Neno review):
-// 2x2 macro-blocks share one Bayer8 threshold (block coords),
-// perturbation fixed +-20. Same-colour pixels form 2px-tall runs,
-// cutting vertical flip density (vAdj) roughly in half vs plain
-// Bayer at mid-tones, where dispersed Bayer degenerates into a
-// 1px checkerboard (portrait adj still 19.8% at v0.13.5).
-function ditherCluster(src){const out=new ImageData(W,H);let nonwhite=0;
- const codes=new Uint8Array(W*H);
- for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
-  const t=(BAYER8[(y>>1)&7][(x>>1)&7]/64-0.5)*40;
-  const r=clamp255(src[idx*3]+t),g=clamp255(src[idx*3+1]+t),b=clamp255(src[idx*3+2]+t);
-  const code=nearest(r,g,b),p=PAL[code];codes[idx]=code;if(code!==1)nonwhite++;
-  out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;}
- return{image:out,nonwhite:nonwhite/(W*H),...adjRate(codes)};}
-// Saturation (0-150%, default 85 since v0.13.3, portraits steadier) via BT.601 luma interpolation,
-// applied BEFORE the style preset; white-field (0-60, default 0)
-// applied AFTER style: bright pixels are pushed toward pure white,
-// v' = v + (255-v)*k*smoothstep(120,255,luma), k = slider/60, same
-// factor per channel so hue is roughly kept. Together they pull
-// high-saturation photos (non-white ~65%) under ~40% non-white.
-// Preprocess in ONE Float32 loop (v0.14.0): saturation -> style
-// -> white-field, clamped once at the end. The old chain wrote
-// back into Uint8ClampedArray three times, hard-clipping LOMO
-// highlights/dead blacks before white-field even ran.
-// Saturation 0-150% (default 85) via BT.601 luma interpolation,
-// before style; white-field 0-60 after style pushes bright
-// pixels to pure white, v' = v+(255-v)*k*smoothstep(120,255,luma).
-// Texture = LOMO gain/bias (1.7x-73.1 full, gain slider 1.0..1.7,
-// default 1.30 - 1.70 was too harsh on skin, Gemini review;
-// bias scales so 1.0 is identity) + 0.1 crosstalk; ink = luma.
+ return packResult(out,codes,nonwhite);}
+
+function riskLevel(vadj,hadj,peakVAdj){const edge=vadj+hadj,eps=1e-12;
+ if(peakVAdj>0.26+eps||edge>0.30+eps||vadj>0.20+eps)return 2;
+ if(peakVAdj>0.20+eps||edge>0.24+eps||vadj>0.16+eps)return 1;
+ return 0;}
+
+// Neutral dark-line reinforcement: only darkens narrow, low-
+// saturation local minima, never flat fills or coloured edges.
+function boostLines(buf){const out=new Float32Array(buf),y=new Float32Array(W*H);
+ for(let i=0;i<W*H;i++)y[i]=0.299*buf[i*3]+0.587*buf[i*3+1]+0.114*buf[i*3+2];
+ for(let py=0;py<H;py++)for(let px=0;px<W;px++){const i=py*W+px,idx=i*3;
+  const hi=Math.max(buf[idx],buf[idx+1],buf[idx+2]),lo=Math.min(buf[idx],buf[idx+1],buf[idx+2]);
+  if(y[i]>=220||hi-lo>=55)continue;
+  let sum=0,n=0;
+  for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++){
+   if(dx===0&&dy===0)continue;const nx=px+dx,ny=py+dy;
+   if(nx>=0&&nx<W&&ny>=0&&ny<H){sum+=y[ny*W+nx];n++;}}
+  const drop=(n?sum/n:y[i])-y[i];
+  if(drop>8){const scale=1-Math.min(0.85,(drop-8)/34);
+   out[idx]=clamp255(buf[idx]*scale);out[idx+1]=clamp255(buf[idx+1]*scale);out[idx+2]=clamp255(buf[idx+2]*scale);}}
+ return out;}
+
+// Saturation -> style (ink luma or LOMO contrast about pivot 132)
+// -> white-field -> optional lineBoost; clamp once per pass.
 function preprocess(data){const out=new Float32Array(W*H*3);
- const t=(texGain-1)/0.7,bias=-73.1*t;
+ const t=(texGain-1)/0.7,bias=-132*(texGain-1);
  for(let i=0;i<W*H;i++){let r=data[i*4],g=data[i*4+1],b=data[i*4+2];
   if(sat!==1){const y=0.299*r+0.587*g+0.114*b;
    r=y+(r-y)*sat;g=y+(g-y)*sat;b=y+(b-y)*sat;}
   if(style==='ink'){const y=0.299*r+0.587*g+0.114*b;r=g=b=y;}
-  else if(style==='tex'){const r0=r,g0=g,b0=b;
+  else{const r0=r,g0=g,b0=b;
    r=texGain*r0+bias+0.1*t*((g0+b0)/2-r0);
    g=texGain*g0+bias+0.1*t*((r0+b0)/2-g0);
    b=texGain*b0+bias+0.1*t*((r0+g0)/2-b0);}
   if(whiteK>0){const y=0.299*r+0.587*g+0.114*b;
    let u=(y-120)/135;u=Math.max(0,Math.min(1,u));u=u*u*(3-2*u);
    const f=whiteK*u;r+=(255-r)*f;g+=(255-g)*f;b+=(255-b)*f;}
-  if(skinProtect){ // warm low-sat bright skin/pale clothes:
-   // desaturate 45% to luma + lift 12% to white, soft mask;
-   // same math in nova-write skin_protect_pixel (combo-A).
-   const rc=clamp255(r),gc=clamp255(g),bc=clamp255(b);
-   const hi=Math.max(rc,gc,bc),lo=Math.min(rc,gc,bc);
-   const satPx=(hi-lo)*255/Math.max(hi,32);
-   const y=0.299*rc+0.587*gc+0.114*bc;
-   if(rc>gc&&gc>bc&&satPx>25&&satPx<165&&y>105&&y<240){
-    const m=Math.max(0,Math.min(1,(165-satPx)/60));
-    r+=(y-r)*0.45*m;g+=(y-g)*0.45*m;b+=(y-b)*0.45*m;
-    const lift=0.12*m;
-    r+=(255-r)*lift;g+=(255-g)*lift;b+=(255-b)*lift;}}
   out[i*3]=clamp255(r);out[i*3+1]=clamp255(g);out[i*3+2]=clamp255(b);}
- return out;}
-// Area-average approximation: halve the source stepwise (each step
-// is a 2x box average via canvas) until the effective draw scale
-// is >=0.5, instead of one big drawImage reduction.
+ return lineBoost?boostLines(out):out;}
+
+// Area-average stepwise reduction to limit downsampling blur.
 function scaledImg(k){if(k<=0)return img;
  if(scaledCache[k])return scaledCache[k];
  const prev=scaledImg(k-1),c=document.createElement('canvas');
@@ -232,12 +170,6 @@ function render(){if(!img)return;
  wctx.fillStyle='#fff';wctx.fillRect(0,0,W,H);
  const iw=rot%180?img.height:img.width,ih=rot%180?img.width:img.height;
  const base=Math.max(W/iw,H/ih)*zoom;
- // Pan clamp (Gemini review): base is a cover scale, so the
- // drawn image is iw*base x ih*base (>= W x H, one side equal
- // at zoom 1) centred at (W/2+ox,H/2+oy); symmetric clamp
- // keeps the frame covered when zooming back out after a pan,
- // instead of leaving a white edge. iw/ih are already the
- // post-rotation dims, so this holds at 90/270 too.
  const mx=Math.max(0,(iw*base-W)/2),my=Math.max(0,(ih*base-H)/2);
  ox=Math.max(-mx,Math.min(mx,ox));oy=Math.max(-my,Math.min(my,oy));
  let k=0;while(base*Math.pow(2,k+1)<=1&&Math.min(img.width,img.height)/Math.pow(2,k+1)>=8)k++;
@@ -245,109 +177,69 @@ function render(){if(!img)return;
  wctx.save();wctx.translate(W/2+ox,H/2+oy);wctx.rotate(rot*Math.PI/180);
  wctx.scale(sbase,sbase);wctx.drawImage(simg,-simg.width/2,-simg.height/2);wctx.restore();
  const src=preprocess(wctx.getImageData(0,0,W,H).data);
- const res=dmode==='cluster'?ditherCluster(src):dmode==='bayer'?ditherBayer(src):dmode==='floyd'?ditherFloyd(src):dmode==='hdiff'?ditherHdiff(src):dither(src);dithered=res.image;
+ const res=dmode==='brick'?ditherBrick(src):ditherHdiff(src);dithered=res.image;
  if(comparing)vctx.drawImage(work,0,0);else vctx.putImageData(dithered,0,0);
- const pct=res.nonwhite*100,vadj=res.vAdj*100,hadj=res.hAdj*100,st=document.getElementById('stat');
- // Warning criterion is vAdj, not non-white (2027-01-01
- // hardware: non-white 69.6%+vAdj 6.9% passed D4 0x00,
- // 40.2%+vAdj 16% failed). >12% red, >8% yellow; non-white
- // only notes at >85%.
- st.textContent='非白 '+pct.toFixed(1)+'% · 垂直异色率 '+vadj.toFixed(1)+'% · 水平 '+hadj.toFixed(1)+'%'
-  +(vadj>12?' — 垂直异色率太高，容易刷不透/条纹，建议聚簇稳刷或细腻稳刷':vadj>8?' — 垂直异色率偏高，有条纹风险，试试聚簇/细腻稳刷、降饱和或升白场':pct>85?' — 非白极高，贴合与温度更关键':' — 良好（垂直异色率≤8%）');
- st.className=vadj>12?'bad':(vadj>8||pct>85)?'warn':'ok';
- // One-tap steady switch when vAdj is in the red and the
- // current mode is not already a steady one; never switches
- // silently on its own.
- document.getElementById('to-steady').style.display=
-  (vadj>12&&dmode!=='cluster'&&dmode!=='hdiff')?'':'none';}
+ const pct=res.nonwhite*100,vadj=res.vAdj*100,hadj=res.hAdj*100,pk=res.peakVAdj*100;
+ const lvl=riskLevel(res.vAdj,res.hAdj,res.peakVAdj),st=document.getElementById('stat');
+ st.textContent=lvl===0?`可稳刷（峰值翻转 ${pk.toFixed(1)}%）`:`翻转偏高（峰值 ${pk.toFixed(1)}%），建议兜底`;
+ st.className=lvl===2?'bad':lvl===1?'warn':'ok';
+ document.getElementById('to-steady').style.display=lvl>0?'':'none';
+ document.getElementById('diag').textContent=`非白 ${pct.toFixed(1)}% · vAdj ${vadj.toFixed(1)}% · hAdj ${hadj.toFixed(1)}% · 峰值 ${pk.toFixed(1)}%`;}
 function schedule(){clearTimeout(timer);timer=setTimeout(render,60);}
-document.getElementById('file').addEventListener('change',async e=>{
- const f=e.target.files[0];if(!f)return;
- let next;
- try{next=await createImageBitmap(f,{imageOrientation:'from-image'});}
- catch(_){next=await new Promise((res,rej)=>{const i=new Image(),url=URL.createObjectURL(f);
-   i.onload=()=>{URL.revokeObjectURL(url);res(i);};
-   i.onerror=err=>{URL.revokeObjectURL(url);rej(err);};i.src=url;});}
- // Release the previous image's halving-cache canvases (zeroing
- // width/height frees the backing store immediately) and close
- // the old bitmap; only after the new image loaded, so a failed
- // pick keeps the old picture on screen.
- for(const c of scaledCache)if(c)c.width=c.height=0;
- if(img&&img.close)img.close();
- img=next;zoom=1;rot=0;ox=0;oy=0;scaledCache=[];
- document.getElementById('zoom').value=1;render();});
-document.getElementById('zoom').addEventListener('input',e=>{zoom=parseFloat(e.target.value);schedule();});
-document.getElementById('rot').onclick=()=>{rot=(rot+90)%360;render();};
-document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;sat=0.85;whiteK=0;bamp=16;texGain=1.3;satW=[...SAT_W_DEFAULT];skinProtect=false;
- document.getElementById('zoom').value=1;document.getElementById('sat').value=85;
- document.getElementById('satval').textContent='85%';document.getElementById('white').value=0;
- document.getElementById('whiteval').textContent='0';document.getElementById('bamp').value=16;
- document.getElementById('bampval').textContent='16';document.getElementById('texgain').value=1.3;
- document.getElementById('texval').textContent='1.30';render();};
-const ptrs=new Map();let lastDist=0;
-view.addEventListener('pointerdown',e=>{view.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);});
-view.addEventListener('pointermove',e=>{if(!ptrs.has(e.pointerId))return;
- const prev=ptrs.get(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);
- const rect=view.getBoundingClientRect(),sx=W/rect.width;
- if(ptrs.size===1){ox+=(e.clientX-prev[0])*sx;oy+=(e.clientY-prev[1])*sx;schedule();}
- else if(ptrs.size===2){const p=[...ptrs.values()];
-  const d=Math.hypot(p[0][0]-p[1][0],p[0][1]-p[1][1]);
-  if(lastDist>0){zoom=Math.max(1,Math.min(4,zoom*d/lastDist));
-   document.getElementById('zoom').value=zoom;schedule();}lastDist=d;}});
-const endPtr=e=>{ptrs.delete(e.pointerId);lastDist=0;};
-view.addEventListener('pointerup',endPtr);view.addEventListener('pointercancel',endPtr);
-function setStyle(name){style=name;
- for(const[n2,id]of[['orig','st-orig'],['tex','st-tex'],['ink','st-ink']])
-  document.getElementById(id).classList.toggle('on',n2===name);
- document.getElementById('texrow').style.opacity=name==='tex'?'1':'0.35';}
-for(const[name,id]of[['orig','st-orig'],['tex','st-tex'],['ink','st-ink']])
- document.getElementById(id).onclick=()=>{setStyle(name);schedule();};
-function setDmode(name){dmode=name;
- for(const[n2,id]of[['cluster','dt-cluster'],['bayer','dt-bayer'],['atk','dt-atk'],['floyd','dt-floyd'],['hdiff','dt-hdiff']])
-  document.getElementById(id).classList.toggle('on',n2===name);
- // Bayer amplitude only affects the Bayer tier (cluster uses a
- // fixed +-20); grey the row out in every other mode, incl.
- // the initial cluster default.
- document.getElementById('bayerrow').style.opacity=name==='bayer'?'1':'0.35';}
-for(const[name,id]of[['cluster','dt-cluster'],['bayer','dt-bayer'],['atk','dt-atk'],['floyd','dt-floyd'],['hdiff','dt-hdiff']])
- document.getElementById(id).onclick=()=>{setDmode(name);schedule();};
-document.getElementById('to-steady').onclick=()=>{setDmode('cluster');schedule();};
-setDmode(dmode);
-// Scene presets (Gemini review): one tap sets style + texGain +
-// saturation (sliders and labels together); sliders stay freely
-// adjustable afterwards, reset still restores defaults. No
-// persistent highlight, so a later manual tweak never leaves a
-// stale "active preset".
+
+function setDmode(name){dmode=name==='brick'?'brick':'hdiff';
+ document.getElementById('dt-hdiff').classList.toggle('on',dmode==='hdiff');
+ document.getElementById('dt-brick').classList.toggle('on',dmode==='brick');}
+function setLineBoost(on){lineBoost=!!on;
+ document.getElementById('lb-on').classList.toggle('on',lineBoost);
+ document.getElementById('lb-off').classList.toggle('on',!lineBoost);}
 function setTexGain(v){texGain=v;document.getElementById('texgain').value=v;
  document.getElementById('texval').textContent=v.toFixed(2);}
 function setSat(v){sat=v;document.getElementById('sat').value=Math.round(v*100);
  document.getElementById('satval').textContent=Math.round(v*100)+'%';}
 function setWhite(v){whiteK=v/60;document.getElementById('white').value=v;
  document.getElementById('whiteval').textContent=v;}
-// 均衡柔和 (balanced, combo-A offline 2027-01-01): texGain
-// 1.15 / sat 80% / white 10 + skin protect + satW 4.5/3.0.
-// Sunset crop hdiff: yellow 31.6%->17.3%, red 20.6%->10.9%,
-// vAdj 5.5%, lit face back to white. Other presets restore
-// default algorithm params; manual sliders keep them.
-document.getElementById('ps-balanced').onclick=()=>{
- setStyle('tex');setTexGain(1.15);setSat(0.80);setWhite(10);
- satW=[2.0,2.0,4.5,3.0];skinProtect=true;schedule();};
-document.getElementById('ps-portrait').onclick=()=>{
- setStyle('tex');setTexGain(1.15);setSat(0.95);setWhite(0);
- satW=[...SAT_W_DEFAULT];skinProtect=false;schedule();};
-// 动漫鲜艳 downgraded v0.14.9: 1.45/115% flooded yellow on
-// hardware (31.6%); 1.30/100%/white10 offline yellow 28.9%,
-// red 18.3%, vAdj 6.4% -- still vivid, less flood.
-document.getElementById('ps-anime').onclick=()=>{
- setStyle('tex');setTexGain(1.30);setSat(1.00);setWhite(10);
- satW=[...SAT_W_DEFAULT];skinProtect=false;schedule();};
-document.getElementById('ps-ink').onclick=()=>{
- satW=[...SAT_W_DEFAULT];skinProtect=false;setStyle('ink');schedule();};
-// Hold-to-compare: the work canvas still holds the cropped
-// original (preprocess/dither read from it, never write back),
-// so drawing it shows the unprocessed crop; release restores
-// the 4-colour preview. No pointer capture, so sliding off the
-// button (pointerleave) restores too.
+const PRESETS={
+ natural:{ink:false,texGain:1.20,sat:0.95,white:0,lineBoost:false,dmode:'hdiff'},
+ anime:{ink:false,texGain:1.35,sat:1.20,white:0,lineBoost:false,dmode:'hdiff'},
+ pastel:{ink:false,texGain:1.15,sat:1.45,white:0,lineBoost:true,dmode:'hdiff'},
+ ink:{ink:true,texGain:1.20,sat:0,white:0,lineBoost:true,dmode:'hdiff'}};
+function applyPreset(name){const p=PRESETS[name]||PRESETS.natural;
+ style=p.ink?'ink':'tex';setTexGain(p.texGain);setSat(p.sat);setWhite(p.white);
+ setLineBoost(p.lineBoost);setDmode(p.dmode);
+ for(const n of Object.keys(PRESETS))document.getElementById('ps-'+n).classList.toggle('on',n===name);
+ schedule();}
+for(const n of Object.keys(PRESETS))document.getElementById('ps-'+n).onclick=()=>applyPreset(n);
+document.getElementById('dt-hdiff').onclick=()=>{setDmode('hdiff');schedule();};
+document.getElementById('dt-brick').onclick=()=>{setDmode('brick');schedule();};
+document.getElementById('to-steady').onclick=()=>{setDmode('brick');render();};
+document.getElementById('lb-on').onclick=()=>{setLineBoost(true);schedule();};
+document.getElementById('lb-off').onclick=()=>{setLineBoost(false);schedule();};
+
+document.getElementById('file').addEventListener('change',async e=>{
+ const f=e.target.files[0];if(!f)return;let next;
+ try{next=await createImageBitmap(f,{imageOrientation:'from-image'});}
+ catch(_){next=await new Promise((res,rej)=>{const i=new Image(),url=URL.createObjectURL(f);
+   i.onload=()=>{URL.revokeObjectURL(url);res(i);};
+   i.onerror=err=>{URL.revokeObjectURL(url);rej(err);};i.src=url;});}
+ for(const c of scaledCache)if(c)c.width=c.height=0;
+ if(img&&img.close)img.close();
+ img=next;zoom=1;rot=0;ox=0;oy=0;scaledCache=[];
+ document.getElementById('zoom').value=1;render();});
+document.getElementById('zoom').addEventListener('input',e=>{zoom=parseFloat(e.target.value);schedule();});
+document.getElementById('rot').onclick=()=>{rot=(rot+90)%360;render();};
+document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;document.getElementById('zoom').value=1;applyPreset('natural');render();};
+const ptrs=new Map();let lastDist=0;
+view.addEventListener('pointerdown',e=>{view.setPointerCapture(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);});
+view.addEventListener('pointermove',e=>{if(!ptrs.has(e.pointerId))return;
+ const prev=ptrs.get(e.pointerId);ptrs.set(e.pointerId,[e.clientX,e.clientY]);
+ const rect=view.getBoundingClientRect(),sx=W/rect.width;
+ if(ptrs.size===1){ox+=(e.clientX-prev[0])*sx;oy+=(e.clientY-prev[1])*sx;schedule();}
+ else if(ptrs.size===2){const p=[...ptrs.values()],d=Math.hypot(p[0][0]-p[1][0],p[0][1]-p[1][1]);
+  if(lastDist>0){zoom=Math.max(1,Math.min(4,zoom*d/lastDist));document.getElementById('zoom').value=zoom;schedule();}lastDist=d;}});
+const endPtr=e=>{ptrs.delete(e.pointerId);lastDist=0;};
+view.addEventListener('pointerup',endPtr);view.addEventListener('pointercancel',endPtr);
+
 const cmpBtn=document.getElementById('compare');
 cmpBtn.addEventListener('pointerdown',e=>{e.preventDefault();
  if(img&&dithered){comparing=true;vctx.drawImage(work,0,0);}});
@@ -356,18 +248,14 @@ const cmpRestore=()=>{if(comparing){comparing=false;
 cmpBtn.addEventListener('pointerup',cmpRestore);
 cmpBtn.addEventListener('pointerleave',cmpRestore);
 cmpBtn.addEventListener('pointercancel',cmpRestore);
-document.getElementById('bamp').addEventListener('input',e=>{
- bamp=parseFloat(e.target.value);document.getElementById('bampval').textContent=e.target.value;schedule();});
 document.getElementById('texgain').addEventListener('input',e=>{
  texGain=parseFloat(e.target.value);document.getElementById('texval').textContent=texGain.toFixed(2);schedule();});
 document.getElementById('sat').addEventListener('input',e=>{
  sat=parseFloat(e.target.value)/100;document.getElementById('satval').textContent=e.target.value+'%';schedule();});
 document.getElementById('white').addEventListener('input',e=>{
  whiteK=parseFloat(e.target.value)/60;document.getElementById('whiteval').textContent=e.target.value;schedule();});
-// Pairing code survives a reload within the tab session (the
-// device shows a fresh code per web-mode entry, so session
-// scope, not localStorage). Guarded: storage can throw in
-// private mode / non-secure contexts.
+
+// Pairing code survives a reload within the tab session.
 const codeEl=document.getElementById('code');
 try{const saved=sessionStorage.getItem('nova-pair-code');
  if(saved&&/^\d{1,4}$/.test(saved))codeEl.value=saved;}catch(_){}
@@ -381,7 +269,6 @@ document.getElementById('send').onclick=()=>{
  c.getContext('2d').putImageData(dithered,0,0);
  c.toBlob(async blob=>{c.width=c.height=0;msg.textContent='提交中…';
   try{const r=await fetch('/upload?code='+code,{method:'POST',headers:{'Content-Type':'image/png'},body:blob});
-   const t=await r.text();
-   msg.textContent=r.ok?'已收到，请在 Cardputer 上确认写入':'失败：'+t;}
+   const t=await r.text();msg.textContent=r.ok?'已收到，请在 Cardputer 上确认写入':'失败：'+t;}
   catch(err){msg.textContent='网络错误：'+err;}},'image/png');};
 </script></body></html>
