@@ -1,11 +1,18 @@
-# NovaCase v0.14.8 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.9 — CardputerZero app for Huawei Nova e-ink case
 
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.16` as a subprocess with `--events`
+bundled `nova-write v0.6.17` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
-isolated from GUI risk. v0.14.8 / nova-write v0.6.16
+isolated from GUI risk. v0.14.9 / nova-write v0.6.17
+(2027-01-01): web 均衡柔和 balanced preset (texGain1.15/
+sat80/white10 + skin protect + satW 4.5/3.0 preset-carried;
+other presets/Reset restore default algorithm params,
+manual sliders keep them), 动漫鲜艳 1.45/115 -> 1.30/100/
+white10, 人像柔和 kept (sat95/white0/no override);
+nova-write --sat-w/--skin-protect mirror. Test: sunset
+均衡柔和+hdiff face, anime new tier. v0.14.8 / nova-write v0.6.16
 (2027-01-01, Gemini review + hardware data): D4 byte4 default
 0x00 real power check (0x80 no-check in Advanced, 68CA never
 auto-retried, 3s hold after explicit SW rejection; d4_byte
@@ -215,7 +222,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.14.8_arm64.deb
+sudo dpkg -i nova-case-app-v0.14.9_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```

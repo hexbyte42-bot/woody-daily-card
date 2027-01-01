@@ -24,7 +24,7 @@ button:active{background:#1a5748}button.on{background:#0f5c46;color:#fff;border-
 <button id="rot">旋转 90°</button><button id="reset">重置</button><button id="compare">按住看原图</button></div>
 <div class="row"><span>抖动</span><button id="dt-cluster" class="on">聚簇稳刷</button><button id="dt-bayer">Bayer稳刷</button><button id="dt-atk">Atkinson</button><button id="dt-floyd" title="阻尼 Floyd-Steinberg 0.80">原厂细腻</button><button id="dt-hdiff" title="各向异性低 vAdj 扩散">细腻稳刷</button></div>
 <div class="row" id="bayerrow"><span>Bayer幅度</span><input type="range" id="bamp" min="0" max="32" step="1" value="16"><span id="bampval">16</span></div>
-<div class="row"><span>场景</span><button id="ps-portrait">人像柔和</button><button id="ps-anime">动漫鲜艳</button><button id="ps-ink">水墨风</button></div>
+<div class="row"><span>场景</span><button id="ps-balanced" title="质感1.15 饱和80 白场10 肤色保护 黄/红惩罚4.5/3.0">均衡柔和</button><button id="ps-portrait">人像柔和</button><button id="ps-anime">动漫鲜艳</button><button id="ps-ink">水墨风</button></div>
 <div class="row"><span>风格</span><button id="st-orig">原图</button><button id="st-tex" class="on">质感</button><button id="st-ink">水墨</button></div>
 <div class="row" id="texrow"><span>质感强度</span><input type="range" id="texgain" min="1" max="1.7" step="0.01" value="1.3"><span id="texval">1.30</span></div>
 <div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="150" step="1" value="85"><span id="satval">85%</span></div>
@@ -43,6 +43,15 @@ const view=document.getElementById('view'),vctx=view.getContext('2d');
 const work=document.createElement('canvas');work.width=W;work.height=H;
 const wctx=work.getContext('2d',{willReadFrequently:true});
 let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,comparing=false,style='tex',dmode='cluster',bamp=16,texGain=1.3,sat=0.85,whiteK=0,scaledCache=[];
+// Algorithm params carried by scene presets (v0.14.9): satW =
+// saturation-penalty weights, skinProtect = warm-skin lift in
+// preprocess. Defaults = v0.14.8. 均衡柔和 sets satW yellow
+// 4.5/red 3.0 + skinProtect; every other preset and Reset
+// restore defaults. Manual slider tweaks KEEP the current
+// algorithm params (preset is a starting point, sliders fine-
+// tune on top); only another preset / Reset clears them.
+let satW=[2.0,2.0,3.6,2.2],skinProtect=false;
+const SAT_W_DEFAULT=[2.0,2.0,3.6,2.2];
 // Redmean weighted-RGB distance + relative-saturation penalty
 // (v0.14.8, Gemini review; same formula in nova-write
 // nearest_code_hyst). Replaces the v0.14.7 absolute-chroma
@@ -57,12 +66,12 @@ let img=null,zoom=1,rot=0,ox=0,oy=0,dithered=null,timer=null,comparing=false,sty
 // hdiff (colour above gets its distance scaled by hyst).
 // Ink style still compares black/white only. Inputs are
 // clamped to 0..255 by callers before this.
-const PAL_SAT=[0,0,255,255],SAT_W=[2.0,2.0,3.6,2.2];
+const PAL_SAT=[0,0,255,255]; // weights in satW (preset-carried)
 function nearest(r,g,b,prevAbove=-1,hyst=1.0){let bi=0,bd=1e18;
  const hi=Math.max(r,g,b),lo=Math.min(r,g,b);
  const satPx=(hi-lo)*255/Math.max(hi,32),n=style==='ink'?2:4;
  for(let i=0;i<n;i++){const p=PAL[i],rm=(r+p[0])/2,dr=r-p[0],dg=g-p[1],db=b-p[2],ds=satPx-PAL_SAT[i];
-  let d=(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db+SAT_W[i]*ds*ds;
+  let d=(2+rm/256)*dr*dr+4*dg*dg+(2+(255-rm)/256)*db*db+satW[i]*ds*ds;
   if(i===prevAbove)d*=hyst;
   if(d<bd){bd=d;bi=i;}}return bi;}
 // Error diffusion, serpentine scan (2027-01-01, Gemini review):
@@ -196,6 +205,18 @@ function preprocess(data){const out=new Float32Array(W*H*3);
   if(whiteK>0){const y=0.299*r+0.587*g+0.114*b;
    let u=(y-120)/135;u=Math.max(0,Math.min(1,u));u=u*u*(3-2*u);
    const f=whiteK*u;r+=(255-r)*f;g+=(255-g)*f;b+=(255-b)*f;}
+  if(skinProtect){ // warm low-sat bright skin/pale clothes:
+   // desaturate 45% to luma + lift 12% to white, soft mask;
+   // same math in nova-write skin_protect_pixel (combo-A).
+   const rc=clamp255(r),gc=clamp255(g),bc=clamp255(b);
+   const hi=Math.max(rc,gc,bc),lo=Math.min(rc,gc,bc);
+   const satPx=(hi-lo)*255/Math.max(hi,32);
+   const y=0.299*rc+0.587*gc+0.114*bc;
+   if(rc>gc&&gc>bc&&satPx>25&&satPx<165&&y>105&&y<240){
+    const m=Math.max(0,Math.min(1,(165-satPx)/60));
+    r+=(y-r)*0.45*m;g+=(y-g)*0.45*m;b+=(y-b)*0.45*m;
+    const lift=0.12*m;
+    r+=(255-r)*lift;g+=(255-g)*lift;b+=(255-b)*lift;}}
   out[i*3]=clamp255(r);out[i*3+1]=clamp255(g);out[i*3+2]=clamp255(b);}
  return out;}
 // Area-average approximation: halve the source stepwise (each step
@@ -257,7 +278,7 @@ document.getElementById('file').addEventListener('change',async e=>{
  document.getElementById('zoom').value=1;render();});
 document.getElementById('zoom').addEventListener('input',e=>{zoom=parseFloat(e.target.value);schedule();});
 document.getElementById('rot').onclick=()=>{rot=(rot+90)%360;render();};
-document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;sat=0.85;whiteK=0;bamp=16;texGain=1.3;
+document.getElementById('reset').onclick=()=>{zoom=1;rot=0;ox=0;oy=0;sat=0.85;whiteK=0;bamp=16;texGain=1.3;satW=[...SAT_W_DEFAULT];skinProtect=false;
  document.getElementById('zoom').value=1;document.getElementById('sat').value=85;
  document.getElementById('satval').textContent='85%';document.getElementById('white').value=0;
  document.getElementById('whiteval').textContent='0';document.getElementById('bamp').value=16;
@@ -301,11 +322,27 @@ function setTexGain(v){texGain=v;document.getElementById('texgain').value=v;
  document.getElementById('texval').textContent=v.toFixed(2);}
 function setSat(v){sat=v;document.getElementById('sat').value=Math.round(v*100);
  document.getElementById('satval').textContent=Math.round(v*100)+'%';}
+function setWhite(v){whiteK=v/60;document.getElementById('white').value=v;
+ document.getElementById('whiteval').textContent=v;}
+// 均衡柔和 (balanced, combo-A offline 2027-01-01): texGain
+// 1.15 / sat 80% / white 10 + skin protect + satW 4.5/3.0.
+// Sunset crop hdiff: yellow 31.6%->17.3%, red 20.6%->10.9%,
+// vAdj 5.5%, lit face back to white. Other presets restore
+// default algorithm params; manual sliders keep them.
+document.getElementById('ps-balanced').onclick=()=>{
+ setStyle('tex');setTexGain(1.15);setSat(0.80);setWhite(10);
+ satW=[2.0,2.0,4.5,3.0];skinProtect=true;schedule();};
 document.getElementById('ps-portrait').onclick=()=>{
- setStyle('tex');setTexGain(1.15);setSat(0.95);schedule();};
+ setStyle('tex');setTexGain(1.15);setSat(0.95);setWhite(0);
+ satW=[...SAT_W_DEFAULT];skinProtect=false;schedule();};
+// 动漫鲜艳 downgraded v0.14.9: 1.45/115% flooded yellow on
+// hardware (31.6%); 1.30/100%/white10 offline yellow 28.9%,
+// red 18.3%, vAdj 6.4% -- still vivid, less flood.
 document.getElementById('ps-anime').onclick=()=>{
- setStyle('tex');setTexGain(1.45);setSat(1.15);schedule();};
-document.getElementById('ps-ink').onclick=()=>{setStyle('ink');schedule();};
+ setStyle('tex');setTexGain(1.30);setSat(1.00);setWhite(10);
+ satW=[...SAT_W_DEFAULT];skinProtect=false;schedule();};
+document.getElementById('ps-ink').onclick=()=>{
+ satW=[...SAT_W_DEFAULT];skinProtect=false;setStyle('ink');schedule();};
 // Hold-to-compare: the work canvas still holds the cropped
 // original (preprocess/dither read from it, never write back),
 // so drawing it shows the unprocessed crop; release restores

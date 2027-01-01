@@ -6,8 +6,47 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.8**, nova-write **v0.6.16**.
+Current versions: nova-case-app **v0.14.9**, nova-write **v0.6.17**.
 Detailed per-version notes: see `README-app.md`.
+
+## Balanced preset — v0.14.9 / nova-write v0.6.17
+
+v0.14.9 (2027-01-01) photo-colour tuning after the v0.14.8
+hardware session (hdiff sunset solid, vAdj 7.8%, SW=9000, but
+lit face solid yellow; offline 12-variant comparison):
+
+- **New web preset 均衡柔和 (balanced, combo-A)**: texGain
+  1.15 / saturation 80% / white-field 10 + skin protection
+  (warm low-saturation bright pixels desaturated 45% to luma
+  + lifted 12% to white, soft mask) + saturation-penalty
+  weights yellow 4.5 / red 3.0. Offline sunset crop (hdiff):
+  yellow 31.6%->17.3%, red 20.6%->10.9%, non-white 54.5%,
+  vAdj 5.5%; lit face back to white, sunset orange kept.
+- **Preset-carried algorithm params**: satW/skinProtect are
+  set by the preset, not sliders. Every other preset and
+  Reset restore defaults (satW [2.0,2.0,3.6,2.2], skin off);
+  manual slider tweaks keep the current algorithm params
+  (preset = starting point, sliders fine-tune on top).
+  Scene presets now also set white-field explicitly
+  (balanced/anime 10, portrait 0).
+- **动漫鲜艳 downgraded**: texGain 1.45->1.30, saturation
+  115%->100%, white 10. Offline: yellow 31.6%->28.9%, red
+  20.6%->18.3%, vAdj 6.4% -- still vivid, less flood.
+- **人像柔和 kept**: same texGain 1.15 but saturation 95%,
+  white 0, no skin/satW override (offline yellow 30.4%) --
+  brighter/no-lift alternative; balanced is the
+  face-rescue tier, portrait the plain soft tier.
+- nova-write mirrors the formula: `--sat-w 4.5,3.0
+  --skin-protect` (JS/Rust nearest grid 5832 pts, 0
+  mismatches at both weight sets). Defaults unchanged.
+- Unchanged: D4 default 0x00, clustered web default, Daily
+  recipe, APDU whitelist/PIN-once/no DA/DB, Cap never
+  powered off.
+
+**Real-device test:** sunset image web 均衡柔和 + 细腻稳刷
+(hdiff), write default D4 0x00: face white-based? clothes
+not solid yellow? SW=9000? Then 动漫鲜艳 new tier same
+image for comparison.
 
 ## Gemini review — v0.14.8 / nova-write v0.6.16
 

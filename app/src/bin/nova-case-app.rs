@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.8 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.9 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.16 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.17 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.9: web scene presets -- new 均衡柔和 (balanced,
+//! combo-A: texGain1.15/sat80/white10 + skin protect + satW
+//! 4.5/3.0, preset-carried algorithm params; other presets
+//! and Reset restore defaults, manual sliders keep them),
+//! 动漫鲜艳 downgraded 1.45/115% -> 1.30/100%/white10
+//! (hardware yellow flood 31.6%). nova-write --sat-w/--skin-
+//! protect mirror the formula. No GUI/protocol change.
 //! v0.14.8: Gemini review of v0.14.7 + 2027-01-01 hardware data
 //! (5V full drive: daily card D4 0x00 SW=9000, clustered photo
 //! non-white 69.6%/vAdj 6.9% passed 0x00, Atkinson 40.2%/vAdj
@@ -188,7 +195,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.8";
+const VERSION: &str = "0.14.9";
 const W: usize = 320;
 const H: usize = 170;
 

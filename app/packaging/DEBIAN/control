@@ -1,13 +1,17 @@
 Package: nova-case
-Version: 0.14.8
+Version: 0.14.9
 Architecture: arm64
 Maintainer: Buzz <buzz@localhost>
 Section: APPLaunch
 Depends: libc6
 Recommends: curl | wget, fonts-dejavu-core
 Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
- GUI app v0.14.8 / nova-write v0.6.16 (2027-01-01, Gemini review
- + hardware data): D4 byte4 default 0x00 real power check
+ GUI app v0.14.9 / nova-write v0.6.17 (2027-01-01): web
+ 均衡柔和 balanced preset (texGain1.15/sat80/white10 + skin
+ protect + satW 4.5/3.0; other presets/Reset restore default
+ algorithm params, manual sliders keep them), 动漫鲜艳
+ downgraded 1.45/115 -> 1.30/100/white10; nova-write
+ --sat-w/--skin-protect. v0.14.8: D4 byte4 default 0x00 real power check
  (daily card + clustered photo vAdj 6.9% verified SW=9000 at
  5V full drive; 0x80 no-check fallback in Advanced, 68CA never
  auto-retried, 3s hold after explicit SW rejection); warning

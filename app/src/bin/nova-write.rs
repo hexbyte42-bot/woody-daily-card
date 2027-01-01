@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-//! nova-write v0.6.16 — write arbitrary images to the Huawei Nova 15 Pro
+//! nova-write v0.6.17 — write arbitrary images to the Huawei Nova 15 Pro
 //! e-ink case (FMSC) via CardputerZero + Cap CC1101 (ST25R3916), plus
 //! coupling scan. Without --image it sends the built-in Buzz card.
 //! v0.6.12: AAT init sequence removed (AAT_A/AAT_B NC on Cap,
@@ -12,6 +12,13 @@
 //! 0x2C) now logged after init / after wake / after re-running
 //! CMD_ADJUST_REGULATORS with the case coupled (scan + write).
 //! APDU whitelist / PIN path unchanged.
+//! v0.6.17: colour-algorithm parameters for the web "均衡柔和"
+//! (balanced) preset -- --sat-w Y,R overrides the yellow/red
+//! saturation-penalty weights, --skin-protect applies the warm
+//! low-saturation skin lift before dithering. Defaults unchanged
+//! (SAT_W [2.0,2.0,3.6,2.2], no skin protect); balanced preset
+//! uses 4.5,3.0 + skin protect (offline sunset crop: yellow
+//! 31.6%->17.3%, face back to white). APDU/PIN path unchanged.
 //! v0.6.16 (Gemini review of v0.14.7 + 2027-01-01 hardware data):
 //! D4 byte4 default 0x00 (real power check; daily card and
 //! clustered photo vAdj 6.9% verified SW=9000 at 5V full drive,
@@ -83,7 +90,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.16";
+const VERSION: &str = "0.6.17";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -597,6 +604,49 @@ const PALETTE_SAT: [f32; 4] = [0.0, 0.0, 255.0, 255.0];
 /// Saturation-penalty weight per colour; yellow higher (see above).
 const SAT_WEIGHT: [f32; 4] = [2.0, 2.0, 3.6, 2.2];
 
+/// Colour-algorithm parameters (v0.6.17): saturation-penalty
+/// weights + optional skin protection. Default = v0.6.16
+/// behaviour; the web 均衡柔和 (balanced) preset carries
+/// sat_w yellow 4.5 / red 3.0 + skin_protect, mirrored here as
+/// --sat-w 4.5,3.0 --skin-protect so CLI conversion matches
+/// the web preview formula-for-formula.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct AlgoParams {
+    sat_w: [f32; 4],
+    skin_protect: bool,
+}
+
+impl Default for AlgoParams {
+    fn default() -> Self {
+        AlgoParams { sat_w: SAT_WEIGHT, skin_protect: false }
+    }
+}
+
+/// Skin protection (v0.6.17, offline combo-A): warm
+/// low-saturation bright pixels (skin / pale clothes,
+/// r>g>b, relative saturation 25..165 with soft edge above
+/// 105, luma 105..240) are desaturated 45% toward luma and
+/// lifted 12% toward white, scaled by the soft mask, so the
+/// lit face lands on white instead of solid yellow. Same
+/// math in web.html preprocess() (skinProtect branch).
+fn skin_protect_pixel(rgb: [f32; 3]) -> [f32; 3] {
+    let c = rgb.map(|v| v.clamp(0.0, 255.0));
+    let hi = c[0].max(c[1]).max(c[2]);
+    let lo = c[0].min(c[1]).min(c[2]);
+    let sat_px = (hi - lo) * 255.0 / hi.max(32.0);
+    let y = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+    if !(c[0] > c[1] && c[1] > c[2] && sat_px > 25.0 && sat_px < 165.0 && y > 105.0 && y < 240.0) {
+        return rgb;
+    }
+    let m = ((165.0 - sat_px) / 60.0).clamp(0.0, 1.0);
+    let mut out = rgb;
+    for v in out.iter_mut() {
+        *v += (y - *v) * 0.45 * m;
+        *v += (255.0 - *v) * 0.12 * m;
+    }
+    out
+}
+
 /// Redmean distance (squared): R/B weights depend on the mean red
 /// level, G weight fixed at 4. Same formula in web.html nearest().
 fn redmean_dist(rgb: [f32; 3], pal: [u8; 3]) -> f32 {
@@ -612,7 +662,7 @@ fn redmean_dist(rgb: [f32; 3], pal: [u8; 3]) -> f32 {
 /// by `hyst` (<1 favours continuing the colour above, used by
 /// hdiff to keep vAdj low; real edges differ by far more than
 /// the discount, so 1px detail survives).
-fn nearest_code_hyst(rgb: [f32; 3], prev_above: Option<u8>, hyst: f32) -> u8 {
+fn nearest_code_hyst_w(rgb: [f32; 3], prev_above: Option<u8>, hyst: f32, sat_w: [f32; 4]) -> u8 {
     let hi = rgb[0].max(rgb[1]).max(rgb[2]);
     let lo = rgb[0].min(rgb[1]).min(rgb[2]);
     let sat_px = (hi - lo) * 255.0 / hi.max(32.0);
@@ -620,7 +670,7 @@ fn nearest_code_hyst(rgb: [f32; 3], prev_above: Option<u8>, hyst: f32) -> u8 {
     let mut best_d = f32::INFINITY;
     for (i, p) in PALETTE_RGB.iter().enumerate() {
         let ds = sat_px - PALETTE_SAT[i];
-        let mut d = redmean_dist(rgb, *p) + SAT_WEIGHT[i] * ds * ds;
+        let mut d = redmean_dist(rgb, *p) + sat_w[i] * ds * ds;
         if prev_above == Some(i as u8) {
             d *= hyst;
         }
@@ -630,6 +680,10 @@ fn nearest_code_hyst(rgb: [f32; 3], prev_above: Option<u8>, hyst: f32) -> u8 {
         }
     }
     best
+}
+
+fn nearest_code_hyst(rgb: [f32; 3], prev_above: Option<u8>, hyst: f32) -> u8 {
+    nearest_code_hyst_w(rgb, prev_above, hyst, SAT_WEIGHT)
 }
 
 fn nearest_code(rgb: [f32; 3]) -> u8 {
@@ -670,6 +724,10 @@ impl DitherMode {
 /// Error per channel is clamped to [-64, 64] and the blue error
 /// halved before spreading (see the palette comment above).
 fn dither_diffusion(pixels: &[[f32; 3]], w: usize, h: usize, mode: DitherMode) -> Vec<u8> {
+    dither_diffusion_w(pixels, w, h, mode, SAT_WEIGHT)
+}
+
+fn dither_diffusion_w(pixels: &[[f32; 3]], w: usize, h: usize, mode: DitherMode, sat_w: [f32; 4]) -> Vec<u8> {
     assert_eq!(pixels.len(), w * h);
     assert!(
         mode != DitherMode::Nearest && mode != DitherMode::Hdiff,
@@ -703,7 +761,7 @@ fn dither_diffusion(pixels: &[[f32; 3]], w: usize, h: usize, mode: DitherMode) -
             let x = if dir > 0 { xi } else { w - 1 - xi };
             let idx = y * w + x;
             let old = buf[idx].map(|c| c.clamp(0.0, 255.0));
-            let code = nearest_code(old);
+            let code = nearest_code_hyst_w(old, None, 1.0, sat_w);
             codes[idx] = code;
             let pal = PALETTE_RGB[code as usize];
             let mut err = [
@@ -745,6 +803,10 @@ fn dither_floyd(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
 /// error clamp [-64,64], blue error halved. Same math in
 /// web.html ditherHdiff().
 fn dither_hdiff(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
+    dither_hdiff_w(pixels, w, h, SAT_WEIGHT)
+}
+
+fn dither_hdiff_w(pixels: &[[f32; 3]], w: usize, h: usize, sat_w: [f32; 4]) -> Vec<u8> {
     assert_eq!(pixels.len(), w * h);
     const KERNEL: [(usize, usize, f32); 3] = [(1, 0, 0.50), (2, 0, 0.20), (0, 1, 0.05)];
     let mut buf: Vec<[f32; 3]> = pixels.to_vec();
@@ -754,7 +816,7 @@ fn dither_hdiff(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
             let idx = y * w + x;
             let old = buf[idx].map(|c| c.clamp(0.0, 255.0));
             let prev = if y > 0 { Some(codes[idx - w]) } else { None };
-            let code = nearest_code_hyst(old, prev, 0.72);
+            let code = nearest_code_hyst_w(old, prev, 0.72, sat_w);
             codes[idx] = code;
             let pal = PALETTE_RGB[code as usize];
             let err = [
@@ -781,10 +843,14 @@ fn dither_hdiff(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
 /// (zero speckle); intermediate colours snap to the nearest of the
 /// four, with no error carried to neighbours.
 fn map_nearest(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
+    map_nearest_w(pixels, w, h, SAT_WEIGHT)
+}
+
+fn map_nearest_w(pixels: &[[f32; 3]], w: usize, h: usize, sat_w: [f32; 4]) -> Vec<u8> {
     assert_eq!(pixels.len(), w * h);
     pixels
         .iter()
-        .map(|px| nearest_code(px.map(|c| c.clamp(0.0, 255.0))))
+        .map(|px| nearest_code_hyst_w(px.map(|c| c.clamp(0.0, 255.0)), None, 1.0, sat_w))
         .collect()
 }
 
@@ -851,6 +917,10 @@ struct ConvertedImage {
 /// map to the four colours per `mode` (Atkinson default, damped
 /// Floyd-Steinberg, or nearest with no diffusion), pack the frame.
 fn convert_image_file(path: &str, mode: DitherMode) -> Result<ConvertedImage, String> {
+    convert_image_file_algo(path, mode, AlgoParams::default())
+}
+
+fn convert_image_file_algo(path: &str, mode: DitherMode, algo: AlgoParams) -> Result<ConvertedImage, String> {
     use image::{DynamicImage, ImageDecoder, ImageReader};
     let reader = ImageReader::open(path)
         .map_err(|e| format!("cannot open --image {path}: {e}"))?
@@ -892,12 +962,17 @@ fn convert_image_file(path: &str, mode: DitherMode) -> Result<ConvertedImage, St
             px[2] as f32 * a + 255.0 * (1.0 - a),
         ]);
     }
+    let pixels: Vec<[f32; 3]> = if algo.skin_protect {
+        pixels.iter().map(|px| skin_protect_pixel(*px)).collect()
+    } else {
+        pixels
+    };
     let codes = match mode {
-        DitherMode::Nearest => map_nearest(&pixels, IMAGE_W, IMAGE_H),
+        DitherMode::Nearest => map_nearest_w(&pixels, IMAGE_W, IMAGE_H, algo.sat_w),
         DitherMode::Atkinson | DitherMode::Floyd => {
-            dither_diffusion(&pixels, IMAGE_W, IMAGE_H, mode)
+            dither_diffusion_w(&pixels, IMAGE_W, IMAGE_H, mode, algo.sat_w)
         }
-        DitherMode::Hdiff => dither_hdiff(&pixels, IMAGE_W, IMAGE_H),
+        DitherMode::Hdiff => dither_hdiff_w(&pixels, IMAGE_W, IMAGE_H, algo.sat_w),
     };
     let packed = pack_codes(&codes);
     Ok(ConvertedImage { src_w, src_h, codes, packed })
@@ -943,6 +1018,7 @@ struct Args {
     image: Option<String>,
     preview: Option<String>,
     dither: DitherMode,
+    algo: AlgoParams,
     events: bool,
     pre_flush: bool, // all-white D3+D4+hold before target (v0.6.9)
 }
@@ -970,6 +1046,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
         image: None,
         preview: None,
         dither: DitherMode::Atkinson,
+        algo: AlgoParams::default(),
         events: false,
         pre_flush: false,
     };
@@ -998,6 +1075,31 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
                     Some("nearest") => a.dither = DitherMode::Nearest,
                     other => {
                         eprintln!("bad --dither value: {other:?} (atkinson|floyd|hdiff|nearest)");
+                        return Err(2);
+                    }
+                }
+            }
+            "--skin-protect" => a.algo.skin_protect = true,
+            "--sat-w" => {
+                i += 1;
+                // Yellow,red saturation-penalty weights, e.g.
+                // --sat-w 4.5,3.0 (web 均衡柔和 preset). Black/
+                // white weights stay 2.0.
+                let parsed = argv.get(i).and_then(|v| {
+                    let (y, r) = v.split_once(',')?;
+                    let y: f32 = y.trim().parse().ok()?;
+                    let r: f32 = r.trim().parse().ok()?;
+                    (y.is_finite() && r.is_finite() && (0.0..=10.0).contains(&y)
+                        && (0.0..=10.0).contains(&r))
+                    .then_some((y, r))
+                });
+                match parsed {
+                    Some((y, r)) => {
+                        a.algo.sat_w[2] = y;
+                        a.algo.sat_w[3] = r;
+                    }
+                    None => {
+                        eprintln!("bad --sat-w value: {:?} (yellow,red in 0..=10, e.g. 4.5,3.0)", argv.get(i));
                         return Err(2);
                     }
                 }
@@ -1075,7 +1177,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
             "--help" | "-h" => {
                 println!(
                     "nova-write v{VERSION} — write an image to the Huawei Nova e-ink case via Cap ST25R3916\n\
-                     usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--dither atkinson|floyd|hdiff|nearest] [--nearest] [--preview OUT.png]\n\
+                     usage: nova-write-v{VERSION} [--scan] [--write-test] [--image PATH] [--dither atkinson|floyd|hdiff|nearest] [--nearest] [--preview OUT.png] [--sat-w Y,R] [--skin-protect]\n\
                      \x20      [--precharge-seconds 30] [--hold sleep|feed|sparse] [--hold-seconds 20] [--passes 1] [--pre-flush]\n\
                      \x20      [--d4-byte 00] [--tx-driver D0] [--spi /dev/spidev0.2] [--no-power] [--log PATH] [--events]\n\
                      \n\
@@ -1091,6 +1193,9 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
                      \x20 hdiff: anisotropic low-vAdj diffusion (horizontal kernel + vertical\n\
                      \x20 hysteresis) for fine detail under the vAdj<8% steady-write budget.\n\
                      \x20 nearest: no dithering.\n\
+                     --sat-w Y,R: yellow/red saturation-penalty weights (default 3.6,2.2;\n\
+                     \x20 web 均衡柔和 preset uses 4.5,3.0). --skin-protect: warm low-\n\
+                     \x20 saturation skin lift before dithering (balanced preset).\n\
                      --nearest: alias for --dither nearest — each pixel maps to its nearest\n\
                      \x20 palette colour. For flat-colour artwork (daily card, web uploads):\n\
                      \x20 solid areas stay solid, no speckle, typically fewer D3 packets.\n\
@@ -1672,7 +1777,7 @@ fn run() -> Result<(), i32> {
     // Image selection + conversion + compression plan (before hardware).
     assert_eq!(TEST_IMAGE.len(), IMAGE_W * IMAGE_H / 4);
     let (image_label, codes, packed): (String, Vec<u8>, Vec<u8>) = match &args.image {
-        Some(path) => match convert_image_file(path, args.dither) {
+        Some(path) => match convert_image_file_algo(path, args.dither, args.algo) {
             Ok(c) => {
                 let label = format!(
                     "--image {path} ({}x{} -> center-crop/resize {IMAGE_W}x{IMAGE_H}, {})",
@@ -2511,5 +2616,34 @@ mod tests {
         assert!(dither_hdiff(&vec![[255.0, 255.0, 255.0]; 64], 8, 8)
             .iter()
             .all(|&c| c == 1));
+    }
+
+    #[test]
+    fn algo_params_sat_w_skin_and_cli() {
+        // Default = v0.6.16 weights, no skin protect.
+        assert_eq!(AlgoParams::default().sat_w, [2.0, 2.0, 3.6, 2.2]);
+        assert!(!AlgoParams::default().skin_protect);
+        // Balanced weights (yellow 4.5 / red 3.0) keep vivid
+        // yellow yellow and warm skin white.
+        let bal = [2.0, 2.0, 4.5, 3.0];
+        assert_eq!(nearest_code_hyst_w([250.0, 225.0, 90.0], None, 1.0, bal), 2);
+        assert_eq!(nearest_code_hyst_w([206.0, 163.0, 114.0], None, 1.0, bal), 1);
+        assert_eq!(nearest_code_hyst_w([140.0, 128.0, 112.0], None, 1.0, bal), 0);
+        // Skin protect: warm low-sat bright pixel desaturates
+        // toward luma + lifts; saturated / cool / dark pixels
+        // pass through unchanged.
+        let skin = skin_protect_pixel([226.0, 183.0, 134.0]);
+        assert!(skin[0] < 226.0 && skin[2] > 134.0, "skin lift {skin:?}");
+        assert_eq!(skin_protect_pixel([245.0, 205.0, 0.0]), [245.0, 205.0, 0.0]);
+        assert_eq!(skin_protect_pixel([120.0, 150.0, 200.0]), [120.0, 150.0, 200.0]);
+        assert_eq!(skin_protect_pixel([60.0, 45.0, 35.0]), [60.0, 45.0, 35.0]);
+        // CLI parsing.
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = parse_args_from(&argv(&["nova-write", "--sat-w", "4.5,3.0", "--skin-protect"])).unwrap();
+        assert_eq!(a.algo.sat_w, bal);
+        assert!(a.algo.skin_protect);
+        assert!(parse_args_from(&argv(&["nova-write", "--sat-w", "4.5"])).is_err());
+        assert!(parse_args_from(&argv(&["nova-write", "--sat-w", "99,3"])).is_err());
+        assert!(parse_args_from(&argv(&["nova-write", "--sat-w"])).is_err());
     }
 }
