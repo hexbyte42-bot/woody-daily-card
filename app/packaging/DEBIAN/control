@@ -1,21 +1,22 @@
 Package: nova-case
-Version: 0.14.11
+Version: 0.14.12
 Architecture: arm64
 Maintainer: Buzz <buzz@localhost>
 Section: APPLaunch
 Depends: libc6
 Recommends: curl | wget, fonts-dejavu-core
 Description: Write images to Huawei Nova e-ink case via Cap CC1101 ST25R3916
- GUI app v0.14.11 / nova-write v0.6.19 (2027-01-01): default 1x4
- brick dither (+-16), brick-low +-8 fallback and drawer-only retuned
- hdiff (hyst 0.76 edge<80, kernel .48/.22/.05). Four topic presets
- (人像/自然, 风景/鲜艳, 手绘/淡彩, 水墨) carrying implicit satW and
- skinStrength; PAL_SAT 255/255 physical anchors and B/W weight 1.5;
- lineBoost adds horizontal x+1 0.65x widening. peakVAdj tiers
- tightened (OK peak14/edge22/vAdj14; HIGH peak20/edge28/vAdj18),
- non-white never warns; integer peak_vadj sums. Restored committed
- Buzz card asset; fixed Home chip width, D4 tot==0 REFRESH label/bar,
- Preview header fit and token-safe parse_stats. Keeps D4 byte4 0x00
- default never retried as 0x80, PIN-once/no D3-D4 retry/no DA-DB,
- APDU whitelist, SUP_3V=0/no AAT, Cap 5V rail never powered off on
- exit (v0.14.5 withdrawn), unprivileged pi udev/tmpfiles/oneshot model.
+ GUI app v0.14.12 / nova-write v0.6.20 (2027-01-01): hash-chain M2/M3
+ LZO compressor with trailing literals and hardened full round-trip
+ verification (22-44% fewer D3 packets on real frames; D4 pass/fail
+ unchanged per same-frame A/B). Default 1x4 brick perturbation +-10
+ (brick-low +-8 fallback) after hardware gradient test (sunset brick16
+ 68CA vs new default +-10 SW=9000). Risk tiers led by edge=vAdj+hAdj
+ and vAdj: OK edge<=16% & vAdj<=14%, WARN above (non-blocking, Web
+ one-tap brick-low), HIGH edge>24% or vAdj>20%; peakVAdj diagnostic
+ display only. Preview main line edge (v), Home chip e..% + tag.
+ hAdj-axis vs 4-color experiments confirm hAdj is the heavier axis.
+ Keeps D4 byte4 0x00 default never retried as 0x80, PIN-once/no D3-D4
+ retry/no DA-DB, APDU whitelist, SUP_3V=0/no AAT, Cap 5V rail never
+ powered off on exit (v0.14.5 withdrawn), unprivileged pi
+ udev/tmpfiles/oneshot model. Built with standard dpkg-deb.

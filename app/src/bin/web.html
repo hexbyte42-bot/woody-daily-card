@@ -25,9 +25,9 @@ details{margin-top:12px;border-top:1px solid #1d3a4a;padding-top:8px}summary{cur
 <div class="row"><span>缩放</span><input type="range" id="zoom" min="1" max="4" step="0.01" value="1">
 <button id="rot">旋转</button><button id="compare">原图</button><button id="reset">重置</button></div>
 <div class="row"><span>预设</span><button id="ps-natural" class="on">人像/自然</button><button id="ps-scenic">风景/鲜艳</button><button id="ps-pastel">手绘/淡彩</button><button id="ps-ink">水墨</button></div>
-<div class="row" id="statrow"><span id="stat">先选一张图片</span><button id="to-steady" style="display:none">切竖砖稳刷</button></div>
+<div class="row" id="statrow"><span id="stat">先选一张图片</span><button id="to-steady" style="display:none">切低扰动稳刷</button></div>
 <details><summary>精细微调</summary>
-<div class="row"><span>网点</span><button id="dt-brick" class="on">竖砖默认 (1×4)</button><button id="dt-brick-low">竖砖低扰动 (±8)</button><button id="dt-hdiff">细腻扩散备选 (hdiff)</button></div>
+<div class="row"><span>网点</span><button id="dt-brick" class="on">竖砖默认 (1×4 ±10)</button><button id="dt-brick-low">竖砖低扰动 (±8)</button><button id="dt-hdiff">细腻扩散备选 (hdiff)</button></div>
 <div class="row"><span>轮廓加固</span><button id="lb-on">开</button><button id="lb-off" class="on">关</button></div>
 <div class="row"><span>对比度</span><input type="range" id="texgain" min="1" max="1.6" step="0.01" value="1.15"><span id="texval">1.15</span></div>
 <div class="row"><span>饱和度</span><input type="range" id="sat" min="0" max="200" step="1" value="80"><span id="satval">80%</span></div>
@@ -108,8 +108,8 @@ function ditherHdiff(src){const buf=new Float32Array(src);
  return packResult(out,codes,nonwhite);}
 
 // Default: 1px wide x 4px tall bricks share Bayer8 threshold.
-// amp=16 -> +-16 perturbation; amp=8 (brick-low) -> +-8.
-function ditherBrick(src,amp=16){const out=new ImageData(W,H);let nonwhite=0;
+// amp=10 (default) -> +-10; amp=8 (brick-low) -> +-8.
+function ditherBrick(src,amp=10){const out=new ImageData(W,H);let nonwhite=0;
  const codes=new Uint8Array(W*H);
  for(let y=0;y<H;y++)for(let x=0;x<W;x++){const idx=y*W+x;
   const t=(BAYER8[(y>>2)&7][x&7]/64-0.5)*2*amp;
@@ -118,9 +118,9 @@ function ditherBrick(src,amp=16){const out=new ImageData(W,H);let nonwhite=0;
   out.data[idx*4]=p[0];out.data[idx*4+1]=p[1];out.data[idx*4+2]=p[2];out.data[idx*4+3]=255;}
  return packResult(out,codes,nonwhite);}
 
-function riskLevel(vadj,hadj,peakVAdj){const edge=vadj+hadj,eps=1e-12;
- if(peakVAdj>0.20+eps||edge>0.28+eps||vadj>0.18+eps)return 2;
- if(peakVAdj>0.14+eps||edge>0.22+eps||vadj>0.14+eps)return 1;
+function riskLevel(vadj,hadj,_peakVAdj){const edge=vadj+hadj,eps=1e-12;
+ if(edge>0.24+eps||vadj>0.20+eps)return 2;
+ if(edge>0.16+eps||vadj>0.14+eps)return 1;
  return 0;}
 
 // Preset-scoped warm skin protection, exact f64 formula matching
@@ -195,16 +195,15 @@ function render(){if(!img)return;
  wctx.save();wctx.translate(W/2+ox,H/2+oy);wctx.rotate(rot*Math.PI/180);
  wctx.scale(sbase,sbase);wctx.drawImage(simg,-simg.width/2,-simg.height/2);wctx.restore();
  const src=preprocess(wctx.getImageData(0,0,W,H).data);
- const res=dmode==='brick'?ditherBrick(src,16):dmode==='brick-low'?ditherBrick(src,8):ditherHdiff(src);dithered=res.image;
+ const res=dmode==='brick'?ditherBrick(src,10):dmode==='brick-low'?ditherBrick(src,8):ditherHdiff(src);dithered=res.image;
  if(comparing)vctx.drawImage(work,0,0);else vctx.putImageData(dithered,0,0);
  const pct=res.nonwhite*100,vadj=res.vAdj*100,hadj=res.hAdj*100,pk=res.peakVAdj*100;
  const lvl=riskLevel(res.vAdj,res.hAdj,res.peakVAdj),st=document.getElementById('stat'),btn=document.getElementById('to-steady');
- st.textContent=lvl===0?`可稳刷（峰值翻转 ${pk.toFixed(1)}%）`:`翻转偏高（峰值 ${pk.toFixed(1)}%），建议兜底`;
+ const edge=vadj+hadj;st.textContent=lvl===0?`可稳刷（edge ${edge.toFixed(1)}%）`:`翻转偏高（edge ${edge.toFixed(1)}%），建议兜底`;
  st.className=lvl===2?'bad':lvl===1?'warn':'ok';
  if(lvl>0&&dmode!=='brick-low'){
-  btn.style.display='';btn.dataset.target=dmode==='brick'?'brick-low':'brick';
-  btn.textContent=dmode==='brick'?'切竖砖稳刷 (±8)':'切竖砖稳刷';
- }else{btn.style.display='none';btn.dataset.target='brick';btn.textContent='切竖砖稳刷';}
+  btn.style.display='';btn.dataset.target='brick-low';btn.textContent='切低扰动稳刷';
+ }else{btn.style.display='none';btn.dataset.target='brick-low';btn.textContent='切低扰动稳刷';}
  document.getElementById('diag').textContent=`非白 ${pct.toFixed(1)}% · vAdj ${vadj.toFixed(1)}% · hAdj ${hadj.toFixed(1)}% · 峰值 ${pk.toFixed(1)}%`;
  document.getElementById('algodiag').textContent=style==='ink'?'B/W only · 肤保关':`肤保 ${skinStrength.toFixed(1)}x · 黄/红惩罚 ${satW[2]}/${satW[3]}`;}
 function schedule(){clearTimeout(timer);timer=setTimeout(render,60);}
@@ -232,7 +231,7 @@ function applyPreset(name){const key=PRESETS[name]?name:'natural',p=PRESETS[key]
  schedule();}
 for(const n of Object.keys(PRESETS))document.getElementById('ps-'+n).onclick=()=>applyPreset(n);
 for(const n of['brick','brick-low','hdiff'])document.getElementById('dt-'+n).onclick=()=>{setDmode(n);schedule();};
-document.getElementById('to-steady').onclick=()=>{setDmode(document.getElementById('to-steady').dataset.target||'brick');render();};
+document.getElementById('to-steady').onclick=()=>{setDmode(document.getElementById('to-steady').dataset.target||'brick-low');render();};
 document.getElementById('lb-on').onclick=()=>{setLineBoost(true);schedule();};
 document.getElementById('lb-off').onclick=()=>{setLineBoost(false);schedule();};
 

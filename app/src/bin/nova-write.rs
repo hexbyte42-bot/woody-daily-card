@@ -12,6 +12,10 @@
 //! 0x2C) now logged after init / after wake / after re-running
 //! CMD_ADJUST_REGULATORS with the case coupled (scan + write).
 //! APDU whitelist / PIN path unchanged.
+//! v0.6.20: new hash-chain M2/M3 LZO (fewer D3 packets, hardware-
+//! verified); default brick perturbation +-10 (brick-low stays +-8);
+//! risk tiers led by edge/vAdj (OK edge<=16% & vAdj<=14%; HIGH
+//! edge>24% or vAdj>20%, no peakVAdj-only HIGH).
 //! v0.6.19: brick (1x4) becomes default; 1x4 low perturbation
 //! (--dither brick-low, +-8) fallback; preset-scoped palette
 //! weights + skin_strength (0/0.5/1) aligned with Web default
@@ -102,7 +106,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.6.19";
+const VERSION: &str = "0.6.20";
 /// Known Huawei FMSC PIN (5 bytes), verified once only when D8=6985.
 const FACTORY_PIN: [u8; 5] = [0x52, 0x65, 0x69, 0x99, 0x19];
 /// 552x768 A1 packed image: 2 bpp, codes black0/white1/yellow2/red3,
@@ -514,12 +518,12 @@ fn white_frame_packed() -> Vec<u8> {
 /// Unified supply-risk level: 0 OK, 1 WARN (hint only), 2 HIGH
 /// (device confirmation). Non-white coverage never warns (v0.6.19).
 /// Same thresholds in web.html riskLevel() and nova-case-app.
-fn risk_warning_level(vadj: f64, hadj: f64, peak_vadj: f64) -> u8 {
+fn risk_warning_level(vadj: f64, hadj: f64, _peak_vadj: f64) -> u8 {
     const EPS: f64 = 1e-12;
     let edge = vadj + hadj;
-    if peak_vadj > 0.20 + EPS || edge > 0.28 + EPS || vadj > 0.18 + EPS {
+    if edge > 0.24 + EPS || vadj > 0.20 + EPS {
         2
-    } else if peak_vadj > 0.14 + EPS || edge > 0.22 + EPS || vadj > 0.14 + EPS {
+    } else if edge > 0.16 + EPS || vadj > 0.14 + EPS {
         1
     } else {
         0
@@ -528,8 +532,8 @@ fn risk_warning_level(vadj: f64, hadj: f64, peak_vadj: f64) -> u8 {
 
 fn ratio_warning(vadj: f64, hadj: f64, peak_vadj: f64) -> Option<&'static str> {
     match risk_warning_level(vadj, hadj, peak_vadj) {
-        2 => Some("STRONG WARNING (HIGH): refresh flip density exceeds power budget (peakVAdj>20% or edge>28% or vAdj>18%); use 1x4 brick dither or brick-low +-8"),
-        1 => Some("WARNING (WARN): refresh flip density above steady budget (peakVAdj>14% or edge>22% or vAdj>14%); 1x4 brick is preferred"),
+        2 => Some("STRONG WARNING (HIGH): refresh edge/vAdj exceeds power budget (edge>24% or vAdj>20%); lower perturbation or improve coupling"),
+        1 => Some("WARNING (WARN): refresh edge/vAdj margin tight (edge>16% or vAdj>14%); 1x4 brick +-10 or low-perturbation brick-low +-8 helps"),
         _ => None,
     }
 }
@@ -737,7 +741,7 @@ impl DitherMode {
             DitherMode::Atkinson => "Atkinson",
             DitherMode::Floyd => "Floyd-Steinberg (damped 0.80)",
             DitherMode::Hdiff => "hdiff (advanced anisotropic diffusion)",
-            DitherMode::Brick => "brick (1x4 vertical bricks, +-16)",
+            DitherMode::Brick => "brick (1x4 vertical bricks, +-10)",
             DitherMode::BrickLow => "brick-low (1x4 vertical bricks, +-8)",
             DitherMode::Nearest => "nearest, no dither",
         }
@@ -891,10 +895,10 @@ const BAYER8: [[f32; 8]; 8] = [
 ];
 
 /// 1px wide x 4px tall vertical bricks sharing a Bayer8
-/// threshold, +-16 perturbation (v0.6.18 low-vAdj fallback).
+/// threshold, +-10 perturbation (v0.6.20 default).
 /// Same math in web.html ditherBrick().
 fn dither_brick(pixels: &[[f32; 3]], w: usize, h: usize) -> Vec<u8> {
-    dither_brick_amp_w(pixels, w, h, 16.0, SAT_WEIGHT)
+    dither_brick_amp_w(pixels, w, h, 10.0, SAT_WEIGHT)
 }
 
 fn dither_brick_amp_w(pixels: &[[f32; 3]], w: usize, h: usize, amp: f32, sat_w: [f64; 4]) -> Vec<u8> {
@@ -905,7 +909,7 @@ fn dither_brick_amp_w(pixels: &[[f32; 3]], w: usize, h: usize, amp: f32, sat_w: 
         .map(|(i, px)| {
             let x = i % w;
             let y = i / w;
-            // amp=16 -> span 32 (+-16); amp=8 -> span 16 (+-8).
+            // amp=10 (default) -> span 20 (+-10); amp=8 (brick-low) -> span 16 (+-8).
             let t = (BAYER8[(y >> 2) & 7][x & 7] / 64.0 - 0.5) * (2.0 * amp);
             let rgb = px.map(|v| (v + t).clamp(0.0, 255.0));
             nearest_code_hyst_w(rgb, None, 1.0, sat_w)
@@ -1054,7 +1058,7 @@ fn convert_image_file_algo(path: &str, mode: DitherMode, algo: AlgoParams) -> Re
             dither_diffusion_w(&pixels, IMAGE_W, IMAGE_H, mode, algo.sat_w)
         }
         DitherMode::Hdiff => dither_hdiff_w(&pixels, IMAGE_W, IMAGE_H, algo.sat_w),
-        DitherMode::Brick => dither_brick_amp_w(&pixels, IMAGE_W, IMAGE_H, 16.0, algo.sat_w),
+        DitherMode::Brick => dither_brick_amp_w(&pixels, IMAGE_W, IMAGE_H, 10.0, algo.sat_w),
         DitherMode::BrickLow => dither_brick_amp_w(&pixels, IMAGE_W, IMAGE_H, 8.0, algo.sat_w),
     };
     let packed = pack_codes(&codes);
@@ -1274,7 +1278,7 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
                      --image PATH: PNG/JPEG, center-cropped to 552x768 aspect, dithered to\n\
                      \x20 black(0,0,0)/white(255,255,255)/yellow(245,205,0)/red(200,0,0).\n\
                      --dither brick (DEFAULT) | brick-low | hdiff | atkinson | floyd | nearest:\n\
-                     \x20 brick: 1x4 vertical bricks sharing Bayer8 threshold (+-16).\n\
+                     \x20 brick: 1x4 vertical bricks sharing Bayer8 threshold (+-10 default).\n\
                      \x20 brick-low: 1x4 bricks at low +-8 perturbation for extreme density.\n\
                      \x20 hdiff: advanced anisotropic diffusion (hyst 0.76 at edgeDiff<80,\n\
                      \x20 kernel .48/.22/.05). atkinson/floyd: advanced error diffusion.\n\
@@ -1282,8 +1286,8 @@ fn parse_args_from(argv: &[String]) -> Result<Args, i32> {
                      \x20 Default colour params match Web 人像/自然: SAT_W yellow/red 4.5/3.0\n\
                      \x20 (B/W 1.5), full skin protect 1.0. Overrides: --sat-w Y,R,\n\
                      \x20 --skin-protect (=1), --no-skin-protect (=0).\n\
-                     \x20 Warnings use peakVAdj and edge=vAdj+hAdj: OK peak<=14%, edge<=22%,\n\
-                     \x20 vAdj<=14%; HIGH peak>20%, edge>28% or vAdj>18%; non-white never warns.\n\
+                     \x20 Warnings use edge=vAdj+hAdj and vAdj (peakVAdj diagnostic only): OK\n\
+                     \x20 edge<=16%, vAdj<=14%; HIGH edge>24% or vAdj>20%; non-white never warns.\n\
                      --preview OUT.png: export the converted result as PNG. Without --write-test/--scan\n\
                      \x20 this only converts and exits (no hardware touched) — check before writing.\n\
                      default mode is DRY-RUN (wake/D1/D8/PIN only, no image sent);\n\
@@ -2423,25 +2427,27 @@ mod tests {
 
     #[test]
     fn ratio_warning_dual_axis_thresholds() {
-        // Non-white is not an input. OK boundaries: peak 14, edge 22, vAdj 14.
-        assert!(ratio_warning(0.14, 0.08, 0.14).is_none());
-        assert!(ratio_warning(0.14, 0.04, 0.1401).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.14, 0.0801, 0.14).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.1401, 0.0, 0.14).unwrap().starts_with("WARNING"));
-        // Unverified 15.5-19.5% hdiff peaks are WARN, not green or red.
-        assert_eq!(risk_warning_level(0.10, 0.05, 0.195), 1);
-        assert!(ratio_warning(0.10, 0.10, 0.20).unwrap().starts_with("WARNING"));
-        assert!(ratio_warning(0.10, 0.10, 0.2001).unwrap().starts_with("STRONG WARNING"));
-        assert!(ratio_warning(0.18, 0.1001, 0.15).unwrap().starts_with("STRONG WARNING")); // edge 28.01%
-        assert!(ratio_warning(0.1801, 0.0, 0.15).unwrap().starts_with("STRONG WARNING"));
-        assert_eq!(risk_warning_level(0.06, 0.16, 0.14), 0); // exact OK boundary
-        // Uniform yr-vadj16 (vAdj 16 / edge 22.2) is WARN by tightened vAdj<=14 & edge<=22.
-        assert_eq!(risk_warning_level(0.16, 0.062, 0.16), 1);
-        // Atkinson sunset vAdj 16 / hAdj 16.8 / edge 32.8 -> HIGH.
-        assert_eq!(risk_warning_level(0.16, 0.168, 0.28), 2);
-        // Hardware-verified brick / clustered passes remain green.
-        assert_eq!(risk_warning_level(0.063, 0.05, 0.104), 0);
-        assert_eq!(risk_warning_level(0.086, 0.052, 0.138), 0);
+        // OK boundaries: edge=16%, vAdj=14%; peakVAdj alone never triggers.
+        assert_eq!(risk_warning_level(0.10, 0.06, 0.14), 0);
+        assert_eq!(risk_warning_level(0.10, 0.06, 0.52), 0); // p52 measured SW=9000
+        assert_eq!(risk_warning_level(0.14, 0.02, 0.99), 0);
+        // WARN boundaries (>16% edge or >14% vAdj), never HIGH until 24%/20%.
+        assert_eq!(risk_warning_level(0.10, 0.0601, 0.14), 1);
+        assert_eq!(risk_warning_level(0.1401, 0.01, 0.14), 1);
+        // Real measured examples: amp12 edge16.64 WARN, amp14 17.70 WARN, brick16 18.77 WARN.
+        assert_eq!(risk_warning_level(0.0592, 0.1073, 0.1042), 1);
+        assert_eq!(risk_warning_level(0.0614, 0.1156, 0.1067), 1);
+        assert_eq!(risk_warning_level(0.0637, 0.1240, 0.1097), 1);
+        // yr-vadj16 measured edge 22.17%: WARN, NOT HIGH, even with peak 20.96%.
+        assert_eq!(risk_warning_level(0.1599, 0.0618, 0.2096), 1);
+        // Exact HIGH boundaries edge=24%, vAdj=20% stay WARN; strictly above -> HIGH.
+        assert_eq!(risk_warning_level(0.14, 0.10, 0.99), 1); // edge exactly 24%
+        assert_eq!(risk_warning_level(0.14, 0.1001, 0.01), 2);
+        assert_eq!(risk_warning_level(0.20, 0.02, 0.52), 1); // vAdj exactly 20%
+        assert_eq!(risk_warning_level(0.2001, 0.0, 0.01), 2);
+        assert!(ratio_warning(0.06, 0.05, 0.99).is_none());
+        assert!(ratio_warning(0.06, 0.12, 0.05).unwrap().starts_with("WARNING"));
+        assert!(ratio_warning(0.10, 0.15, 0.05).unwrap().starts_with("STRONG WARNING"));
     }
 
     #[test]
@@ -2459,7 +2465,8 @@ mod tests {
         assert!((vadj - 0.15).abs() < 0.001, "global vAdj {vadj}");
         let pk = peak_vadj(&codes, w, h);
         assert!((pk - 0.30).abs() < 1e-9, "peakVAdj {pk}");
-        assert_eq!(risk_warning_level(vadj, 0.0, pk), 2, "localized peak must trigger HIGH");
+        assert_eq!(risk_warning_level(vadj, 0.0, pk), 1, "global vAdj ~15% triggers WARN, peak alone does not trigger HIGH");
+        assert_eq!(risk_warning_level(0.10, 0.035, pk), 0, "high 64-row peak alone must not trigger HIGH");
     }
 
     #[test]
@@ -2482,7 +2489,10 @@ mod tests {
     #[test]
     fn brick_forms_4px_vertical_bricks() {
         let (w, h) = (32usize, 40usize);
-        let codes = dither_brick(&vec![[128.0; 3]; w * h], w, h);
+        let pixels = vec![[128.0; 3]; w * h];
+        let codes = dither_brick(&pixels, w, h);
+        assert_eq!(codes, dither_brick_amp_w(&pixels, w, h, 10.0, SAT_WEIGHT), "default brick must be +-10");
+        assert_ne!(codes, dither_brick_amp_w(&pixels, w, h, 16.0, SAT_WEIGHT), "default must no longer be +-16");
         for y in 0..h {
             for x in 0..w {
                 if y % 4 != 3 {
@@ -2871,6 +2881,16 @@ process.stdout.write(ok1&&ok2&&ok3&&ok4&&ok5?'OK':JSON.stringify({ok1,ok2,ok3,ok
                 }
             }
         }
+        // JS/Rust riskLevel parity on boundaries and measured frames.
+        let cases = [(0.10, 0.06, 0.52), (0.10, 0.0601, 0.14), (0.14, 0.10, 0.99), (0.14, 0.1001, 0.01),
+                     (0.1599, 0.0618, 0.2096), (0.20, 0.02, 0.52), (0.2001, 0.0, 0.01), (0.16, 0.168, 0.52)];
+        let input = cases.iter().map(|(v, h, p)| format!("{v},{h},{p}\n")).collect::<String>();
+        let tail = r#"const out=[];for(const l of input.split('\n')){const [v,h,p]=l.split(',').map(Number);out.push(api.riskLevel(v,h,p));}process.stdout.write(out.join(','));"#;
+        let out = run_node(tail, &input);
+        let js_levels: Vec<u8> = out.split(',').map(|s| s.parse().unwrap()).collect();
+        for (i, (v, h, p)) in cases.iter().enumerate() {
+            assert_eq!(js_levels[i], risk_warning_level(*v, *h, *p), "risk parity case {i}");
+        }
     }
 
     #[test]
@@ -2887,7 +2907,7 @@ const fs=require('fs'),vm=require('vm');const js=fs.readFileSync(process.argv[1]
 const ctx2d={fillRect(){},save(){},restore(){},translate(){},rotate(){},scale(){},drawImage(){},putImageData(){}};
 const els=new Map();function el(id){if(!els.has(id))els.set(id,{value:'',textContent:'',style:{},classList:{toggle(){}},addEventListener(){},getContext(){return ctx2d},setPointerCapture(){}});return els.get(id);}
 const sandbox={console,ImageData:class{constructor(w,h){this.data=new Uint8ClampedArray(w*h*4)}},document:{getElementById:el,createElement(){return el('c'+Math.random())}},sessionStorage:{getItem(){return null},setItem(){}},setTimeout,clearTimeout,Uint8ClampedArray};
-vm.createContext(sandbox);vm.runInContext(js+`;globalThis.__hd=ditherHdiff;globalThis.__br=(s)=>ditherBrick(s,16);globalThis.__brl=(s)=>ditherBrick(s,8);`,sandbox);
+vm.createContext(sandbox);vm.runInContext(js+`;globalThis.__hd=ditherHdiff;globalThis.__br=(s)=>ditherBrick(s,10);globalThis.__brl=(s)=>ditherBrick(s,8);`,sandbox);
 const src=new Float32Array(552*768*3);
 for(let i=0;i<552*768;i++){const x=i%552,y=(i/552)|0;
  src[i*3]=(x*3+y*5+((x>>4)*37))&255;src[i*3+1]=(x*7+y*2+((y>>3)*19))&255;src[i*3+2]=(x+y*11+((x>>5)*23))&255;}
@@ -2911,9 +2931,9 @@ process.stdout.write(Array.from(a).join('')+'\n'+Array.from(b).join('')+'\n'+Arr
         for y in [100usize, 101] { for x in 0..IMAGE_W { px[y * IMAGE_W + x] = [0.0; 3]; } }
         for y in 300..340 { for x in 100..200 { px[y * IMAGE_W + x] = [204.0, 166.0, 106.0]; } }
         let hd = dither_hdiff(&px, IMAGE_W, IMAGE_H);
-        let br = dither_brick(&px, IMAGE_W, IMAGE_H);
+        let br = dither_brick_amp_w(&px, IMAGE_W, IMAGE_H, 10.0, SAT_WEIGHT);
         let brl = dither_brick_amp_w(&px, IMAGE_W, IMAGE_H, 8.0, SAT_WEIGHT);
-        for (name, rust, js) in [("hdiff", &hd, hd_s), ("brick", &br, br_s), ("brick-low", &brl, brl_s)] {
+        for (name, rust, js) in [("hdiff", &hd, hd_s), ("brick10", &br, br_s), ("brick-low8", &brl, brl_s)] {
             let mismatches = rust.iter().zip(js.bytes()).filter(|(a, b)| **a != b - b'0').count();
             assert_eq!(mismatches, 0, "{name} JS/Rust full-frame mismatches={mismatches}");
         }

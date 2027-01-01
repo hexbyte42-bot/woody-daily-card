@@ -6,10 +6,40 @@ ST25R3916 NFC frontend. The GUI (`nova-case-app`) draws `/dev/fb0`
 and reads the physical keyboard; all NFC work runs in the bundled
 `nova-write` subprocess so GUI bugs cannot pollute the write chain.
 
-Current versions: nova-case-app **v0.14.11**, nova-write **v0.6.19**.
+Current versions: nova-case-app **v0.14.12**, nova-write **v0.6.20**.
 Detailed per-version notes: see `README-app.md`.
 
-## Brick default + preset-scoped colour protection — v0.14.11 / nova-write v0.6.19
+> **真机实验结论（2027-01-01）**：LZO 哈希链+M2/M3 改进可省 22%–44% D3 包并省约 1.8s 传图，但同像素帧 A/B 证明它不改变 D4 查电通过率；`peakVAdj` 单独阈值存在假绿/假红，建议改为 `edge`/`vAdj` 主导。完整数据与方法见 [`docs/lzo-peakvadj-experiment-2027-01-01.md`](docs/lzo-peakvadj-experiment-2027-01-01.md)。
+
+## Default brick ±10 + new LZO + edge-led warnings — v0.14.12 / nova-write v0.6.20
+
+- **New LZO** (hash-chain M2/M3 + trailing literals, literal fallback,
+  full pre-send round-trip check and panic-free truncation fuzz tests):
+  22–44% fewer D3 packets and ~1.8s faster D3 transfer on real frames;
+  pixel output unchanged. Same-frame old/new A/B proved D4 pass/fail
+  and waveform/rejection timing are unchanged by compression.
+- **Default `brick` amplitude reduced from ±16 to ±10** on Web and
+  `nova-write`; `brick-low` stays at hardware-proven ±8. Sunset
+  default `±10` (`vAdj 5.72%`, `edge 15.67%`) passed D4 0x00 `SW=9000`
+  at full battery; former `brick ±16` (edge 18.77%) failed both
+  compressors.
+- **Risk rules** (JS/Rust/GUI same): OK `edge<=16% && vAdj<=14%`;
+  WARN above (hint only; Web button `[切低扰动稳刷]` -> `brick-low`);
+  HIGH `edge>24% || vAdj>20%` (confirm). `peakVAdj` never triggers a
+  warning alone (52% peak / low-edge frames and `yr-vadj16` peak 20.96%
+  passed on hardware). Preview main line is `edge X.X% (v Y.Y%)` and
+  Home chip `eXX% Np TAG`.
+- **Supplementary hardware experiments**: two-colour axis test
+  (`vAdj 6.16% / hAdj 15.97%`) got `68CA` whereas `yr-vadj16`
+  (`vAdj≈16 / hAdj≈6.2`) passed -> `hAdj` is the heavier axis. Four-
+  colour uniform (`vAdj 5.98% / hAdj 11.98%`) also got `68CA` like
+  photo `amp14` (`hAdj 11.56%`), so palette count itself is not the
+  cause. Full data: [`docs/lzo-peakvadj-experiment-2027-01-01.md`](docs/lzo-peakvadj-experiment-2027-01-01.md).
+- Formal `.deb` is built on-device with standard `dpkg-deb --build
+  --root-owner-group` (normal file mtimes; do not use ad-hoc Python ar
+  packers with epoch 0). Experimental binaries were cleaned up.
+
+## Historical: Brick default + preset-scoped colour protection — v0.14.11 / nova-write v0.6.19
 
 v0.14.11 / nova-write v0.6.19 (2027-01-01) fixes the v0.14.10
 regression where global low yellow/red penalty (`2.3/1.8`) plus

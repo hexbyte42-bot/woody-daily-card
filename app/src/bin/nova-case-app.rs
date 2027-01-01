@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
-//! nova-case-app v0.14.11 — CardputerZero GUI for writing images to the
+//! nova-case-app v0.14.12 — CardputerZero GUI for writing images to the
 //! Huawei Nova e-ink case. Draws to /dev/fb0 (320x170 RGB565) via an
 //! in-memory buffer flushed whole-frame, grabs the physical keyboard
-//! via evdev EVIOCGRAB, and runs nova-write v0.6.19 as a subprocess
+//! via evdev EVIOCGRAB, and runs nova-write v0.6.20 as a subprocess
 //! (--events structured progress) so the protocol core (APDU
 //! whitelist, PIN handling) stays isolated from GUI risk.
+//! v0.14.12: brick default perturbation +-10 (brick-low +-8), new
+//! LZO hash-chain compressor; risk tiers edge<=16% OK, HIGH
+//! edge>24% or vAdj>20% (peakVAdj display-only); Preview/Home
+//! primary metric switches to edge.
 //! v0.14.11: Web default 1x4 brick with preset-scoped satW and
 //! skinStrength (人像/自然 default, brick-low +-8 fallback, hdiff
 //! drawer-only), tighter peakVAdj 14/20, edge 22/28, vAdj 14/18
@@ -205,7 +209,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const VERSION: &str = "0.14.11";
+const VERSION: &str = "0.14.12";
 const W: usize = 320;
 const H: usize = 170;
 
@@ -1849,18 +1853,26 @@ fn parse_stats(text: &str) -> Option<ImageStats> {
 struct Warn {
     level: u8, // 0 OK, 1 WARN (hint only), 2 HIGH (confirm)
 }
-fn warning_level(vadj: f64, hadj: f64, peak_vadj: f64) -> Warn {
+fn warning_level(vadj: f64, hadj: f64, _peak_vadj: f64) -> Warn {
     const EPS: f64 = 1e-12;
     let edge = vadj + hadj;
-    let level = if peak_vadj > 0.20 + EPS || edge > 0.28 + EPS || vadj > 0.18 + EPS {
+    let level = if edge > 0.24 + EPS || vadj > 0.20 + EPS {
         2
-    } else if peak_vadj > 0.14 + EPS || edge > 0.22 + EPS || vadj > 0.14 + EPS {
+    } else if edge > 0.16 + EPS || vadj > 0.14 + EPS {
         1
     } else {
         0
     };
     Warn { level }
 }
+fn precheck_chip_label(stats: &ImageStats, tag: &str) -> String {
+    format!("e{:.0}% {}p {}", (stats.vadj + stats.hadj) * 100.0, stats.packets, tag)
+}
+
+fn preview_primary_label(stats: &ImageStats) -> String {
+    format!("edge {:.1}% (v {:.1}%)", (stats.vadj + stats.hadj) * 100.0, stats.vadj * 100.0)
+}
+
 fn packet_grade(packets: usize) -> (&'static str, u16) {
     if packets > 300 {
         ("HIGH", RED)
@@ -2622,12 +2634,7 @@ impl App {
                     1 => "WARN",
                     _ => "OK",
                 };
-                return Some(format!(
-                    "pk{:.0}% {}p {}",
-                    stats.peak_vadj * 100.0,
-                    stats.packets,
-                    tag
-                ));
+                return Some(precheck_chip_label(stats, tag));
             }
         }
         None
@@ -2785,7 +2792,7 @@ impl App {
         // sits in the header row so this line never collides with
         // a badge at 173 px card width.
         fb.text(310 - text_w(msg, false), 32, msg, col);
-        let vadj_txt = format!("vAdj {:.1}% (pk {:.1}%)", pd.stats.vadj * 100.0, pd.stats.peak_vadj * 100.0);
+        let vadj_txt = preview_primary_label(&pd.stats);
         fb.text_bold(135, 59, &fit_middle(&vadj_txt, 173), col);
         // four-color proportion bar (4px) + percent with color dots
         let total: usize = pd.stats.counts.iter().sum::<usize>().max(1);
@@ -5226,7 +5233,7 @@ mod tests {
         for id in ["dt-bayer", "bamp", "st-tex", "st-orig", "dt-atk", "dt-floyd", "dt-cluster"] {
             assert!(!WEB_HTML.contains(id), "stale control {id}");
         }
-        for needle in ["人像/自然", "风景/鲜艳", "手绘/淡彩", "水墨", "精细微调", "切竖砖稳刷", "lineBoost", "peakVAdj", "brick-low", "skinStrength"] {
+        for needle in ["人像/自然", "风景/鲜艳", "手绘/淡彩", "水墨", "精细微调", "切低扰动稳刷", "lineBoost", "peakVAdj", "brick-low", "skinStrength"] {
             assert!(WEB_HTML.contains(needle), "missing {needle}");
         }
         // IHDR size gate: only exactly 552x768 passes
@@ -5477,24 +5484,22 @@ mod tests {
     }
 
     #[test]
-    fn warning_dual_axis_peak_criterion() {
-        // Non-white never warns; exact OK boundaries: peak 14, edge 22, vAdj 14.
-        assert_eq!(warning_level(0.06, 0.06, 0.12).level, 0);
-        assert_eq!(warning_level(0.14, 0.08, 0.14).level, 0);
-        assert_eq!(warning_level(0.14, 0.04, 0.1401).level, 1);
-        assert_eq!(warning_level(0.14, 0.0801, 0.14).level, 1);
-        assert_eq!(warning_level(0.1401, 0.0, 0.14).level, 1);
-        // Verified brick/cluster points stay green; 15.5-19.5% peak is WARN.
-        assert_eq!(warning_level(0.063, 0.05, 0.104).level, 0);
-        assert_eq!(warning_level(0.086, 0.052, 0.138).level, 0);
-        assert_eq!(warning_level(0.10, 0.05, 0.195).level, 1);
-        // Exact HIGH boundaries: peak=20 / edge=28 / vAdj=18 are still WARN.
-        assert_eq!(warning_level(0.14, 0.14, 0.20).level, 1);
-        assert_eq!(warning_level(0.14, 0.14, 0.2001).level, 2);
-        assert_eq!(warning_level(0.14, 0.1401, 0.20).level, 2);
-        assert_eq!(warning_level(0.1801, 0.0, 0.20).level, 2);
-        assert_eq!(warning_level(0.16, 0.062, 0.16).level, 1); // uniform yr-vadj16 -> WARN
-        assert_eq!(warning_level(0.16, 0.168, 0.28).level, 2); // Atkinson edge 32.8 -> HIGH
+    fn warning_edge_and_vadj_criterion() {
+        // OK: edge<=16%, vAdj<=14%; peakVAdj alone NEVER warns (52% measured pass).
+        assert_eq!(warning_level(0.10, 0.06, 0.52).level, 0);
+        assert_eq!(warning_level(0.14, 0.02, 0.99).level, 0);
+        // WARN above edge 16% or vAdj 14%, but below HIGH edge 24% / vAdj 20%.
+        assert_eq!(warning_level(0.10, 0.0601, 0.14).level, 1);
+        assert_eq!(warning_level(0.1401, 0.01, 0.14).level, 1);
+        assert_eq!(warning_level(0.0592, 0.1073, 0.1042).level, 1); // amp12 edge 16.65% -> WARN
+        assert_eq!(warning_level(0.0614, 0.1156, 0.1067).level, 1); // amp14 edge 17.70% -> WARN
+        assert_eq!(warning_level(0.1599, 0.0618, 0.2096).level, 1); // yr-vadj16 edge 22.17% WARN not HIGH
+        // Exact HIGH boundaries edge=24%, vAdj=20% are still WARN; strictly above -> HIGH.
+        assert_eq!(warning_level(0.14, 0.10, 0.99).level, 1);
+        assert_eq!(warning_level(0.14, 0.1001, 0.01).level, 2);
+        assert_eq!(warning_level(0.20, 0.02, 0.52).level, 1);
+        assert_eq!(warning_level(0.2001, 0.0, 0.01).level, 2);
+        assert_eq!(warning_level(0.16, 0.168, 0.52).level, 2); // edge 32.8% HIGH
     }
 
     #[test]
@@ -5877,7 +5882,7 @@ pre_flush = true
         let warn = warning_level(0.15, 0.05, 0.16);
         assert_eq!(warn.level, 1);
         assert_eq!(banner_colors(warn), (AMBER, BLACK));
-        let high = warning_level(0.10, 0.05, 0.28);
+        let high = warning_level(0.10, 0.15, 0.05);
         assert_eq!(high.level, 2);
         assert_eq!(banner_colors(high), (RED, WHITE));
         assert_eq!(packet_grade(360), ("HIGH", RED));
@@ -5922,7 +5927,10 @@ pre_flush = true
         assert_eq!(write_progress(&v), Some((0, 30)));
         // Home precheck chip compact format + fit_end cap stays within 94 px.
         let tag = "HIGH";
-        let s = format!("pk{:.0}% {}p {}", 29.6f64, 360usize, tag);
+        let st = ImageStats { ratio: 0.565, vadj: 0.0572, hadj: 0.0995, peak_vadj: 0.1016, counts: [0; 4], packets: 157 };
+        assert_eq!(precheck_chip_label(&st, "OK"), "e16% 157p OK");
+        assert_eq!(preview_primary_label(&st), "edge 15.7% (v 5.7%)");
+        let s = precheck_chip_label(&st, tag);
         let shown = fit_end(&s, 94);
         assert!(text_w(&shown, false) <= 94, "chip overflow: {shown}");
     }

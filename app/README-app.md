@@ -1,4 +1,19 @@
-# NovaCase v0.14.11 — CardputerZero app for Huawei Nova e-ink case
+# NovaCase v0.14.12 — CardputerZero app for Huawei Nova e-ink case
+
+Bundled writer: **nova-write v0.6.20**. v0.14.12 lands hash-chain M2/M3
+LZO (22–44% fewer D3 packets, ~1.8s faster D3, full round-trip check
+and hardened panic-free decoder), default 1×4 `brick` ±10 with
+`brick-low` ±8, and `edge`/`vAdj`-led warnings (OK `edge<=16%` &
+`vAdj<=14%`; HIGH `edge>24%` or `vAdj>20%`; `peakVAdj` display only).
+Preview shows `edge X.X% (v Y.Y%)`, Home chip `eXX% Np TAG`. Sunset
+default `brick ±10` verified SW=9000 on hardware; supplementary
+axis/four-colour experiments show `hAdj` is the heavier refresh axis.
+See `docs/lzo-peakvadj-experiment-2027-01-01.md` for full data.
+Safety invariants unchanged (D4 0x00 default, no D4/D3 auto-retry, no
+DA/DB, PIN once, silent hold, Cap 5V rail never off on exit, SUP_3V=0,
+no AAT, unprivileged `pi`). **v0.14.5 remains withdrawn.**
+
+Historical v0.14.11 notes below:
 
 Bundled writer: **nova-write v0.6.19**. Default dither is `brick`
 (1×4, ±16) with `brick-low` (±8) fallback and drawer-only retuned
@@ -41,7 +56,7 @@ the 8%/12% vAdj warning tiers.
 Write images to the Nova 15 Pro four-color e-ink case via Cap CC1101
 (ST25R3916). GUI (`/usr/bin/nova-case-app`, unprivileged) draws to
 /dev/fb0 (320x170), grabs the keyboard via evdev EVIOCGRAB, and runs
-bundled `nova-write v0.6.19` as a subprocess with `--events`
+bundled `nova-write v0.6.20` as a subprocess with `--events`
 structured progress — protocol core / APDU whitelist / PIN handling
 isolated from GUI risk. (Earlier release history follows.)
 v0.14.9 / nova-write v0.6.17
@@ -261,7 +276,7 @@ is letterboxed at the true 552:768 aspect, never stretched.
 ## Install
 
 ```sh
-sudo dpkg -i nova-case-app-v0.14.11_arm64.deb
+sudo dpkg -i nova-case-app-v0.14.12_arm64.deb
 sudo systemctl restart APPLaunch.service   # if icon does not appear
 # log out/in once so pi picks up spi/gpio/video/input groups
 ```
