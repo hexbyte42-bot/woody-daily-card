@@ -1,0 +1,25 @@
+{
+  "date": "2027-01-02",
+  "image": null,
+  "text": [],
+  "poster": {
+    "image": "cards/2027-01-02-poster.png",
+    "text": [
+      "紙飛機飛過西湖，太陽剛升起來。",
+      "新的一年，先去看看遠方。"
+    ],
+    "scene": "Woody 紙飛機西湖黎明",
+    "seal": {
+      "dx": -1.8,
+      "dy": -4.9,
+      "angle": 2.66
+    },
+    "metrics": {
+      "non_white_pct": 56.945,
+      "v_adj_pct": 6.62,
+      "h_adj_pct": 5.457,
+      "peak64_v_adj_pct": 16.276,
+      "h_adj_pass": true
+    }
+  }
+}

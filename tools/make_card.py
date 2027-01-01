@@ -12,6 +12,8 @@ Fonts are looked up in ~/workspace/fonts-src (dev machine) or
 $BUZZ_FONT_DIR. Lines after the first two are rendered red.
 All colours are the exact nova-write 4-colour palette (black/white/
 yellow/red); ink coverage stats are printed and stored in the JSON.
+The poster edition (tools/make_poster_card.py) shares the date's JSON
+as a "poster" field, which regeneration here preserves.
 """
 import argparse
 import datetime
@@ -143,6 +145,30 @@ def ink_stats(img):
     return stats
 
 
+def rebuild_index(root=ROOT):
+    """Rebuild index.json (newest date first) and latest.json.
+
+    latest is the newest entry that has an original card image: a date
+    may carry only a poster edition (stub entry, image=None) before its
+    original is generated, and must not become "latest" early. Old app
+    versions read only latest.json date/image and ignore "poster".
+    Returns (entry count, latest date or None).
+    """
+    cards = os.path.join(root, "cards")
+    index = []
+    for name in sorted(os.listdir(cards), reverse=True):
+        if name.endswith(".json"):
+            with open(os.path.join(cards, name)) as f:
+                index.append(json.load(f))
+    with open(os.path.join(root, "index.json"), "w") as f:
+        json.dump(index, f, ensure_ascii=False, indent=2)
+    latest = next((e for e in index if e.get("image")), None)
+    if latest is not None:
+        with open(os.path.join(root, "latest.json"), "w") as f:
+            json.dump(latest, f, ensure_ascii=False, indent=2)
+    return len(index), latest["date"] if latest else None
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(
         description="Generate a Woody daily card (552x768) + JSON.")
@@ -233,22 +259,24 @@ def main(argv=None):
     meta = {"date": date, "text": lines, "motif": motif_name,
             "weather": args.weather, "festival": festival, "seal": seal_meta,
             **stats, "image": f"cards/{date}.png"}
-    with open(os.path.join(cards, f"{date}.json"), "w") as f:
+    # a poster edition may already exist for this date (generated before
+    # or after the original); never clobber its field
+    meta_path = os.path.join(cards, f"{date}.json")
+    if os.path.exists(meta_path):
+        with open(meta_path) as f:
+            poster = json.load(f).get("poster")
+        if poster:
+            meta["poster"] = poster
+    with open(meta_path, "w") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
-    # archive index for the site, newest date first; latest.json is
-    # always index[0], so regenerating an old date never clobbers it
-    index = []
-    for name in sorted(os.listdir(cards), reverse=True):
-        if name.endswith(".json"):
-            with open(os.path.join(cards, name)) as f:
-                index.append(json.load(f))
-    with open(os.path.join(ROOT, "index.json"), "w") as f:
-        json.dump(index, f, ensure_ascii=False, indent=2)
-    with open(os.path.join(ROOT, "latest.json"), "w") as f:
-        json.dump(index[0], f, ensure_ascii=False, indent=2)
+    # archive index for the site, newest date first; latest.json is the
+    # newest date with an original card, so regenerating an old date (or
+    # a poster-only future stub) never clobbers it
+    n, latest_date = rebuild_index(ROOT)
     print(f"wrote cards/{date}.png (motif={motif_name} "
-          f"weather={args.weather} festival={festival}) + json, "
-          f"latest.json, index.json ({len(index)} cards)")
+          f"weather={args.weather} festival={festival}) + json"
+          f"{' (poster field preserved)' if meta.get('poster') else ''}, "
+          f"index.json ({n} entries), latest.json (date={latest_date})")
     print(f"ink: non-white {stats['non_white_pct']}% "
           f"(black {stats['black_pct']}%, red {stats['red_pct']}%, "
           f"yellow {stats['yellow_pct']}%, "
