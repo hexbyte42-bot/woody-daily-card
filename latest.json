@@ -1,24 +1,44 @@
 {
-  "date": "2027-01-01",
+  "date": "2027-01-02",
   "text": [
-    "元旦放晴，最高五度。",
-    "北風很冷，出門穿厚一點。",
-    "新的一年第一天，",
-    "先睡個好覺，再慢慢開始。"
+    "週六多雲，最高九度。",
+    "早上零度，穿暖和再出門。",
+    "今天卡片有兩份，",
+    "原版或海報版，挑一張刷。"
   ],
-  "motif": "fireworks",
-  "weather": "sunny",
-  "festival": "元旦",
+  "motif": "partly",
+  "weather": "partly",
+  "festival": null,
   "seal": {
-    "dx": -3.1,
-    "dy": -1.4,
-    "angle": -1.11
+    "dx": -6.2,
+    "dy": 5.1,
+    "angle": -0.22
   },
-  "white_pct": 91.534,
-  "black_pct": 2.11,
-  "red_pct": 2.847,
-  "yellow_pct": 1.122,
-  "non_white_pct": 8.466,
-  "non_palette_pct": 2.387,
-  "image": "cards/2027-01-01.png"
+  "white_pct": 91.195,
+  "black_pct": 2.631,
+  "red_pct": 2.386,
+  "yellow_pct": 1.349,
+  "non_white_pct": 8.805,
+  "non_palette_pct": 2.439,
+  "image": "cards/2027-01-02.png",
+  "poster": {
+    "image": "cards/2027-01-02-poster.png",
+    "text": [
+      "紙飛機飛過西湖，太陽剛升起來。",
+      "新的一年，先去看看遠方。"
+    ],
+    "scene": "Woody 紙飛機西湖黎明",
+    "seal": {
+      "dx": -1.8,
+      "dy": -4.9,
+      "angle": 2.66
+    },
+    "metrics": {
+      "non_white_pct": 56.945,
+      "v_adj_pct": 6.62,
+      "h_adj_pct": 5.457,
+      "peak64_v_adj_pct": 16.276,
+      "h_adj_pass": true
+    }
+  }
 }

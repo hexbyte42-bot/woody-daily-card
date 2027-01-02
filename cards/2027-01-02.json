@@ -1,7 +1,26 @@
 {
   "date": "2027-01-02",
-  "image": null,
-  "text": [],
+  "text": [
+    "週六多雲，最高九度。",
+    "早上零度，穿暖和再出門。",
+    "今天卡片有兩份，",
+    "原版或海報版，挑一張刷。"
+  ],
+  "motif": "partly",
+  "weather": "partly",
+  "festival": null,
+  "seal": {
+    "dx": -6.2,
+    "dy": 5.1,
+    "angle": -0.22
+  },
+  "white_pct": 91.195,
+  "black_pct": 2.631,
+  "red_pct": 2.386,
+  "yellow_pct": 1.349,
+  "non_white_pct": 8.805,
+  "non_palette_pct": 2.439,
+  "image": "cards/2027-01-02.png",
   "poster": {
     "image": "cards/2027-01-02-poster.png",
     "text": [
